@@ -1,0 +1,451 @@
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use csai_server::{AppConfig, AppState, router};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+struct TestApp {
+    _temp: TempDir,
+    router: Router,
+    state: AppState,
+}
+
+async fn test_app() -> TestApp {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = AppConfig {
+        version: "test".into(),
+        database: csai_server::config::DatabaseConfig {
+            path: temp.path().join("conversations.db").display().to_string(),
+        },
+        ..Default::default()
+    };
+    let state = AppState::new(config).await.expect("app state");
+    let created = state
+        .auth
+        .bootstrap_admin(Some("admin-password"))
+        .await
+        .expect("bootstrap admin");
+    assert!(created.is_some());
+    TestApp {
+        _temp: temp,
+        router: router(state.clone()),
+        state,
+    }
+}
+
+async fn call(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .router
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("response body");
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("JSON response")
+    };
+    (status, value)
+}
+
+async fn call_bytes(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    token: &str,
+) -> (StatusCode, Vec<u8>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("response body")
+        .to_vec();
+    (status, bytes)
+}
+
+async fn login(app: &TestApp, username: &str, password: &str) -> String {
+    let (status, body) = call(
+        app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["token"].as_str().expect("token").to_owned()
+}
+
+#[tokio::test]
+async fn boots_complete_schema_and_serves_health_and_auth() {
+    let app = test_app().await;
+    let (status, body) = call(&app, Method::GET, "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["backend"], "rust");
+
+    let table_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("table count");
+    assert!(table_count >= 100, "expected full product schema, got {table_count}");
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "wrong-password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, body) = call(&app, Method::GET, "/api/auth/validate", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["username"], "admin");
+    assert_eq!(body["scope"], "all");
+    assert!(
+        body["permissions"]
+            .as_array()
+            .is_some_and(|permissions| permissions.iter().any(|value| value == "agent:execute"))
+    );
+
+    let (status, body) = call(&app, Method::GET, "/api/rbac/me", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["roles"][0], "管理员");
+}
+
+#[tokio::test]
+async fn authenticates_session_and_changes_password() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(&token),
+        Some(json!({
+            "oldPassword": "admin-password",
+            "newPassword": "new-admin-password"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(&app, Method::GET, "/api/auth/validate", Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let new_token = login(&app, "admin", "new-admin-password").await;
+    let (status, _) = call(&app, Method::POST, "/api/auth/logout", Some(&new_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, Method::GET, "/api/auth/validate", Some(&new_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn crud_conversation_respects_resource_scope() {
+    let app = test_app().await;
+    let admin_token = login(&app, "admin", "admin-password").await;
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&admin_token),
+        Some(json!({ "title": "私有会话" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let conversation_id = created["id"].as_str().unwrap().to_owned();
+
+    let now = csai_server::db::sqlite_time_now();
+    let password_hash = bcrypt::hash("user-password", 4).expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES ('user-2', 'user', '普通用户', ?, 1, 0, ?, ?)
+        "#,
+    )
+    .bind(password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert user");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_roles
+            (id, name, description, scope, is_system, created_at, updated_at)
+        VALUES ('viewer-role', '用户', '', 'assigned', 0, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert role");
+    sqlx::query("INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('user-2', 'viewer-role', ?)")
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("assign role");
+    for permission in ["chat:read", "chat:write", "chat:delete"] {
+        sqlx::query(
+            "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('viewer-role', ?, ?)",
+        )
+        .bind(permission)
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("grant permission");
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO projects
+            (id, name, status, created_at, updated_at, owner_user_id)
+        VALUES ('project-admin', '管理员项目', 'active', ?, ?, 'admin-user')
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project");
+    let admin_id: String = sqlx::query_scalar("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin id");
+    sqlx::query("UPDATE projects SET owner_user_id = ? WHERE id = 'project-admin'")
+        .bind(admin_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("project owner");
+
+    let user_token = login(&app, "user", "user-password").await;
+    let (status, listed) = call(&app, Method::GET, "/api/conversations", Some(&user_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["total"], 0);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&user_token),
+        Some(json!({ "title": "越权项目会话", "projectId": "project-admin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let uri = format!("/api/conversations/{conversation_id}");
+    let (status, _) = call(&app, Method::GET, &uri, Some(&user_token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &uri,
+        Some(&user_token),
+        Some(json!({ "title": "越权修改" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, renamed) = call(
+        &app,
+        Method::PUT,
+        &uri,
+        Some(&admin_token),
+        Some(json!({ "title": "已重命名" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["title"], "已重命名");
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("{uri}/pinned"),
+        Some(&admin_token),
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, fetched) = call(&app, Method::GET, &uri, Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["pinned"], true);
+    let (status, _) = call(&app, Method::DELETE, &uri, Some(&admin_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rust_runtime_chat_persists_transcript_across_runs() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, first) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/chat",
+        Some(&token),
+        Some(json!({ "message": "第一条消息" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["assistantMessage"]["content"], "第一条消息");
+    let conversation_id = first["conversationId"].as_str().unwrap();
+
+    let (status, second) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/chat",
+        Some(&token),
+        Some(json!({
+            "conversationId": conversation_id,
+            "message": "第二条消息"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["assistantMessage"]["content"], "第二条消息");
+    assert_ne!(second["runId"], first["runId"]);
+
+    let uri = format!("/api/conversations/{conversation_id}");
+    let (status, conversation) = call(&app, Method::GET, &uri, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let messages = conversation["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "第二条消息");
+    assert_eq!(messages[3]["content"], "第二条消息");
+}
+
+#[tokio::test]
+async fn async_run_streams_events_and_lists_real_tools() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, tools) = call(
+        &app,
+        Method::GET,
+        "/api/runtime/tools",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let names = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"read_file"));
+    assert!(names.contains(&"write_file"));
+    assert!(names.contains(&"grep"));
+    assert!(!names.contains(&"shell"));
+
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/runs",
+        Some(&token),
+        Some(json!({ "message": "异步运行" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let run_id = started["runId"].as_str().unwrap();
+    let (status, bytes) = call_bytes(
+        &app,
+        Method::GET,
+        &format!("/api/runtime/runs/{run_id}/events"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let records = String::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(records.iter().any(|record| record["type"] == "event"));
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["type"], "completed");
+    assert_eq!(
+        terminal["response"]["assistantMessage"]["content"],
+        "异步运行"
+    );
+}
+
+#[test]
+fn parses_existing_yaml_config_shape() {
+    let config: AppConfig = serde_yaml::from_str(
+        r#"
+server:
+  host: 127.0.0.1
+  port: 9090
+  cors_allowed_origins: [https://console.example]
+database:
+  path: data/test.db
+auth:
+  session_duration_hours: 12
+ai:
+  default_channel: primary
+  channels:
+    primary:
+      provider: deepseek
+      api_key: test-key
+      base_url: https://api.deepseek.com/v1
+      model: deepseek-chat
+unknown_legacy_module:
+  enabled: true
+"#,
+    )
+    .expect("config");
+    assert_eq!(config.server.port, 9090);
+    assert_eq!(config.auth.session_duration_hours, 12);
+    assert_eq!(config.ai.default_channel, "primary");
+    assert_eq!(config.ai.channels["primary"].model, "deepseek-chat");
+}

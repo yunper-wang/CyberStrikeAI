@@ -1,0 +1,489 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_core::{
+    ContentPart, Message as AgentMessage, ModelSpec, RunEvent, RunRequest, StopReason, ToolSpec,
+    Usage,
+};
+use agent_builtin_tools::BuiltinToolset;
+use agent_provider::RoutingProvider;
+use agent_runtime::{RunControl, RunHandle};
+use agent_session::InMemorySessionStore;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::config::{AppConfig, OpenAiConfig};
+use crate::db::{Database, DatabaseError};
+
+#[derive(Clone)]
+pub struct RuntimeService {
+    runtime: agent_runtime::AgentRuntime,
+    model: ModelSpec,
+    tools: Vec<ToolSpec>,
+    timeout: Option<Duration>,
+    max_turns: u32,
+    db: Database,
+    runs: Arc<Mutex<RunRegistry>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRequest {
+    pub conversation_id: Option<String>,
+    pub message: String,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatResponse {
+    pub conversation_id: String,
+    pub run_id: String,
+    pub user_message: crate::db::Message,
+    pub assistant_message: crate::db::Message,
+    pub stop_reason: StopReason,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Clone)]
+pub enum RunCompletion {
+    Completed(Box<ChatResponse>),
+    Failed(String),
+    TimedOut,
+}
+
+pub struct RunEntry {
+    conversation_id: String,
+    history: Mutex<Vec<RunEvent>>,
+    revision: watch::Sender<u64>,
+    completion: watch::Receiver<Option<RunCompletion>>,
+    control: Mutex<Option<RunControl>>,
+}
+
+impl RunEntry {
+    pub fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+
+    pub fn history(&self) -> Vec<RunEvent> {
+        self.history
+            .lock()
+            .map(|history| history.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn revision(&self) -> u64 {
+        *self.revision.borrow()
+    }
+
+    pub fn revision_receiver(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    pub fn completion(&self) -> Option<RunCompletion> {
+        self.completion.borrow().clone()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.completion.borrow().is_some()
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.with_control(|control| {
+            control.cancel();
+        })
+        .is_some()
+    }
+
+    pub fn steer(&self, text: impl Into<String>) -> bool {
+        let text = text.into();
+        self.with_control(|control| control.steer(text.clone()))
+            .unwrap_or(false)
+    }
+
+    pub fn approve(&self, execution_id: impl Into<String>) -> bool {
+        let execution_id = execution_id.into();
+        self.with_control(|control| control.approve(execution_id.clone()))
+            .unwrap_or(false)
+    }
+
+    pub fn deny(&self, execution_id: impl Into<String>, reason: impl Into<String>) -> bool {
+        let execution_id = execution_id.into();
+        let reason = reason.into();
+        self.with_control(|control| control.deny(execution_id.clone(), reason.clone()))
+            .unwrap_or(false)
+    }
+
+    async fn wait_completion(&self) -> RunCompletion {
+        let mut receiver = self.completion.clone();
+        loop {
+            let value = receiver.borrow_and_update().clone();
+            if let Some(completion) = value {
+                return completion;
+            }
+            if receiver.changed().await.is_err() {
+                return RunCompletion::Failed("runtime completion channel closed".into());
+            }
+        }
+    }
+
+    fn append_event(&self, event: RunEvent) {
+        if let Ok(mut history) = self.history.lock() {
+            history.push(event);
+            self.revision.send_modify(|value| *value = value.saturating_add(1));
+        }
+    }
+
+    fn notify_finished(&self) {
+        self.revision
+            .send_modify(|value| *value = value.saturating_add(1));
+    }
+
+    fn with_control<T>(&self, operation: impl FnOnce(&RunControl) -> T) -> Option<T> {
+        self.control
+            .lock()
+            .ok()
+            .and_then(|control| control.as_ref().map(operation))
+    }
+}
+
+pub struct StartedChat {
+    pub run_id: String,
+    pub conversation_id: String,
+    pub user_message: crate::db::Message,
+    pub entry: Arc<RunEntry>,
+}
+
+#[derive(Default)]
+struct RunRegistry {
+    entries: HashMap<String, Arc<RunEntry>>,
+    order: VecDeque<String>,
+}
+
+impl RunRegistry {
+    fn insert(&mut self, run_id: String, entry: Arc<RunEntry>) {
+        const MAX_RETAINED_RUNS: usize = 256;
+        if self.entries.len() >= MAX_RETAINED_RUNS {
+            let attempts = self.order.len();
+            for _ in 0..attempts {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&oldest)
+                    .is_some_and(|candidate| candidate.is_finished())
+                {
+                    self.entries.remove(&oldest);
+                    break;
+                }
+                self.order.push_back(oldest);
+            }
+        }
+        self.entries.insert(run_id.clone(), entry);
+        self.order.push_back(run_id);
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeServiceError {
+    #[error("message must not be empty")]
+    EmptyMessage,
+    #[error("requested model channel was not found: {0}")]
+    UnknownChannel(String),
+    #[error("database error: {0}")]
+    Database(#[from] DatabaseError),
+    #[error("runtime task failed: {0}")]
+    Join(String),
+    #[error("runtime failed: {0}")]
+    Runtime(String),
+    #[error("runtime timed out")]
+    Timeout,
+}
+
+impl RuntimeService {
+    pub fn new(config: &AppConfig, db: Database) -> std::io::Result<Self> {
+        let provider = Arc::new(RoutingProvider::new());
+        let workspace = if config.agent.workspace_root_dir.trim().is_empty() {
+            "tmp/rust-agent-workspace"
+        } else {
+            config.agent.workspace_root_dir.trim()
+        };
+        let builtin = BuiltinToolset::new(
+            workspace,
+            config.agent.enable_shell,
+            config.agent.enable_network_tools,
+        )?;
+        let tool_specs = builtin.specs;
+        let tools = Arc::new(builtin.registry);
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let runtime = agent_runtime::runtime_with(provider, tools, sessions);
+        let model = configured_model(config);
+        let timeout = config
+            .agent
+            .task_timeout_minutes
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| Duration::from_secs(minutes.saturating_mul(60)));
+        Ok(Self {
+            runtime,
+            model,
+            tools: tool_specs,
+            timeout,
+            max_turns: config.agent.max_iterations.max(1),
+            db,
+            runs: Arc::new(Mutex::new(RunRegistry::default())),
+        })
+    }
+
+    pub async fn chat(
+        &self,
+        owner_user_id: &str,
+        request: ChatRequest,
+    ) -> Result<ChatResponse, RuntimeServiceError> {
+        let started = self.start_chat(owner_user_id, request).await?;
+        match started.entry.wait_completion().await {
+            RunCompletion::Completed(response) => Ok(*response),
+            RunCompletion::Failed(error) => Err(RuntimeServiceError::Runtime(error)),
+            RunCompletion::TimedOut => Err(RuntimeServiceError::Timeout),
+        }
+    }
+
+    pub async fn start_chat(
+        &self,
+        owner_user_id: &str,
+        request: ChatRequest,
+    ) -> Result<StartedChat, RuntimeServiceError> {
+        if request.message.trim().is_empty() {
+            return Err(RuntimeServiceError::EmptyMessage);
+        }
+        let conversation = match request.conversation_id.as_deref() {
+            Some(id) if !id.is_empty() => self
+                .db
+                .get_conversation(id, false)
+                .await?
+                .ok_or_else(|| DatabaseError::Invalid("conversation not found".into()))?,
+            _ => self
+                .db
+                .create_conversation(owner_user_id, "新对话", "")
+                .await?,
+        };
+        let history = to_agent_history(&self.db.get_messages(&conversation.id).await?);
+        let user_message = self
+            .db
+            .add_message(&conversation.id, "user", &request.message)
+            .await?;
+        let run_id = Uuid::new_v4().to_string();
+        let mut model = self.model.clone();
+        if let Some(requested) = request.model.as_deref().map(str::trim)
+            && !requested.is_empty()
+        {
+            model.model = requested.to_owned();
+        }
+
+        let run_request = RunRequest::new(
+            run_id.clone(),
+            conversation.id.clone(),
+            model,
+            request.message,
+        )
+        .with_history(history)
+        .with_tools(self.tools.clone())
+        .with_max_turns(self.max_turns);
+        let RunHandle {
+            events,
+            control,
+            join,
+        } = self.runtime.start(run_request);
+        let (revision, _) = watch::channel(0u64);
+        let (completion_tx, completion_rx) = watch::channel(None);
+        let entry = Arc::new(RunEntry {
+            conversation_id: conversation.id.clone(),
+            history: Mutex::new(Vec::new()),
+            revision,
+            completion: completion_rx,
+            control: Mutex::new(Some(control)),
+        });
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.insert(run_id.clone(), entry.clone());
+        }
+        let timed_out = Arc::new(AtomicBool::new(false));
+        if let Some(timeout) = self.timeout {
+            let timer_entry = entry.clone();
+            let timer_flag = timed_out.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(timeout).await;
+                if !timer_entry.is_finished() {
+                    timer_flag.store(true, Ordering::SeqCst);
+                    timer_entry.cancel();
+                }
+            });
+        }
+        let db = self.db.clone();
+        let background_entry = entry.clone();
+        let background_run_id = run_id.clone();
+        let background_conversation_id = conversation.id.clone();
+        let background_user_message = user_message.clone();
+        tokio::spawn(async move {
+            let mut events = events;
+            let mut join = join;
+            let mut events_open = true;
+            let run_result = loop {
+                tokio::select! {
+                    event = events.recv(), if events_open => match event {
+                        Some(event) => background_entry.append_event(event),
+                        None => events_open = false,
+                    },
+                    result = &mut join => break result,
+                }
+            };
+            while let Ok(event) = events.try_recv() {
+                background_entry.append_event(event);
+            }
+            let completion = if timed_out.load(Ordering::SeqCst) {
+                let error = "runtime timed out";
+                let _ = db
+                    .add_message(
+                        &background_conversation_id,
+                        "assistant",
+                        &format!("Error: {error}"),
+                    )
+                    .await;
+                RunCompletion::TimedOut
+            } else {
+                match run_result {
+                    Ok(Ok(outcome)) => match db
+                        .add_message(&background_conversation_id, "assistant", &outcome.response)
+                        .await
+                    {
+                        Ok(assistant_message) => {
+                            RunCompletion::Completed(Box::new(ChatResponse {
+                                conversation_id: background_conversation_id.clone(),
+                                run_id: background_run_id.clone(),
+                                user_message: background_user_message.clone(),
+                                assistant_message,
+                                stop_reason: outcome.stop_reason,
+                                usage: outcome.usage,
+                            }))
+                        }
+                        Err(error) => RunCompletion::Failed(error.to_string()),
+                    },
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        let _ = db
+                            .add_message(
+                                &background_conversation_id,
+                                "assistant",
+                                &format!("Error: {message}"),
+                            )
+                            .await;
+                        RunCompletion::Failed(message)
+                    }
+                    Err(error) => RunCompletion::Failed(error.to_string()),
+                }
+            };
+            let _ = completion_tx.send(Some(completion));
+            background_entry.notify_finished();
+        });
+        Ok(StartedChat {
+            run_id,
+            conversation_id: conversation.id,
+            user_message,
+            entry,
+        })
+    }
+
+    pub fn run(&self, run_id: &str) -> Option<Arc<RunEntry>> {
+        self.runs
+            .lock()
+            .ok()
+            .and_then(|runs| runs.entries.get(run_id).cloned())
+    }
+
+    pub fn tool_specs(&self) -> &[ToolSpec] {
+        &self.tools
+    }
+}
+
+fn to_agent_history(messages: &[crate::db::Message]) -> Vec<AgentMessage> {
+    messages
+        .iter()
+        .filter_map(|message| match message.role.as_str() {
+            "user" => Some(AgentMessage::user(message.content.clone())),
+            "assistant" => Some(AgentMessage::assistant(
+                vec![ContentPart::Text {
+                    text: message.content.clone(),
+                }],
+                Vec::new(),
+            )),
+            "system" => Some(AgentMessage::system(message.content.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn configured_model(config: &AppConfig) -> ModelSpec {
+    if !config.ai.channels.is_empty() {
+        let selected = if !config.ai.default_channel.trim().is_empty() {
+            config.ai.channels.get(config.ai.default_channel.trim())
+        } else {
+            config.ai.channels.values().next()
+        };
+        if let Some(channel) = selected {
+            let mut model = ModelSpec {
+                provider: normalized_provider(&channel.provider),
+                model: channel.model.clone(),
+                base_url: non_empty(&channel.base_url),
+                api_key: non_empty(&channel.api_key),
+                max_tokens: channel.max_completion_tokens,
+                headers: channel.headers.clone(),
+                ..ModelSpec::new("", "")
+            };
+            if let Some(context_window) = channel.context_window {
+                model.context_window = context_window;
+            }
+            return model;
+        }
+    }
+    if !config.openai.api_key.trim().is_empty() || !config.openai.model.trim().is_empty() {
+        return model_from_openai(&config.openai);
+    }
+    ModelSpec::new("echo", "echo")
+}
+
+fn model_from_openai(config: &OpenAiConfig) -> ModelSpec {
+    let provider = normalized_provider(&config.provider);
+    ModelSpec {
+        provider,
+        model: if config.model.trim().is_empty() {
+            "gpt-4.1-mini".into()
+        } else {
+            config.model.trim().to_owned()
+        },
+        base_url: non_empty(&config.base_url),
+        api_key: non_empty(&config.api_key),
+        max_tokens: config.max_completion_tokens,
+        headers: config.headers.clone(),
+        ..ModelSpec::new("", "")
+    }
+}
+
+fn normalized_provider(provider: &str) -> String {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "" | "openai_compatible" | "openai" => "openai".into(),
+        "claude" | "anthropic" => "anthropic".into(),
+        "deepseek" => "deepseek".into(),
+        "echo" => "echo".into(),
+        other => other.into(),
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(value.trim().to_owned())
+    }
+}

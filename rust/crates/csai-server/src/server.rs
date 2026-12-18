@@ -1,0 +1,716 @@
+use std::convert::Infallible;
+
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::body::Body;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio_stream::wrappers::ReceiverStream;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+use crate::auth::{AuthError, AuthService, Session};
+use crate::config::AppConfig;
+use crate::db::{Conversation, Database, DatabaseError};
+use crate::runtime::{
+    ChatRequest, ChatResponse, RunCompletion, RuntimeService, RuntimeServiceError,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: AppConfig,
+    pub db: Database,
+    pub auth: AuthService,
+    pub runtime: RuntimeService,
+}
+
+impl AppState {
+    pub async fn new(config: AppConfig) -> Result<Self, ServerBuildError> {
+        let db = Database::connect(&config.database.path).await?;
+        let auth = AuthService::new(
+            db.clone(),
+            config.auth.session_duration_hours,
+            config.version.clone(),
+        );
+        let runtime = RuntimeService::new(&config, db.clone())?;
+        Ok(Self {
+            config,
+            db,
+            auth,
+            runtime,
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServerBuildError {
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+    #[error("failed to initialize agent workspace: {0}")]
+    Workspace(#[from] std::io::Error),
+}
+
+#[derive(Debug)]
+pub enum ApiError {
+    Unauthorized(String),
+    Forbidden(String),
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            Self::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, message),
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
+        };
+        (status, Json(json!({ "error": message }))).into_response()
+    }
+}
+
+impl From<DatabaseError> for ApiError {
+    fn from(error: DatabaseError) -> Self {
+        match error {
+            DatabaseError::Invalid(message) => Self::BadRequest(message),
+            DatabaseError::Sqlx(_) => Self::Internal("database operation failed".into()),
+        }
+    }
+}
+
+impl From<RuntimeServiceError> for ApiError {
+    fn from(error: RuntimeServiceError) -> Self {
+        match error {
+            RuntimeServiceError::EmptyMessage => Self::BadRequest(error.to_string()),
+            RuntimeServiceError::UnknownChannel(_) => Self::BadRequest(error.to_string()),
+            RuntimeServiceError::Database(DatabaseError::Invalid(message)) => {
+                Self::BadRequest(message)
+            }
+            RuntimeServiceError::Database(_)
+            | RuntimeServiceError::Join(_)
+            | RuntimeServiceError::Runtime(_) => Self::Internal("runtime execution failed".into()),
+            RuntimeServiceError::Timeout => Self::Conflict("runtime timed out".into()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Authenticated(Session);
+
+impl FromRequestParts<AppState> for Authenticated {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = bearer_token(parts).ok_or_else(|| ApiError::Unauthorized("session invalid".into()))?;
+        let session = state
+            .auth
+            .validate(token)
+            .ok_or_else(|| ApiError::Unauthorized("session expired".into()))?;
+        Ok(Self(session))
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    let cors = cors_layer(&state.config);
+    Router::new()
+        .route("/health", get(health))
+        .route("/healthz", get(health))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/auth/validate", get(validate))
+        .route("/api/auth/change-password", post(change_password))
+        .route("/api/rbac/me", get(rbac_me))
+        .route(
+            "/api/conversations",
+            get(list_conversations).post(create_conversation),
+        )
+        .route(
+            "/api/conversations/{id}",
+            get(get_conversation)
+                .put(update_conversation)
+                .delete(delete_conversation),
+        )
+        .route(
+            "/api/conversations/{id}/pinned",
+            axum::routing::put(set_conversation_pinned),
+        )
+        .route(
+            "/api/conversations/{id}/project",
+            axum::routing::put(set_conversation_project),
+        )
+        .route("/api/runtime/chat", post(runtime_chat))
+        .route("/api/runtime/tools", get(runtime_tools))
+        .route("/api/runtime/runs", post(start_runtime_run))
+        .route("/api/runtime/runs/{run_id}/events", get(runtime_run_events))
+        .route(
+            "/api/runtime/runs/{run_id}/control",
+            post(runtime_run_control),
+        )
+        .layer(cors)
+        .with_state(state)
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok", "backend": "rust" }))
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Json(payload): Json<LoginRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let session = state
+        .auth
+        .login(&payload.username, &payload.password)
+        .await
+        .map_err(login_error)?;
+    Ok(Json(session_json(&state, &session, true)))
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Json<Value> {
+    state.auth.logout(&authenticated.0.token);
+    Json(json!({ "message": "已退出登录" }))
+}
+
+async fn validate(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Json<Value> {
+    Json(session_json(&state, &authenticated.0, true))
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<ChangePasswordRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .auth
+        .change_password(
+            &authenticated.0,
+            &payload.old_password,
+            &payload.new_password,
+        )
+        .await
+        .map_err(|error| match error {
+            AuthError::WeakPassword | AuthError::SamePassword | AuthError::WrongPassword => {
+                ApiError::BadRequest(error.to_string())
+            }
+            _ => ApiError::Internal("failed to update password".into()),
+        })?;
+    Ok(Json(json!({ "message": "密码已更新，请使用新密码重新登录" })))
+}
+
+async fn rbac_me(authenticated: Authenticated) -> Json<Value> {
+    let session = authenticated.0;
+    Json(json!({
+        "user": session.user,
+        "roles": session.roles,
+        "permissions": session.permissions,
+        "permission_scopes": session.permission_scopes,
+        "scope": session.scope,
+    }))
+}
+
+async fn list_conversations(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<ListConversationsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 1000);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let search = query.search.unwrap_or_default();
+    let project = query.project_id.unwrap_or_default();
+    let (mut conversations, total) = state
+        .db
+        .list_conversations(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            limit,
+            offset,
+            search.trim(),
+            project.trim(),
+        )
+        .await?;
+    if conversations.is_empty() {
+        conversations = Vec::new();
+    }
+    Ok(Json(json!({
+        "conversations": conversations,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+async fn create_conversation(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<CreateConversationRequest>,
+) -> Result<Json<Conversation>, ApiError> {
+    require(&authenticated.0, "chat:write")?;
+    let project_id = payload.project_id.unwrap_or_default();
+    ensure_project_access(&state, &authenticated.0, project_id.trim()).await?;
+    let conversation = state
+        .db
+        .create_conversation(
+            &authenticated.0.user.id,
+            payload.title.as_deref().unwrap_or(""),
+            project_id.trim(),
+        )
+        .await?;
+    Ok(Json(conversation))
+}
+
+async fn get_conversation(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Conversation>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let conversation = state
+        .db
+        .get_conversation(&id, true)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("conversation not found".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    Ok(Json(conversation))
+}
+
+async fn update_conversation(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateConversationRequest>,
+) -> Result<Json<Conversation>, ApiError> {
+    require(&authenticated.0, "chat:write")?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    let title = payload.title.trim();
+    if title.is_empty() {
+        return Err(ApiError::BadRequest("title must not be empty".into()));
+    }
+    if !state.db.update_title(&id, title).await? {
+        return Err(ApiError::NotFound("conversation not found".into()));
+    }
+    state
+        .db
+        .get_conversation(&id, true)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("conversation not found".into()))
+}
+
+async fn delete_conversation(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:delete")?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    if !state.db.delete_conversation(&id).await? {
+        return Err(ApiError::NotFound("conversation not found".into()));
+    }
+    Ok(Json(json!({ "message": "删除成功" })))
+}
+
+async fn set_conversation_pinned(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<SetPinnedRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:write")?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    if !state.db.set_pinned(&id, payload.pinned).await? {
+        return Err(ApiError::NotFound("conversation not found".into()));
+    }
+    Ok(Json(json!({ "message": "更新成功" })))
+}
+
+async fn set_conversation_project(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<SetProjectRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:write")?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    let project_id = payload.project_id.trim();
+    ensure_project_access(&state, &authenticated.0, project_id).await?;
+    if !state.db.set_project(&id, project_id).await? {
+        return Err(ApiError::NotFound("conversation not found".into()));
+    }
+    Ok(Json(json!({ "success": true, "projectId": project_id })))
+}
+
+async fn runtime_chat(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<ChatRequest>,
+) -> Result<Json<ChatResponse>, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    require(&authenticated.0, "chat:write")?;
+    if let Some(conversation_id) = payload.conversation_id.as_deref()
+        && !conversation_id.is_empty()
+    {
+        ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
+    }
+    let response = state
+        .runtime
+        .chat(&authenticated.0.user.id, payload)
+        .await?;
+    Ok(Json(response))
+}
+
+async fn runtime_tools(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    Ok(Json(json!({ "tools": state.runtime.tool_specs() })))
+}
+
+async fn start_runtime_run(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<ChatRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    require(&authenticated.0, "chat:write")?;
+    if let Some(conversation_id) = payload.conversation_id.as_deref()
+        && !conversation_id.is_empty()
+    {
+        ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
+    }
+    let started = state
+        .runtime
+        .start_chat(&authenticated.0.user.id, payload)
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "runId": started.run_id,
+            "conversationId": started.conversation_id,
+            "userMessage": started.user_message,
+        })),
+    ))
+}
+
+async fn runtime_run_events(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(run_id): Path<String>,
+) -> Result<Response, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let entry = state
+        .runtime
+        .run(&run_id)
+        .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
+    let mut revision_receiver = entry.revision_receiver();
+    let (sender, receiver) =
+        tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(128);
+    tokio::spawn(async move {
+        let mut sent = 0usize;
+        loop {
+            revision_receiver.borrow_and_update();
+            let history = entry.history();
+            for event in history.iter().skip(sent) {
+                let Ok(line) = serde_json::to_string(&json!({
+                    "type": "event",
+                    "run_id": run_id,
+                    "event": event,
+                })) else {
+                    continue;
+                };
+                if sender
+                    .send(Ok(format!("{line}\n").into_bytes()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            sent = history.len();
+            if let Some(completion) = entry.completion() {
+                let terminal = match completion {
+                    RunCompletion::Completed(response) => json!({
+                        "type": "completed",
+                        "run_id": run_id,
+                        "response": response,
+                    }),
+                    RunCompletion::Failed(error) => json!({
+                        "type": "failed",
+                        "run_id": run_id,
+                        "error": error,
+                    }),
+                    RunCompletion::TimedOut => json!({
+                        "type": "timed_out",
+                        "run_id": run_id,
+                    }),
+                };
+                let _ = sender
+                    .send(Ok(format!("{terminal}\n").into_bytes()))
+                    .await;
+                return;
+            }
+            if sender.is_closed() || revision_receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receiver);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/x-ndjson")
+        .header("cache-control", "no-cache")
+        .body(Body::from_stream(stream))
+        .map_err(|error| ApiError::Internal(error.to_string()))
+}
+
+async fn runtime_run_control(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(run_id): Path<String>,
+    Json(payload): Json<RunControlRequest>,
+) -> Result<StatusCode, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    let entry = state
+        .runtime
+        .run(&run_id)
+        .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
+    let accepted = match payload.action.as_str() {
+        "cancel" => entry.cancel(),
+        "steer" => {
+            let text = payload.text.unwrap_or_default();
+            if text.trim().is_empty() {
+                return Err(ApiError::BadRequest("steer requires text".into()));
+            }
+            entry.steer(text)
+        }
+        "approve" => {
+            let execution_id = valid_execution_id(payload.execution_id)?;
+            entry.approve(execution_id)
+        }
+        "deny" => {
+            let execution_id = valid_execution_id(payload.execution_id)?;
+            entry.deny(
+                execution_id,
+                payload
+                    .reason
+                    .filter(|reason| !reason.trim().is_empty())
+                    .unwrap_or_else(|| "denied".into()),
+            )
+        }
+        action => {
+            return Err(ApiError::BadRequest(format!(
+                "unsupported control action: {action}"
+            )));
+        }
+    };
+    if accepted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::Conflict("run is no longer accepting control".into()))
+    }
+}
+
+fn valid_execution_id(execution_id: Option<String>) -> Result<String, ApiError> {
+    execution_id
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ApiError::BadRequest("executionId is required".into()))
+}
+
+async fn ensure_conversation_access(
+    state: &AppState,
+    session: &Session,
+    id: &str,
+) -> Result<(), ApiError> {
+    if state.db.get_conversation(id, false).await?.is_none() {
+        return Err(ApiError::NotFound("conversation not found".into()));
+    }
+    if !state
+        .db
+        .user_can_access(
+            &session.user.id,
+            &session.scope,
+            "conversation",
+            id,
+        )
+        .await?
+    {
+        return Err(ApiError::Forbidden("conversation access denied".into()));
+    }
+    Ok(())
+}
+
+async fn ensure_project_access(
+    state: &AppState,
+    session: &Session,
+    project_id: &str,
+) -> Result<(), ApiError> {
+    if project_id.is_empty() {
+        return Ok(());
+    }
+    if state
+        .db
+        .user_can_access_project(&session.user.id, &session.scope, project_id)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden("project access denied".into()))
+    }
+}
+
+fn require(session: &Session, permission: &str) -> Result<(), ApiError> {
+    if session.has_permission(permission) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(format!(
+            "missing permission: {permission}"
+        )))
+    }
+}
+
+fn bearer_token(parts: &Parts) -> Option<&str> {
+    let raw = parts.headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
+fn session_json(state: &AppState, session: &Session, include_token: bool) -> Value {
+    let mut value = json!({
+        "expires_at": session.expires_at,
+        "session_duration_hr": state.auth.session_duration_hours(),
+        "app_version": state.auth.version(),
+        "user": session.user,
+        "roles": session.roles,
+        "permissions": session.permissions,
+        "permission_scopes": session.permission_scopes,
+        "scope": session.scope,
+    });
+    if include_token {
+        value["token"] = json!(session.token);
+    }
+    value
+}
+
+fn login_error(error: AuthError) -> ApiError {
+    match error {
+        AuthError::InvalidCredentials | AuthError::Disabled => {
+            ApiError::Unauthorized("invalid username or password".into())
+        }
+        _ => ApiError::Internal("login failed".into()),
+    }
+}
+
+fn cors_layer(config: &AppConfig) -> CorsLayer {
+    let layer = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE]);
+    let origins = config
+        .server
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .collect::<Vec<_>>();
+    if origins.is_empty() {
+        layer
+    } else {
+        layer.allow_origin(AllowOrigin::list(origins))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangePasswordRequest {
+    #[serde(default)]
+    old_password: String,
+    #[serde(default)]
+    new_password: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListConversationsQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    search: Option<String>,
+    project_id: Option<String>,
+    #[allow(dead_code)]
+    sort_by: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateConversationRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateConversationRequest {
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetPinnedRequest {
+    #[serde(default)]
+    pinned: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetProjectRequest {
+    #[serde(default)]
+    project_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunControlRequest {
+    action: String,
+    #[serde(default)]
+    execution_id: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}

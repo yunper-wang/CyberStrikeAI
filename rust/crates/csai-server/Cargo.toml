@@ -1,0 +1,33 @@
+[package]
+name = "csai-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-core = { path = "../agent-core" }
+agent-builtin-tools = { path = "../agent-builtin-tools" }
+agent-provider = { path = "../agent-provider" }
+agent-runtime = { path = "../agent-runtime" }
+agent-session = { path = "../agent-session" }
+agent-tools = { path = "../agent-tools" }
+axum.workspace = true
+bcrypt.workspace = true
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+tower.workspace = true

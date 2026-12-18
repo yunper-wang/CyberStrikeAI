@@ -1,6 +1,6 @@
-# CyberStrikeAI Rust Agent Runtime
+# CyberStrikeAI Rust Runtime 与后端迁移
 
-这是 CyberStrikeAI 的 Rust 原生 Agent Runtime。Go 业务和现有 Pi Worker 暂不受影响。
+这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，正在替代 Go 服务中的核心 HTTP 能力；Go 实现继续作为未迁移业务模块和兼容回滚路径保留。
 
 ## 结构
 
@@ -12,6 +12,8 @@
 | `agent-session` | `SessionStore` 抽象、内存实现与 JSONL 会话持久化 |
 | `agent-runtime` | Run 状态机、工具循环、取消、steering、压缩、虚拟工具、子代理与 Workflow |
 | `agent-host` | JSONL stdio 与 HTTP 宿主适配层 |
+| `agent-builtin-tools` | 受工作区约束的文件读写、目录枚举、正则检索，以及可选 shell / HTTP 工具 |
+| `csai-server` | 产品 HTTP 服务、SQLite 兼容数据层、认证/RBAC、会话与 Rust Runtime 执行闭环 |
 
 ## Go 宿主接入
 
@@ -60,6 +62,48 @@ Go 侧把 `RunRequest`、模型配置、历史消息与工具定义写入 Rust `
 - `Workflow`：顺序步骤执行，支持 `{{input}}` 与 `{{previous}}` 模板变量
 - `agent-host`：stdio JSONL、HTTP 运行控制、NDJSON 事件订阅、健康检查、可选 Bearer 鉴权与已完成 Run 的有界保留
 - `run_id + call_id` 生成确定性 `execution_id`
+
+## Rust 主服务
+
+`csai-server` 是后端迁移的服务入口。它读取现有 `config.yaml` 中的 `server`、`database`、`auth`、`ai`、`openai` 和 `agent` 配置，并直接打开现有 SQLite 数据库；首次连接空数据库时会载入完整产品 schema。
+
+```sh
+cargo run -p csai-server -- --config config.yaml
+```
+
+也可用 `--host`、`--port` 覆盖监听地址。首次创建空数据库时，可通过 `CSAI_ADMIN_PASSWORD` 指定初始管理员密码；未设置时会生成一次性密码并输出到 stderr。密码哈希兼容现有 bcrypt 与旧版 `sha256` 格式。
+
+已迁移的核心能力：
+
+- 会话鉴权：`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/validate`、`POST /api/auth/change-password`
+- RBAC 身份：`GET /api/rbac/me`，权限从现有 `rbac_*` 表读取，资源范围按 `all` / `assigned` 生效
+- 对话管理：`GET/POST /api/conversations`、`GET/PUT/DELETE /api/conversations/{id}`、置顶和项目绑定
+- 资源隔离：非全局用户只能访问自己创建或通过 `rbac_resource_assignments` 获得授权的对话与项目
+- Rust Runtime 同步执行：`POST /api/runtime/chat`
+- Rust Runtime 异步执行：`POST /api/runtime/runs`，返回 `202` 与 `runId`
+- 事件重放与实时输出：`GET /api/runtime/runs/{run_id}/events`，返回 `application/x-ndjson`，先重放历史事件再持续推送，最终输出 `completed` / `failed` / `timed_out`
+- Run 控制：`POST /api/runtime/runs/{run_id}/control`，支持 `cancel`、`steer`、`approve`、`deny`
+- 工具发现：`GET /api/runtime/tools`
+- 健康检查：`GET /health`、`GET /healthz`
+
+Runtime 直接持有 Rust `agent-builtin-tools` 注册表，不再依赖 Go 工具回调。默认工具为 `read_file`、`write_file`、`list_files`、`grep`，全部限制在 `agent.workspace_root_dir` 内并阻止路径穿越与符号链接逃逸：
+
+```yaml
+agent:
+  max_iterations: 32
+  task_timeout_minutes: 10
+  workspace_root_dir: tmp/rust-agent-workspace
+  enable_shell: false
+  enable_network_tools: false
+```
+
+`shell` 与 `http_fetch` 默认关闭，只有显式开启后才注册给 Runtime。开启 shell 后会使用工作区作为当前目录、强制超时、限制输出大小，并响应 Run 的取消信号。
+
+模型渠道沿用现有配置：`ai.channels` + `ai.default_channel` 优先，其次是 `openai`，都没有配置时使用 `echo`。API Key 只在服务端读取，不接受浏览器在请求中传入。
+
+### 迁移边界
+
+当前 Rust 主服务覆盖认证、资源隔离、对话数据层和原生 Agent 执行主链路。Go 中尚未迁移到 Rust 的业务模块包括资产与漏洞管理、深度测评、任务队列、插件与外部 MCP、知识库、ASM、C2、机器人、报告、备份恢复、审计与更新系统；React 前端继续作为独立客户端。API、SSE/WS、SQLite 写入格式和长时故障恢复仍需按模块做兼容验收后切换，不能仅凭服务可启动就删除 Go 路径。
 
 ## 宿主协议
 
@@ -133,6 +177,7 @@ cd rust
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p agent-runtime --example echo
+cargo run -p csai-server -- --config ../config.yaml
 ```
 
 `DeepSeekProvider` 通过 `DEEPSEEK_API_KEY` 和可选的 `DEEPSEEK_BASE_URL` 接入真实模型：

@@ -7,6 +7,8 @@ members = [
     "crates/agent-session",
     "crates/agent-runtime",
     "crates/agent-host",
+    "crates/agent-builtin-tools",
+    "crates/csai-server",
 ]
 
 [workspace.package]
@@ -17,13 +19,24 @@ license = "Apache-2.0"
 [workspace.dependencies]
 async-trait = "0.1"
 axum = "0.8"
+bcrypt = "0.17"
+chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
+hex = "0.4"
 jsonschema = "0.66"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors"] }
+uuid = { version = "1", features = ["serde", "v4"] }

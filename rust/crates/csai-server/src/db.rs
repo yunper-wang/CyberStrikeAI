@@ -1,0 +1,765 @@
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Row, SqlitePool};
+use uuid::Uuid;
+
+const APPLICATION_SCHEMA: &str =
+    include_str!("../../../../internal/database/schemas/application.sql");
+
+const CORE_COMPAT_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS rbac_users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rbac_roles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'assigned',
+    is_system INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rbac_permissions (
+    key TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rbac_user_roles (
+    user_id TEXT NOT NULL,
+    role_id TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (user_id, role_id)
+);
+CREATE TABLE IF NOT EXISTS rbac_role_permissions (
+    role_id TEXT NOT NULL,
+    permission_key TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (role_id, permission_key)
+);
+CREATE TABLE IF NOT EXISTS rbac_resource_assignments (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    UNIQUE(user_id, resource_type, resource_id)
+);
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    role_name TEXT NOT NULL DEFAULT '默认',
+    agent_mode TEXT NOT NULL DEFAULT 'eino_single',
+    last_react_input TEXT,
+    last_react_output TEXT,
+    pi_session_revision INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER DEFAULT 0,
+    webshell_connection_id TEXT,
+    project_id TEXT,
+    owner_user_id TEXT
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    mcp_execution_ids TEXT,
+    turn_started_at DATETIME,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    reasoning_content TEXT
+);
+"#;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DatabaseError {
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Database {
+    pool: SqlitePool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub role_name: String,
+    pub agent_mode: String,
+    pub pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub conversation_id: String,
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_execution_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserAuthRow {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub password_hash: String,
+    pub enabled: bool,
+    pub roles: Vec<String>,
+    pub permissions: Vec<String>,
+    pub scope: String,
+}
+
+impl Database {
+    pub async fn connect(path: impl AsRef<Path>) -> Result<Self, DatabaseError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                DatabaseError::Invalid(format!(
+                    "failed to create database directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(options)
+            .await?;
+        let database = Self { pool };
+        database.initialize_schema().await?;
+        Ok(database)
+    }
+
+    async fn initialize_schema(&self) -> Result<(), DatabaseError> {
+        let objects: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")
+                .fetch_one(&self.pool)
+                .await?;
+        if objects == 0 {
+            sqlx::raw_sql(APPLICATION_SCHEMA)
+                .execute(&self.pool)
+                .await?;
+        } else {
+            sqlx::raw_sql(CORE_COMPAT_SCHEMA)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub async fn list_conversations(
+        &self,
+        user_id: &str,
+        scope: &str,
+        limit: i64,
+        offset: i64,
+        search: &str,
+        project_filter: &str,
+    ) -> Result<(Vec<Conversation>, i64), DatabaseError> {
+        let pattern = format!("%{search}%");
+        let project_any = project_filter.is_empty();
+        let project_none = project_filter == "__none__";
+        let project_id = project_filter;
+        let rows = sqlx::query(
+            r#"
+            SELECT c.id, c.title, COALESCE(c.project_id, '') AS project_id,
+                   COALESCE(c.role_name, '默认') AS role_name,
+                   COALESCE(c.agent_mode, 'eino_single') AS agent_mode,
+                   COALESCE(c.pinned, 0) AS pinned,
+                   c.created_at, c.updated_at
+            FROM conversations c
+            WHERE (? = 'all'
+                   OR COALESCE(c.owner_user_id, '') = ?
+                   OR EXISTS (
+                       SELECT 1 FROM rbac_resource_assignments a
+                       WHERE a.user_id = ? AND a.resource_type = 'conversation'
+                         AND a.resource_id = c.id
+                   ))
+              AND (? = '' OR c.title LIKE ?
+                   OR EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.conversation_id = c.id AND m.content LIKE ?
+                   ))
+              AND (? = 1
+                   OR (? = 1 AND COALESCE(c.project_id, '') = '')
+                   OR (? = 0 AND ? = 0 AND COALESCE(c.project_id, '') = ?))
+            ORDER BY COALESCE(c.pinned, 0) DESC, c.updated_at DESC
+            LIMIT ? OFFSET ?
+            "#,
+        )
+        .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(search)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(i64::from(project_any))
+        .bind(i64::from(project_none))
+        .bind(i64::from(project_none))
+        .bind(i64::from(project_any))
+        .bind(project_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let total: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM conversations c
+            WHERE (? = 'all'
+                   OR COALESCE(c.owner_user_id, '') = ?
+                   OR EXISTS (
+                       SELECT 1 FROM rbac_resource_assignments a
+                       WHERE a.user_id = ? AND a.resource_type = 'conversation'
+                         AND a.resource_id = c.id
+                   ))
+              AND (? = '' OR c.title LIKE ?
+                   OR EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.conversation_id = c.id AND m.content LIKE ?
+                   ))
+              AND (? = 1
+                   OR (? = 1 AND COALESCE(c.project_id, '') = '')
+                   OR (? = 0 AND ? = 0 AND COALESCE(c.project_id, '') = ?))
+            "#,
+        )
+        .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(search)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(i64::from(project_any))
+        .bind(i64::from(project_none))
+        .bind(i64::from(project_none))
+        .bind(i64::from(project_any))
+        .bind(project_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let conversations = rows
+            .iter()
+            .map(|row| Conversation {
+                id: row.get("id"),
+                title: row.get("title"),
+                project_id: non_empty(row.get::<String, _>("project_id")),
+                role_name: row.get("role_name"),
+                agent_mode: row.get("agent_mode"),
+                pinned: row.get::<i64, _>("pinned") != 0,
+                created_at: row.get("created_at"),
+                updated_at: row.get("updated_at"),
+                messages: Vec::new(),
+            })
+            .collect();
+        Ok((conversations, total))
+    }
+
+    pub async fn create_conversation(
+        &self,
+        owner_user_id: &str,
+        title: &str,
+        project_id: &str,
+    ) -> Result<Conversation, DatabaseError> {
+        let title = if title.trim().is_empty() {
+            "新对话"
+        } else {
+            title.trim()
+        };
+        let project_id = project_id.trim();
+        if !project_id.is_empty() {
+            self.validate_active_project(project_id).await?;
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = sqlite_time_now();
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO conversations
+                (id, title, created_at, updated_at, role_name, agent_mode, project_id, owner_user_id)
+            VALUES (?, ?, ?, ?, '默认', 'rust_native', NULLIF(?, ''), ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(title)
+        .bind(&now)
+        .bind(&now)
+        .bind(project_id)
+        .bind(owner_user_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO rbac_resource_assignments
+                (id, user_id, resource_type, resource_id, created_at)
+            VALUES (?, ?, 'conversation', ?, ?)
+            "#,
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(owner_user_id)
+        .bind(&id)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(Conversation {
+            id,
+            title: title.to_owned(),
+            project_id: non_empty(project_id.to_owned()),
+            role_name: "默认".into(),
+            agent_mode: "rust_native".into(),
+            pinned: false,
+            created_at: now.clone(),
+            updated_at: now,
+            messages: Vec::new(),
+        })
+    }
+
+    pub async fn get_conversation(
+        &self,
+        id: &str,
+        include_messages: bool,
+    ) -> Result<Option<Conversation>, DatabaseError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, title, COALESCE(project_id, '') AS project_id,
+                   COALESCE(role_name, '默认') AS role_name,
+                   COALESCE(agent_mode, 'eino_single') AS agent_mode,
+                   COALESCE(pinned, 0) AS pinned,
+                   created_at, updated_at
+            FROM conversations WHERE id = ?
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let messages = if include_messages {
+            self.get_messages(id).await?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(Conversation {
+            id: row.get("id"),
+            title: row.get("title"),
+            project_id: non_empty(row.get::<String, _>("project_id")),
+            role_name: row.get("role_name"),
+            agent_mode: row.get("agent_mode"),
+            pinned: row.get::<i64, _>("pinned") != 0,
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+            messages,
+        }))
+    }
+
+    pub async fn get_messages(&self, conversation_id: &str) -> Result<Vec<Message>, DatabaseError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, conversation_id, role, content,
+                   COALESCE(reasoning_content, '') AS reasoning_content,
+                   mcp_execution_ids, created_at, updated_at
+            FROM messages
+            WHERE conversation_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )
+        .bind(conversation_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| Message {
+                id: row.get("id"),
+                conversation_id: row.get("conversation_id"),
+                role: row.get("role"),
+                content: row.get("content"),
+                reasoning_content: non_empty(row.get::<String, _>("reasoning_content")),
+                mcp_execution_ids: row
+                    .get::<Option<String>, _>("mcp_execution_ids")
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
+                created_at: row.get("created_at"),
+                updated_at: row.get("updated_at"),
+            })
+            .collect())
+    }
+
+    pub async fn add_message(
+        &self,
+        conversation_id: &str,
+        role: &str,
+        content: &str,
+    ) -> Result<Message, DatabaseError> {
+        let id = Uuid::new_v4().to_string();
+        let now = sqlite_time_now();
+        let mut transaction = self.pool.begin().await?;
+        let result = sqlx::query(
+            r#"
+            INSERT INTO messages
+                (id, conversation_id, role, content, reasoning_content, mcp_execution_ids,
+                 turn_started_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, '', '', NULL, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(conversation_id)
+        .bind(role)
+        .bind(content)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(DatabaseError::Invalid("conversation not found".into()));
+        }
+        sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(conversation_id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(Message {
+            id,
+            conversation_id: conversation_id.to_owned(),
+            role: role.to_owned(),
+            content: content.to_owned(),
+            reasoning_content: None,
+            mcp_execution_ids: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub async fn update_title(&self, id: &str, title: &str) -> Result<bool, DatabaseError> {
+        let now = sqlite_time_now();
+        let result = sqlx::query("UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?")
+            .bind(title.trim())
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn set_pinned(&self, id: &str, pinned: bool) -> Result<bool, DatabaseError> {
+        let result = sqlx::query("UPDATE conversations SET pinned = ? WHERE id = ?")
+            .bind(i64::from(pinned))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn set_project(&self, id: &str, project_id: &str) -> Result<bool, DatabaseError> {
+        if !project_id.is_empty() {
+            self.validate_active_project(project_id).await?;
+        }
+        let result = sqlx::query(
+            "UPDATE conversations SET project_id = NULLIF(?, ''), updated_at = ? WHERE id = ?",
+        )
+        .bind(project_id)
+        .bind(sqlite_time_now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn delete_conversation(&self, id: &str) -> Result<bool, DatabaseError> {
+        let result = sqlx::query("DELETE FROM conversations WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn user_can_access(
+        &self,
+        user_id: &str,
+        scope: &str,
+        resource_type: &str,
+        resource_id: &str,
+    ) -> Result<bool, DatabaseError> {
+        if scope == "all" {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?)",
+            )
+            .bind(resource_id)
+            .fetch_one(&self.pool)
+            .await?;
+            return Ok(exists != 0);
+        }
+        let allowed: i64 = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM conversations c
+                WHERE c.id = ? AND (
+                    COALESCE(c.owner_user_id, '') = ?
+                    OR EXISTS (
+                        SELECT 1 FROM rbac_resource_assignments a
+                        WHERE a.user_id = ? AND a.resource_type = ? AND a.resource_id = c.id
+                    )
+                )
+            )
+            "#,
+        )
+        .bind(resource_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(resource_type)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(allowed != 0)
+    }
+
+    pub async fn user_can_access_project(
+        &self,
+        user_id: &str,
+        scope: &str,
+        project_id: &str,
+    ) -> Result<bool, DatabaseError> {
+        if scope == "all" {
+            let exists: i64 =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?)")
+                    .bind(project_id)
+                    .fetch_one(&self.pool)
+                    .await?;
+            return Ok(exists != 0);
+        }
+        let allowed: i64 = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM projects p
+                WHERE p.id = ? AND (
+                    COALESCE(p.owner_user_id, '') = ?
+                    OR EXISTS (
+                        SELECT 1 FROM rbac_resource_assignments a
+                        WHERE a.user_id = ? AND a.resource_type = 'project'
+                          AND a.resource_id = p.id
+                    )
+                )
+            )
+            "#,
+        )
+        .bind(project_id)
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(allowed != 0)
+    }
+
+    async fn validate_active_project(&self, project_id: &str) -> Result<(), DatabaseError> {
+        let status =
+            sqlx::query_scalar::<_, String>("SELECT status FROM projects WHERE id = ?")
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        match status.as_deref() {
+            None => Err(DatabaseError::Invalid("project not found".into())),
+            Some("archived") => Err(DatabaseError::Invalid(
+                "project is archived and cannot accept conversations".into(),
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+
+    pub async fn find_user_for_auth(
+        &self,
+        username: &str,
+    ) -> Result<Option<UserAuthRow>, DatabaseError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, username, display_name, password_hash, enabled
+            FROM rbac_users WHERE username = ?
+            "#,
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let user_id: String = row.get("id");
+        let role_rows = sqlx::query(
+            r#"
+            SELECT r.name, r.scope
+            FROM rbac_roles r
+            JOIN rbac_user_roles ur ON ur.role_id = r.id
+            WHERE ur.user_id = ?
+            "#,
+        )
+        .bind(&user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let roles = role_rows
+            .iter()
+            .map(|role| role.get::<String, _>("name"))
+            .collect::<Vec<_>>();
+        let scope = if role_rows
+            .iter()
+            .any(|role| role.get::<String, _>("scope") == "all")
+        {
+            "all"
+        } else {
+            "assigned"
+        };
+        let permissions = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT DISTINCT rp.permission_key
+            FROM rbac_role_permissions rp
+            JOIN rbac_user_roles ur ON ur.role_id = rp.role_id
+            WHERE ur.user_id = ?
+            ORDER BY rp.permission_key
+            "#,
+        )
+        .bind(&user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(Some(UserAuthRow {
+            id: user_id,
+            username: row.get("username"),
+            display_name: row.get("display_name"),
+            password_hash: row.get("password_hash"),
+            enabled: row.get::<i64, _>("enabled") != 0,
+            roles,
+            permissions,
+            scope: scope.into(),
+        }))
+    }
+
+    pub async fn bootstrap_admin(
+        &self,
+        username: &str,
+        password_hash: &str,
+        permissions: &[&str],
+    ) -> Result<bool, DatabaseError> {
+        let mut transaction = self.pool.begin().await?;
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rbac_users")
+            .fetch_one(&mut *transaction)
+            .await?;
+        if users > 0 {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        let now = sqlite_time_now();
+        let user_id = Uuid::new_v4().to_string();
+        let role_id = "builtin-admin".to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO rbac_roles
+                (id, name, description, scope, is_system, created_at, updated_at)
+            VALUES (?, '管理员', '内置管理员角色', 'all', 1, ?, ?)
+            "#,
+        )
+        .bind(&role_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO rbac_users
+                (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 1, 1, ?, ?)
+            "#,
+        )
+        .bind(&user_id)
+        .bind(username)
+        .bind(username)
+        .bind(password_hash)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(&user_id)
+        .bind(&role_id)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await?;
+        for permission in permissions {
+            sqlx::query(
+                "INSERT OR IGNORE INTO rbac_permissions (key, description, created_at) VALUES (?, '', ?)",
+            )
+            .bind(permission)
+            .bind(&now)
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(&role_id)
+            .bind(permission)
+            .bind(&now)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn update_password_hash(
+        &self,
+        user_id: &str,
+        password_hash: &str,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query("UPDATE rbac_users SET password_hash = ?, updated_at = ? WHERE id = ?")
+            .bind(password_hash)
+            .bind(sqlite_time_now())
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+pub fn sqlite_time_now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn non_empty(value: String) -> Option<String> {
+    if value.is_empty() { None } else { Some(value) }
+}
