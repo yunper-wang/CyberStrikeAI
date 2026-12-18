@@ -117,7 +117,7 @@ impl RunEntry {
             .unwrap_or(false)
     }
 
-    async fn wait_completion(&self) -> RunCompletion {
+    pub(crate) async fn wait_completion(&self) -> RunCompletion {
         let mut receiver = self.completion.clone();
         loop {
             let value = receiver.borrow_and_update().clone();

@@ -18,8 +18,12 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::auth::{AuthError, AuthService, Session, hash_password};
 use crate::assets::{Asset, AssetBulkPatch, AssetFilter};
+use crate::batch::{BatchQueueFilter, NewBatchQueue};
 use crate::config::AppConfig;
 use crate::db::{Conversation, Database, DatabaseError};
+use crate::hitl::{
+    HitlConversationConfig, HitlFilter, normalize_default_mode, normalize_mode, normalize_reviewer,
+};
 use crate::operations::AuditFilter;
 use crate::projects::{ProjectFactUpdate, ProjectUpdate};
 use crate::runtime::{
@@ -308,6 +312,96 @@ pub fn router(state: AppState) -> Router {
         .route("/api/audit/logs", get(list_audit_logs))
         .route("/api/audit/logs/export", get(export_audit_logs))
         .route("/api/audit/logs/{id}", get(get_audit_log))
+        .route("/api/hitl/pending", get(list_hitl_pending))
+        .route(
+            "/api/hitl/logs",
+            get(list_hitl_logs).delete(delete_hitl_logs),
+        )
+        .route("/api/hitl/logs/{id}", get(get_hitl_log))
+        .route("/api/hitl/decision", post(decide_hitl_interrupt))
+        .route("/api/hitl/dismiss", post(dismiss_hitl_interrupt))
+        .route(
+            "/api/hitl/config",
+            axum::routing::put(upsert_hitl_conversation_config),
+        )
+        .route(
+            "/api/hitl/config/{conversation_id}",
+            get(get_hitl_conversation_config),
+        )
+        .route(
+            "/api/hitl/config/{conversation_id}/human-approval",
+            axum::routing::put(require_hitl_human_approval),
+        )
+        .route(
+            "/api/hitl/tool-whitelist",
+            get(get_hitl_tool_whitelist)
+                .put(set_hitl_tool_whitelist)
+                .post(merge_hitl_tool_whitelist),
+        )
+        .route(
+            "/api/hitl/default-config",
+            get(get_hitl_default_config).put(update_hitl_default_config),
+        )
+        .route(
+            "/api/hitl/default-reviewer",
+            get(get_hitl_default_config).put(update_hitl_default_reviewer),
+        )
+        .route(
+            "/api/hitl/audit-strategy",
+            get(get_hitl_audit_strategy).put(update_hitl_audit_strategy),
+        )
+        .route(
+            "/api/batch-tasks",
+            get(list_batch_queues).post(create_batch_queue),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}",
+            get(get_batch_queue).delete(delete_batch_queue),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/start",
+            post(start_batch_queue),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/rerun",
+            post(rerun_batch_queue),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/pause",
+            post(pause_batch_queue),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/metadata",
+            axum::routing::put(update_batch_queue_metadata),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/schedule",
+            axum::routing::put(update_batch_queue_schedule),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/schedule-enabled",
+            axum::routing::put(set_batch_queue_schedule_enabled),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/tasks",
+            post(add_batch_task),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/tasks/{task_id}",
+            axum::routing::put(update_batch_task).delete(delete_batch_task),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/tasks/{task_id}/run",
+            post(run_single_batch_task),
+        )
+        .route("/api/agent", post(runtime_chat))
+        .route("/api/eino-agent", post(runtime_chat))
+        .route("/api/agent/runs", post(start_runtime_run))
+        .route("/api/multi-agent/runs", post(start_runtime_run))
+        .route("/api/eino-agent/runs", post(start_runtime_run))
+        .route("/api/agent/runs/{run_id}", get(runtime_run_status))
+        .route("/api/multi-agent/runs/{run_id}", get(runtime_run_status))
+        .route("/api/eino-agent/runs/{run_id}", get(runtime_run_status))
         .route("/api/runtime/chat", post(runtime_chat))
         .route("/api/runtime/tools", get(runtime_tools))
         .route("/api/runtime/runs", post(start_runtime_run))
@@ -812,6 +906,30 @@ fn merge_config_value(
     }
 }
 
+fn persist_config_document(state: &AppState, document: &serde_yaml::Value) -> Result<(), ApiError> {
+    let serialized = serde_yaml::to_string(document)
+        .map_err(|error| ApiError::Internal(format!("failed to serialize configuration: {error}")))?;
+    let Some(path) = state.config_path.as_deref() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            ApiError::Internal(format!("failed to create config directory: {error}"))
+        })?;
+    }
+    if path.exists() {
+        std::fs::copy(path, format!("{}.backup", path.display()))
+            .map_err(|error| ApiError::Internal(format!("failed to back up configuration: {error}")))?;
+    }
+    let temporary = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&temporary, serialized)
+        .map_err(|error| ApiError::Internal(format!("failed to write configuration: {error}")))?;
+    std::fs::rename(&temporary, path)
+        .map_err(|error| ApiError::Internal(format!("failed to replace configuration: {error}")))
+}
+
 async fn get_config(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -863,29 +981,7 @@ async fn update_config(
             target.insert(key, value);
         }
     }
-    let serialized = serde_yaml::to_string(&*document)
-        .map_err(|error| ApiError::Internal(format!("failed to serialize configuration: {error}")))?;
-    if let Some(path) = state.config_path.as_deref() {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                ApiError::Internal(format!("failed to create config directory: {error}"))
-            })?;
-        }
-        if path.exists() {
-            std::fs::copy(path, format!("{}.backup", path.display())).map_err(|error| {
-                ApiError::Internal(format!("failed to back up configuration: {error}"))
-            })?;
-        }
-        let temporary = PathBuf::from(format!("{}.tmp", path.display()));
-        std::fs::write(&temporary, serialized).map_err(|error| {
-            ApiError::Internal(format!("failed to write configuration: {error}"))
-        })?;
-        std::fs::rename(&temporary, path).map_err(|error| {
-            ApiError::Internal(format!("failed to replace configuration: {error}"))
-        })?;
-    }
+    persist_config_document(&state, &document)?;
     let response = yaml_to_masked_json(&document);
     drop(document);
     Ok(Json(json!({
@@ -2395,6 +2491,1235 @@ async fn get_audit_log(
     Ok(Json(json!({ "log": log })))
 }
 
+fn hitl_filter_from_query(query: &HitlQuery) -> HitlFilter {
+    HitlFilter {
+        conversation_id: query.conversation_id.clone().unwrap_or_default(),
+        tool_name: query.tool_name.clone().unwrap_or_default(),
+        decision: query.decision.clone().unwrap_or_default(),
+        decided_by: query.decided_by.clone().unwrap_or_default(),
+        status: query.status.clone().unwrap_or_default(),
+        search: query.q.clone().unwrap_or_default(),
+    }
+}
+
+async fn list_hitl_pending(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<HitlQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:read")?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 200);
+    let (items, total) = state
+        .db
+        .list_hitl_interrupts(
+            false,
+            &hitl_filter_from_query(&query),
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            page_size,
+            (page - 1) * page_size,
+        )
+        .await?;
+    Ok(Json(json!({
+        "items": items,
+        "page": page,
+        "pageSize": page_size,
+        "total": total,
+    })))
+}
+
+async fn list_hitl_logs(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<HitlQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:read")?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 200);
+    let (items, total) = state
+        .db
+        .list_hitl_interrupts(
+            true,
+            &hitl_filter_from_query(&query),
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            page_size,
+            (page - 1) * page_size,
+        )
+        .await?;
+    Ok(Json(json!({
+        "items": items,
+        "page": page,
+        "pageSize": page_size,
+        "total": total,
+        "retentionDays": hitl_defaults(&state)["retentionDays"],
+    })))
+}
+
+async fn get_hitl_log(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:read")?;
+    let item = state
+        .db
+        .get_hitl_interrupt(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("hitl interrupt not found".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, &item.conversation_id).await?;
+    Ok(Json(json!(item)))
+}
+
+async fn delete_hitl_logs(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<HitlQuery>,
+    Json(payload): Json<DeleteHitlLogsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let ids = if payload.all {
+        state
+            .db
+            .hitl_log_ids(
+                &hitl_filter_from_query(&query),
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+            )
+            .await?
+    } else {
+        if payload.ids.is_empty() {
+            return Err(ApiError::BadRequest(
+                "audit log id list must not be empty".into(),
+            ));
+        }
+        let mut allowed = Vec::new();
+        for id in payload.ids {
+            let Some(item) = state.db.get_hitl_interrupt(id.trim()).await? else {
+                continue;
+            };
+            if ensure_conversation_access(&state, &authenticated.0, &item.conversation_id)
+                .await
+                .is_ok()
+            {
+                allowed.push(item.id);
+            }
+        }
+        allowed
+    };
+    let deleted = state.db.delete_hitl_interrupts(&ids).await?;
+    Ok(Json(json!({ "message": "删除成功", "deleted": deleted })))
+}
+
+async fn decide_hitl_interrupt(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<HitlDecisionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let interrupt_id = payload.interrupt_id.trim();
+    if interrupt_id.is_empty() {
+        return Err(ApiError::BadRequest("interruptId is required".into()));
+    }
+    let item = state
+        .db
+        .get_hitl_interrupt(interrupt_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("hitl interrupt not found".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, &item.conversation_id).await?;
+    if !state
+        .db
+        .resolve_hitl_interrupt(
+            interrupt_id,
+            &payload.decision,
+            payload.comment.trim(),
+            payload.edited_arguments.as_ref(),
+        )
+        .await?
+    {
+        return Err(ApiError::Conflict(
+            "interrupt not found or already resolved".into(),
+        ));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn dismiss_hitl_interrupt(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<HitlDismissRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let interrupt_id = payload.interrupt_id.trim();
+    let item = state
+        .db
+        .get_hitl_interrupt(interrupt_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("hitl interrupt not found".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, &item.conversation_id).await?;
+    if !state.db.dismiss_hitl_interrupt(interrupt_id).await? {
+        return Err(ApiError::NotFound(
+            "interrupt not found or already resolved".into(),
+        ));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn hitl_defaults(state: &AppState) -> Value {
+    let section = state
+        .config_document
+        .read()
+        .ok()
+        .and_then(|document| serde_json::to_value(&*document).ok())
+        .and_then(|document| document.get("hitl").cloned())
+        .unwrap_or_else(|| json!({}));
+    let default_mode = normalize_default_mode(
+        section
+            .get("default_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("off"),
+    );
+    let default_reviewer = normalize_reviewer(
+        section
+            .get("default_reviewer")
+            .and_then(Value::as_str)
+            .unwrap_or("human"),
+    );
+    let timeout = section
+        .get("default_timeout_seconds")
+        .and_then(Value::as_i64)
+        .map(|value| value.max(0))
+        .unwrap_or(300);
+    let retention = section
+        .get("retention_days")
+        .and_then(Value::as_i64)
+        .map(|value| value.max(0))
+        .unwrap_or(90);
+    let whitelist = section
+        .get("tool_whitelist")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "defaultMode": default_mode,
+        "defaultReviewer": default_reviewer,
+        "defaultTimeoutSeconds": timeout,
+        "hitlGlobalToolWhitelist": whitelist,
+        "toolWhitelist": whitelist,
+        "retentionDays": retention,
+    })
+}
+
+fn update_hitl_document<F>(state: &AppState, update: F) -> Result<(), ApiError>
+where
+    F: FnOnce(&mut serde_yaml::Mapping),
+{
+    let mut document = state
+        .config_document
+        .write()
+        .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
+    if !document.is_mapping() {
+        *document = serde_yaml::Value::Mapping(Default::default());
+    }
+    let root = document
+        .as_mapping_mut()
+        .ok_or_else(|| ApiError::Internal("configuration document is invalid".into()))?;
+    let key = serde_yaml::Value::String("hitl".into());
+    if !root.contains_key(&key) {
+        root.insert(key.clone(), serde_yaml::Value::Mapping(Default::default()));
+    }
+    let section = root
+        .get_mut(&key)
+        .ok_or_else(|| ApiError::Internal("configuration section is invalid".into()))?;
+    if !section.is_mapping() {
+        *section = serde_yaml::Value::Mapping(Default::default());
+    }
+    update(
+        section
+            .as_mapping_mut()
+            .ok_or_else(|| ApiError::Internal("configuration section is invalid".into()))?,
+    );
+    persist_config_document(state, &document)
+}
+
+fn set_yaml_string(section: &mut serde_yaml::Mapping, key: &str, value: &str) {
+    section.insert(
+        serde_yaml::Value::String(key.into()),
+        serde_yaml::Value::String(value.into()),
+    );
+}
+
+fn set_yaml_number(section: &mut serde_yaml::Mapping, key: &str, value: i64) {
+    section.insert(
+        serde_yaml::Value::String(key.into()),
+        serde_yaml::Value::Number(value.into()),
+    );
+}
+
+fn set_yaml_strings(section: &mut serde_yaml::Mapping, key: &str, values: &[String]) {
+    section.insert(
+        serde_yaml::Value::String(key.into()),
+        serde_yaml::Value::Sequence(
+            values
+                .iter()
+                .map(|value| serde_yaml::Value::String(value.clone()))
+                .collect(),
+        ),
+    );
+}
+
+fn hitl_conversation_response(state: &AppState, conversation_id: &str, config: HitlConversationConfig) -> Value {
+    let defaults = hitl_defaults(state);
+    json!({
+        "conversationId": conversation_id,
+        "hitl": config,
+        "defaultMode": defaults["defaultMode"],
+        "defaultReviewer": defaults["defaultReviewer"],
+        "defaultTimeoutSeconds": defaults["defaultTimeoutSeconds"],
+        "hitlGlobalToolWhitelist": defaults["hitlGlobalToolWhitelist"],
+        "conversationHumanApproval": true,
+    })
+}
+
+async fn get_hitl_conversation_config(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_conversation_access(&state, &authenticated.0, &conversation_id).await?;
+    let config = state
+        .db
+        .get_hitl_conversation_config(&conversation_id)
+        .await?
+        .unwrap_or_else(|| HitlConversationConfig {
+            reviewer: "human".into(),
+            ..Default::default()
+        });
+    Ok(Json(hitl_conversation_response(
+        &state,
+        &conversation_id,
+        config,
+    )))
+}
+
+async fn upsert_hitl_conversation_config(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<HitlConfigRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let conversation_id = payload.conversation_id.trim();
+    if conversation_id.is_empty() {
+        return Err(ApiError::BadRequest("conversationId is required".into()));
+    }
+    ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
+    let mut mode = normalize_mode(payload.mode.as_deref().unwrap_or("approval"));
+    if payload.enabled == Some(false) {
+        mode = "off".into();
+    }
+    let config = HitlConversationConfig {
+        enabled: payload.enabled.unwrap_or(true) && mode != "off",
+        mode,
+        sensitive_tools: payload.sensitive_tools.unwrap_or_default(),
+        timeout_seconds: payload.timeout_seconds.unwrap_or(0).max(0),
+        reviewer: normalize_reviewer(payload.reviewer.as_deref().unwrap_or("human")),
+    };
+    state
+        .db
+        .upsert_hitl_conversation_config(conversation_id, &config)
+        .await?;
+    if !config.sensitive_tools.is_empty() {
+        let mut merged = hitl_defaults(&state)["toolWhitelist"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        merged.extend(config.sensitive_tools.iter().cloned());
+        merged.sort();
+        merged.dedup();
+        update_hitl_document(&state, |section| {
+            set_yaml_strings(section, "tool_whitelist", &merged);
+        })?;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn require_hitl_human_approval(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    ensure_conversation_access(&state, &authenticated.0, &conversation_id).await?;
+    let mut config = state
+        .db
+        .get_hitl_conversation_config(&conversation_id)
+        .await?
+        .unwrap_or_else(|| HitlConversationConfig {
+            timeout_seconds: hitl_defaults(&state)["defaultTimeoutSeconds"]
+                .as_i64()
+                .unwrap_or(300),
+            ..Default::default()
+        });
+    config.enabled = true;
+    config.mode = "approval".into();
+    config.reviewer = "human".into();
+    if config.timeout_seconds < 0 {
+        config.timeout_seconds = 0;
+    }
+    state
+        .db
+        .upsert_hitl_conversation_config(&conversation_id, &config)
+        .await?;
+    Ok(Json(json!({ "hitl": config })))
+}
+
+async fn get_hitl_tool_whitelist(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:read")?;
+    let defaults = hitl_defaults(&state);
+    Ok(Json(json!({
+        "toolWhitelist": defaults["toolWhitelist"],
+        "defaultReviewer": defaults["defaultReviewer"],
+    })))
+}
+
+async fn set_hitl_tool_whitelist(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<SetHitlWhitelistRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let mut tools = payload.tool_whitelist;
+    tools.sort();
+    tools.dedup();
+    update_hitl_document(&state, |section| {
+        set_yaml_strings(section, "tool_whitelist", &tools);
+    })?;
+    let defaults = hitl_defaults(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "toolWhitelist": defaults["toolWhitelist"],
+        "hitlGlobalToolWhitelist": defaults["toolWhitelist"],
+        "hitlGlobalWhitelistMerged": false,
+    })))
+}
+
+async fn merge_hitl_tool_whitelist(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<MergeHitlWhitelistRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let mut tools = hitl_defaults(&state)["toolWhitelist"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    tools.extend(payload.sensitive_tools);
+    tools.sort();
+    tools.dedup();
+    let merged = !tools.is_empty();
+    if merged {
+        update_hitl_document(&state, |section| {
+            set_yaml_strings(section, "tool_whitelist", &tools);
+        })?;
+    }
+    let defaults = hitl_defaults(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "hitlGlobalToolWhitelist": defaults["toolWhitelist"],
+        "hitlGlobalWhitelistMerged": merged,
+    })))
+}
+
+async fn get_hitl_default_config(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:read")?;
+    let defaults = hitl_defaults(&state);
+    Ok(Json(json!({
+        "defaultMode": defaults["defaultMode"],
+        "defaultReviewer": defaults["defaultReviewer"],
+        "defaultTimeoutSeconds": defaults["defaultTimeoutSeconds"],
+        "hitlGlobalToolWhitelist": defaults["hitlGlobalToolWhitelist"],
+        "auditBackend": "openai",
+        "auditModel": "",
+        "conversationHumanApproval": true,
+    })))
+}
+
+async fn update_hitl_default_config(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<UpdateHitlDefaultConfigRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let mode = normalize_default_mode(payload.mode.as_deref().unwrap_or("off"));
+    let reviewer = normalize_reviewer(payload.reviewer.as_deref().unwrap_or("human"));
+    let timeout = payload.timeout_seconds.unwrap_or(300).max(0);
+    update_hitl_document(&state, |section| {
+        set_yaml_string(section, "default_mode", &mode);
+        set_yaml_string(section, "default_reviewer", &reviewer);
+        set_yaml_number(section, "default_timeout_seconds", timeout);
+    })?;
+    let mut response = get_hitl_default_config(State(state), authenticated).await?.0;
+    response["ok"] = json!(true);
+    Ok(Json(response))
+}
+
+async fn update_hitl_default_reviewer(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<UpdateHitlReviewerRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let reviewer = normalize_reviewer(payload.reviewer.as_deref().unwrap_or("human"));
+    update_hitl_document(&state, |section| {
+        set_yaml_string(section, "default_reviewer", &reviewer);
+    })?;
+    let mut response = get_hitl_default_config(State(state), authenticated).await?.0;
+    response["ok"] = json!(true);
+    Ok(Json(response))
+}
+
+const DEFAULT_HITL_AUDIT_PROMPT: &str =
+    "审核即将执行的安全测试工具调用。仅在目标、范围和动作符合授权且风险可控时批准；拒绝破坏性或越界操作。";
+const DEFAULT_HITL_REVIEW_EDIT_PROMPT: &str =
+    "审核即将执行的安全测试工具调用。必要时只做最小必要参数修改，消除越界或破坏性风险后批准。";
+
+fn hitl_strategy(state: &AppState) -> Value {
+    let section = state
+        .config_document
+        .read()
+        .ok()
+        .and_then(|document| serde_json::to_value(&*document).ok())
+        .and_then(|document| document.get("hitl").cloned())
+        .unwrap_or_else(|| json!({}));
+    let approval_custom = section
+        .get("audit_agent_prompt")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    let edit_custom = section
+        .get("audit_agent_prompt_review_edit")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    let approval = section
+        .get("audit_agent_prompt")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_HITL_AUDIT_PROMPT);
+    let edit = section
+        .get("audit_agent_prompt_review_edit")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_HITL_REVIEW_EDIT_PROMPT);
+    json!({
+        "auditAgentPrompt": approval,
+        "auditAgentPromptCustom": approval_custom,
+        "auditAgentPromptReviewEdit": edit,
+        "auditAgentPromptReviewEditCustom": edit_custom,
+        "defaultAuditAgentPrompt": DEFAULT_HITL_AUDIT_PROMPT,
+        "defaultAuditAgentPromptReviewEdit": DEFAULT_HITL_REVIEW_EDIT_PROMPT,
+    })
+}
+
+async fn get_hitl_audit_strategy(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:read")?;
+    Ok(Json(hitl_strategy(&state)))
+}
+
+async fn update_hitl_audit_strategy(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<HitlAuditStrategyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "hitl:write")?;
+    let approval = payload.audit_agent_prompt.trim().to_owned();
+    let edit = payload.audit_agent_prompt_review_edit.trim().to_owned();
+    update_hitl_document(&state, |section| {
+        set_yaml_string(section, "audit_agent_prompt", &approval);
+        set_yaml_string(section, "audit_agent_prompt_review_edit", &edit);
+    })?;
+    let mut response = hitl_strategy(&state);
+    response["ok"] = json!(true);
+    Ok(Json(response))
+}
+
+fn validate_cron_expression(expression: &str) -> Result<(), ApiError> {
+    let fields = expression.split_whitespace().collect::<Vec<_>>();
+    if fields.len() != 5 && fields.len() != 6 {
+        return Err(ApiError::BadRequest(
+            "cron expression must contain five or six fields".into(),
+        ));
+    }
+    if fields
+        .iter()
+        .any(|field| field.is_empty() || !field.chars().all(|ch| ch.is_ascii_alphanumeric() || "*/,-?".contains(ch)))
+    {
+        return Err(ApiError::BadRequest("invalid cron expression".into()));
+    }
+    Ok(())
+}
+
+fn initial_next_run_at() -> String {
+    (Utc::now() + chrono::Duration::minutes(1))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+async fn batch_queue_owner(state: &AppState, queue_id: &str) -> Result<String, ApiError> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT owner_user_id FROM batch_task_queues WHERE id = ?",
+    )
+    .bind(queue_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?
+    .flatten()
+    .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))
+}
+
+async fn ensure_batch_access(
+    state: &AppState,
+    session: &Session,
+    queue_id: &str,
+) -> Result<(), ApiError> {
+    if state.db.get_batch_queue(queue_id).await?.is_none() {
+        return Err(ApiError::NotFound("batch queue not found".into()));
+    }
+    if state
+        .db
+        .batch_queue_access(queue_id, &session.user.id, &session.scope)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden("batch queue access denied".into()))
+    }
+}
+
+fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_user_id: String) {
+    tokio::spawn(async move {
+        loop {
+            let Ok(Some(queue)) = state.db.get_batch_queue(&queue_id).await else {
+                return;
+            };
+            if queue.status != "running" {
+                return;
+            }
+            let Ok(tasks) = state
+                .db
+                .pending_batch_tasks(&queue_id, queue.concurrency)
+                .await
+            else {
+                let _ = state
+                    .db
+                    .finish_batch_queue(&queue_id, "failed", "failed to load pending tasks")
+                    .await;
+                return;
+            };
+            if tasks.is_empty() {
+                let _ = state
+                    .db
+                    .finish_batch_queue(&queue_id, "completed", "")
+                    .await;
+                return;
+            }
+            let mut jobs = tokio::task::JoinSet::new();
+            for task in tasks {
+                if !state
+                    .db
+                    .mark_batch_task_running(&task.id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let runtime = state.runtime.clone();
+                let database = state.db.clone();
+                let owner = owner_user_id.clone();
+                jobs.spawn(async move {
+                    let started = runtime
+                        .start_chat(
+                            &owner,
+                            ChatRequest {
+                                conversation_id: None,
+                                message: task.message.clone(),
+                                model: None,
+                            },
+                        )
+                        .await;
+                    let (status, conversation_id, result, error) = match started {
+                        Ok(started) => {
+                            let conversation_id = started.conversation_id.clone();
+                            match started.entry.wait_completion().await {
+                                RunCompletion::Completed(response) => (
+                                    "completed",
+                                    conversation_id,
+                                    response.assistant_message.content,
+                                    String::new(),
+                                ),
+                                RunCompletion::Failed(error) => {
+                                    ("failed", conversation_id, String::new(), error)
+                                }
+                                RunCompletion::TimedOut => (
+                                    "failed",
+                                    conversation_id,
+                                    String::new(),
+                                    "runtime timed out".into(),
+                                ),
+                            }
+                        }
+                        Err(error) => (
+                            "failed",
+                            String::new(),
+                            String::new(),
+                            error.to_string(),
+                        ),
+                    };
+                    let _ = database
+                        .complete_batch_task(
+                            &task.id,
+                            status,
+                            &conversation_id,
+                            &result,
+                            &error,
+                        )
+                        .await;
+                });
+            }
+            while jobs.join_next().await.is_some() {}
+        }
+    });
+}
+
+async fn create_batch_queue(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<BatchQueueRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    let tasks = payload
+        .tasks
+        .into_iter()
+        .filter(|message| !message.trim().is_empty())
+        .collect::<Vec<_>>();
+    if tasks.is_empty() {
+        return Err(ApiError::BadRequest("task list must not be empty".into()));
+    }
+    if payload.title.chars().count() > 200 || payload.role.chars().count() > 100 {
+        return Err(ApiError::BadRequest(
+            "queue title or role is too long".into(),
+        ));
+    }
+    ensure_project_access(
+        &state,
+        &authenticated.0,
+        payload.project_id.trim(),
+    )
+    .await?;
+    let schedule_mode = if payload.schedule_mode.eq_ignore_ascii_case("cron") {
+        "cron".to_owned()
+    } else {
+        "manual".to_owned()
+    };
+    let cron_expr = payload.cron_expr.trim().to_owned();
+    let next_run_at = if schedule_mode == "cron" {
+        if cron_expr.is_empty() {
+            return Err(ApiError::BadRequest(
+                "cron expression is required for cron schedules".into(),
+            ));
+        }
+        validate_cron_expression(&cron_expr)?;
+        Some(initial_next_run_at())
+    } else {
+        None
+    };
+    let queue = state
+        .db
+        .create_batch_queue(&NewBatchQueue {
+            title: payload.title.trim().to_owned(),
+            role: payload.role.trim().to_owned(),
+            hitl_policy: payload.hitl_policy.trim().to_owned(),
+            agent_mode: if payload.agent_mode.trim().is_empty() {
+                "single".into()
+            } else {
+                payload.agent_mode.trim().to_owned()
+            },
+            schedule_mode,
+            cron_expr,
+            next_run_at,
+            project_id: payload.project_id.trim().to_owned(),
+            collection_id: payload.collection_id.trim().to_owned(),
+            concurrency: payload.concurrency.unwrap_or(1).clamp(1, 8),
+            owner_user_id: authenticated.0.user.id.clone(),
+            tasks,
+        })
+        .await?;
+    let mut started = false;
+    if payload.execute_now {
+        started = state.db.begin_batch_queue(&queue.id).await?;
+        if started {
+            spawn_batch_queue_worker(
+                state.clone(),
+                queue.id.clone(),
+                authenticated.0.user.id,
+            );
+        }
+    }
+    let queue = state
+        .db
+        .get_batch_queue(&queue.id)
+        .await?
+        .unwrap_or(queue);
+    Ok(Json(json!({
+        "queueId": queue.id,
+        "queue": queue,
+        "started": started,
+    })))
+}
+
+async fn list_batch_queues(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<BatchQueueQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:read")?;
+    let mut limit = query.limit.unwrap_or(10).clamp(1, 100);
+    let mut offset = query.offset.unwrap_or(0).clamp(0, 100_000);
+    if let Some(page) = query.page.filter(|page| *page > 0) {
+        offset = (page - 1).saturating_mul(limit);
+    }
+    if let Some(requested) = query.page_size {
+        limit = requested.clamp(1, 100);
+    }
+    let filter = BatchQueueFilter {
+        status: query.status.unwrap_or_else(|| "all".into()),
+        keyword: query.keyword.unwrap_or_default(),
+    };
+    let (queues, total) = state
+        .db
+        .list_batch_queues(
+            &filter,
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            limit,
+            offset,
+        )
+        .await?;
+    Ok(Json(json!({
+        "queues": queues,
+        "total": total,
+        "page": offset / limit + 1,
+        "page_size": limit,
+        "total_pages": ((total + limit - 1) / limit).max(1),
+    })))
+}
+
+async fn get_batch_queue(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:read")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({ "queue": queue })))
+}
+
+async fn start_batch_queue(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let owner = batch_queue_owner(&state, &queue_id).await?;
+    if !state.db.begin_batch_queue(&queue_id).await? {
+        return Err(ApiError::Conflict("batch queue is already running".into()));
+    }
+    spawn_batch_queue_worker(state.clone(), queue_id.clone(), owner);
+    Ok(Json(json!({
+        "message": "批量任务已开始执行",
+        "queueId": queue_id,
+    })))
+}
+
+async fn rerun_batch_queue(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    if !state.db.reset_batch_queue(&queue_id).await? {
+        return Err(ApiError::Conflict(
+            "only completed or cancelled queues can be rerun".into(),
+        ));
+    }
+    let owner = batch_queue_owner(&state, &queue_id).await?;
+    state.db.begin_batch_queue(&queue_id).await?;
+    spawn_batch_queue_worker(state.clone(), queue_id.clone(), owner);
+    Ok(Json(json!({
+        "message": "批量任务已重新开始执行",
+        "queueId": queue_id,
+    })))
+}
+
+async fn pause_batch_queue(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    if !state.db.pause_batch_queue(&queue_id).await? {
+        return Err(ApiError::Conflict(
+            "batch queue cannot be paused in its current state".into(),
+        ));
+    }
+    Ok(Json(json!({ "message": "批量任务已暂停" })))
+}
+
+async fn update_batch_queue_metadata(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+    Json(payload): Json<UpdateBatchQueueRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    let title = payload.title.unwrap_or(queue.title);
+    let role = payload.role.unwrap_or(queue.role);
+    let agent_mode = payload.agent_mode.unwrap_or(queue.agent_mode);
+    let concurrency = payload
+        .concurrency
+        .unwrap_or(queue.concurrency)
+        .clamp(1, 8);
+    state
+        .db
+        .update_batch_queue_metadata(
+            &queue_id,
+            title.trim(),
+            role.trim(),
+            agent_mode.trim(),
+            concurrency,
+            payload.hitl_policy.as_deref(),
+        )
+        .await?;
+    let updated = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({ "queue": updated })))
+}
+
+async fn update_batch_queue_schedule(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+    Json(payload): Json<UpdateBatchScheduleRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    if queue.status == "running" {
+        return Err(ApiError::Conflict(
+            "cannot update schedule while queue is running".into(),
+        ));
+    }
+    let schedule_mode = if payload.schedule_mode.eq_ignore_ascii_case("cron") {
+        "cron"
+    } else {
+        "manual"
+    };
+    let cron_expr = payload.cron_expr.trim();
+    let next_run_at = if schedule_mode == "cron" {
+        if cron_expr.is_empty() {
+            return Err(ApiError::BadRequest(
+                "cron expression is required for cron schedules".into(),
+            ));
+        }
+        validate_cron_expression(cron_expr)?;
+        Some(initial_next_run_at())
+    } else {
+        None
+    };
+    let enabled = payload
+        .schedule_enabled
+        .or_else(|| (schedule_mode == "cron" && queue.schedule_mode != "cron").then_some(true));
+    state
+        .db
+        .update_batch_queue_schedule(
+            &queue_id,
+            schedule_mode,
+            cron_expr,
+            next_run_at.as_deref(),
+            enabled,
+        )
+        .await?;
+    let updated = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({ "queue": updated })))
+}
+
+async fn set_batch_queue_schedule_enabled(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+    Json(payload): Json<SetBatchScheduleEnabledRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    state
+        .db
+        .set_batch_queue_schedule_enabled(&queue_id, payload.schedule_enabled)
+        .await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({ "queue": queue })))
+}
+
+async fn delete_batch_queue(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:delete")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    if !state.db.delete_batch_queue(&queue_id).await? {
+        return Err(ApiError::NotFound("batch queue not found".into()));
+    }
+    Ok(Json(json!({ "message": "批量任务队列已删除" })))
+}
+
+async fn add_batch_task(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+    Json(payload): Json<BatchTaskMessageRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let task = state
+        .db
+        .add_batch_task(&queue_id, payload.message.trim())
+        .await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({
+        "message": "任务已添加",
+        "task": task,
+        "queue": queue,
+    })))
+}
+
+async fn update_batch_task(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path((queue_id, task_id)): Path<(String, String)>,
+    Json(payload): Json<BatchTaskMessageRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    if !state
+        .db
+        .update_batch_task_message(&queue_id, &task_id, payload.message.trim())
+        .await?
+    {
+        return Err(ApiError::NotFound(
+            "batch task not found or currently running".into(),
+        ));
+    }
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({ "message": "任务已更新", "queue": queue })))
+}
+
+async fn delete_batch_task(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path((queue_id, task_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:delete")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    if !state.db.delete_batch_task(&queue_id, &task_id).await? {
+        return Err(ApiError::NotFound(
+            "batch task not found or currently running".into(),
+        ));
+    }
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({ "message": "任务已删除", "queue": queue })))
+}
+
+async fn run_single_batch_task(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path((queue_id, task_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    if queue.status == "running" {
+        return Err(ApiError::Conflict(
+            "cannot run a single task while the queue is running".into(),
+        ));
+    }
+    if !state.db.reset_batch_task(&queue_id, &task_id).await? {
+        return Err(ApiError::NotFound("batch task not found".into()));
+    }
+    let task = queue
+        .tasks
+        .into_iter()
+        .find(|task| task.id == task_id)
+        .ok_or_else(|| ApiError::NotFound("batch task not found".into()))?;
+    let owner = batch_queue_owner(&state, &queue_id).await?;
+    let state_for_worker = state.clone();
+    tokio::spawn(async move {
+        if state_for_worker
+            .db
+            .mark_batch_task_running(&task.id)
+            .await
+            .unwrap_or(false)
+        {
+            let started = state_for_worker
+                .runtime
+                .start_chat(
+                    &owner,
+                    ChatRequest {
+                        conversation_id: None,
+                        message: task.message.clone(),
+                        model: None,
+                    },
+                )
+                .await;
+            let (status, conversation_id, result, error) = match started {
+                Ok(started) => {
+                    let conversation_id = started.conversation_id.clone();
+                    match started.entry.wait_completion().await {
+                        RunCompletion::Completed(response) => (
+                            "completed",
+                            conversation_id,
+                            response.assistant_message.content,
+                            String::new(),
+                        ),
+                        RunCompletion::Failed(error) => {
+                            ("failed", conversation_id, String::new(), error)
+                        }
+                        RunCompletion::TimedOut => (
+                            "failed",
+                            conversation_id,
+                            String::new(),
+                            "runtime timed out".into(),
+                        ),
+                    }
+                }
+                Err(error) => ("failed", String::new(), String::new(), error.to_string()),
+            };
+            let _ = state_for_worker
+                .db
+                .complete_batch_task(&task.id, status, &conversation_id, &result, &error)
+                .await;
+            let _ = state_for_worker
+                .db
+                .pause_batch_queue(&queue_id)
+                .await;
+        }
+    });
+    Ok(Json(json!({
+        "message": "已开始单条执行",
+        "autoStarted": true,
+    })))
+}
+
+async fn runtime_run_status(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(run_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let entry = state
+        .runtime
+        .run(&run_id)
+        .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
+    let events = entry.history();
+    let mut response = json!({
+        "runId": run_id,
+        "conversationId": entry.conversation_id(),
+        "status": "running",
+        "events": events,
+    });
+    if let Some(completion) = entry.completion() {
+        match completion {
+            RunCompletion::Completed(completed) => {
+                response["status"] = json!("completed");
+                response["response"] = json!(&*completed);
+            }
+            RunCompletion::Failed(error) => {
+                response["status"] = json!("failed");
+                response["error"] = json!(error);
+            }
+            RunCompletion::TimedOut => {
+                response["status"] = json!("timeout");
+            }
+        }
+    }
+    Ok(Json(response))
+}
+
 async fn set_conversation_pinned(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -3163,4 +4488,164 @@ struct AuditQuery {
     until: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct HitlQuery {
+    conversation_id: Option<String>,
+    tool_name: Option<String>,
+    decision: Option<String>,
+    decided_by: Option<String>,
+    status: Option<String>,
+    q: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeleteHitlLogsRequest {
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HitlDecisionRequest {
+    #[serde(default)]
+    interrupt_id: String,
+    #[serde(default)]
+    decision: String,
+    #[serde(default)]
+    comment: String,
+    #[serde(default)]
+    edited_arguments: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HitlDismissRequest {
+    #[serde(default)]
+    interrupt_id: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct HitlConfigRequest {
+    #[serde(default)]
+    conversation_id: String,
+    enabled: Option<bool>,
+    mode: Option<String>,
+    reviewer: Option<String>,
+    sensitive_tools: Option<Vec<String>>,
+    timeout_seconds: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SetHitlWhitelistRequest {
+    #[serde(default)]
+    tool_whitelist: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MergeHitlWhitelistRequest {
+    #[serde(default)]
+    sensitive_tools: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UpdateHitlDefaultConfigRequest {
+    mode: Option<String>,
+    reviewer: Option<String>,
+    timeout_seconds: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UpdateHitlReviewerRequest {
+    reviewer: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct HitlAuditStrategyRequest {
+    #[serde(default)]
+    audit_agent_prompt: String,
+    #[serde(default)]
+    audit_agent_prompt_review_edit: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BatchQueueQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+    status: Option<String>,
+    keyword: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BatchQueueRequest {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    agent_mode: String,
+    #[serde(default)]
+    hitl_policy: String,
+    #[serde(default)]
+    schedule_mode: String,
+    #[serde(default)]
+    cron_expr: String,
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    collection_id: String,
+    #[serde(default)]
+    tasks: Vec<String>,
+    concurrency: Option<i64>,
+    #[serde(default)]
+    execute_now: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UpdateBatchQueueRequest {
+    hitl_policy: Option<String>,
+    title: Option<String>,
+    role: Option<String>,
+    agent_mode: Option<String>,
+    concurrency: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UpdateBatchScheduleRequest {
+    #[serde(default)]
+    schedule_mode: String,
+    #[serde(default)]
+    cron_expr: String,
+    schedule_enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SetBatchScheduleEnabledRequest {
+    #[serde(default)]
+    schedule_enabled: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BatchTaskMessageRequest {
+    #[serde(default)]
+    message: String,
 }

@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod batch;
 pub mod assets;
 pub mod config;
 pub mod db;
+pub mod hitl;
 pub mod operations;
 pub mod projects;
 pub mod rbac;

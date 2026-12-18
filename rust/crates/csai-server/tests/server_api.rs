@@ -22,7 +22,7 @@ async fn test_app() -> TestApp {
         format!(
             "version: test\n\
              database:\n  path: {quoted_database}\n\
-             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: deepseek\n      api_key: stored-secret\n      base_url: https://api.deepseek.com/v1\n      model: deepseek-chat\n\
+             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"\"\n      base_url: \"\"\n      model: echo\n\
              unknown_legacy_module:\n  enabled: true\n"
         ),
     )
@@ -1343,4 +1343,346 @@ async fn delete_turn_removes_only_the_selected_conversation_turn() {
     .await
     .expect("remaining messages");
     assert_eq!(remaining, vec!["turn-2-user", "turn-2-assistant"]);
+}
+
+#[tokio::test]
+async fn hitl_api_manages_config_approvals_logs_and_global_policy() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "HITL 测试" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id");
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/hitl/config",
+        Some(&token),
+        Some(json!({
+            "conversationId": conversation_id,
+            "enabled": true,
+            "mode": "review_edit",
+            "reviewer": "audit_agent",
+            "sensitiveTools": ["shell", "http_fetch"],
+            "timeoutSeconds": 45
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["ok"], true);
+
+    let (status, configured) = call(
+        &app,
+        Method::GET,
+        &format!("/api/hitl/config/{conversation_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{configured}");
+    assert_eq!(configured["hitl"]["mode"], "review_edit");
+    assert_eq!(configured["hitl"]["reviewer"], "audit_agent");
+    assert_eq!(configured["hitl"]["timeoutSeconds"], 45);
+    assert_eq!(configured["hitl"]["sensitiveTools"], json!(["shell", "http_fetch"]));
+
+    let (status, required) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/hitl/config/{conversation_id}/human-approval"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{required}");
+    assert_eq!(required["hitl"]["enabled"], true);
+    assert_eq!(required["hitl"]["mode"], "approval");
+    assert_eq!(required["hitl"]["reviewer"], "human");
+
+    let (status, whitelist) = call(
+        &app,
+        Method::GET,
+        "/api/hitl/tool-whitelist",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{whitelist}");
+    assert_eq!(whitelist["toolWhitelist"], json!(["http_fetch", "shell"]));
+
+    let (status, defaults) = call(
+        &app,
+        Method::PUT,
+        "/api/hitl/default-config",
+        Some(&token),
+        Some(json!({
+            "mode": "approval",
+            "reviewer": "human",
+            "timeoutSeconds": 90
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{defaults}");
+    assert_eq!(defaults["defaultMode"], "approval");
+    assert_eq!(defaults["defaultTimeoutSeconds"], 90);
+
+    let now = csai_server::db::sqlite_time_now();
+    for (id, reviewer, status, decided_at) in [
+        ("pending-human", "human", "pending", None),
+        ("pending-agent", "audit_agent", "pending", None),
+        ("resolved-log", "human", "decided", Some(now.as_str())),
+    ] {
+        sqlx::query(
+            r#"
+            INSERT INTO hitl_interrupts
+                (id, conversation_id, message_id, mode, tool_name, tool_call_id,
+                 payload, status, reviewer, decision, decision_comment,
+                 created_at, decided_at, decided_by)
+            VALUES (?, ?, NULL, 'approval', 'shell', 'call-1', '{"arguments":"{}"}',
+                    ?, ?, 'reject', '', ?, ?, ?)
+            "#,
+        )
+        .bind(id)
+        .bind(conversation_id)
+        .bind(status)
+        .bind(reviewer)
+        .bind(&now)
+        .bind(decided_at)
+        .bind(reviewer)
+        .execute(app.state.db.pool())
+        .await
+        .expect("insert hitl interrupt");
+    }
+
+    let (status, pending) = call(
+        &app,
+        Method::GET,
+        &format!("/api/hitl/pending?conversationId={conversation_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["total"], 1);
+    assert_eq!(pending["items"][0]["id"], "pending-human");
+
+    let (status, decided) = call(
+        &app,
+        Method::POST,
+        "/api/hitl/decision",
+        Some(&token),
+        Some(json!({
+            "interruptId": "pending-human",
+            "decision": "approve",
+            "comment": "safe",
+            "editedArguments": {"target": "example.test"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["ok"], true);
+
+    let (status, log_item) = call(
+        &app,
+        Method::GET,
+        "/api/hitl/logs/pending-human",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{log_item}");
+    assert_eq!(log_item["status"], "decided");
+    assert_eq!(log_item["decision"], "approve");
+    assert_eq!(
+        log_item["payload"]["editedArguments"]["target"],
+        "example.test"
+    );
+
+    let (status, strategy) = call(
+        &app,
+        Method::PUT,
+        "/api/hitl/audit-strategy",
+        Some(&token),
+        Some(json!({
+            "auditAgentPrompt": "custom approval",
+            "auditAgentPromptReviewEdit": "custom edit"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{strategy}");
+    assert_eq!(strategy["auditAgentPrompt"], "custom approval");
+    assert_eq!(strategy["auditAgentPromptReviewEditCustom"], true);
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/hitl/logs?conversationId={conversation_id}"),
+        Some(&token),
+        Some(json!({ "all": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["deleted"], 2);
+}
+
+#[tokio::test]
+async fn batch_task_api_persists_queues_tasks_and_executes_runtime_jobs() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&token),
+        Some(json!({
+            "title": "批量验证",
+            "tasks": ["first task", "second task"],
+            "concurrency": 2,
+            "agentMode": "single"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["started"], false);
+    let queue_id = created["queueId"].as_str().expect("queue id");
+    assert_eq!(created["queue"]["tasks"].as_array().unwrap().len(), 2);
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/batch-tasks/{queue_id}/metadata"),
+        Some(&token),
+        Some(json!({
+            "title": "批量验证（更新）",
+            "role": "reviewer",
+            "agentMode": "single",
+            "concurrency": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["queue"]["title"], "批量验证（更新）");
+    assert_eq!(updated["queue"]["role"], "reviewer");
+
+    let (status, scheduled) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/batch-tasks/{queue_id}/schedule"),
+        Some(&token),
+        Some(json!({
+            "scheduleMode": "cron",
+            "cronExpr": "*/5 * * * *"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{scheduled}");
+    assert_eq!(scheduled["queue"]["scheduleMode"], "cron");
+    assert_eq!(scheduled["queue"]["scheduleEnabled"], true);
+    assert!(scheduled["queue"]["nextRunAt"].is_string());
+
+    let (status, added) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{queue_id}/tasks"),
+        Some(&token),
+        Some(json!({ "message": "third task" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    assert_eq!(added["queue"]["tasks"].as_array().unwrap().len(), 3);
+    let task_id = added["task"]["id"].as_str().expect("task id");
+    let (status, edited) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/batch-tasks/{queue_id}/tasks/{task_id}"),
+        Some(&token),
+        Some(json!({ "message": "third task edited" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert!(
+        edited["queue"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["message"] == "third task edited")
+    );
+
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{queue_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+
+    let mut completed = json!({});
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (status, current) = call(
+            &app,
+            Method::GET,
+            &format!("/api/batch-tasks/{queue_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        completed = current;
+        if matches!(
+            completed["queue"]["status"].as_str(),
+            Some("completed" | "failed" | "cancelled")
+        ) {
+            break;
+        }
+    }
+    assert_eq!(completed["queue"]["status"], "completed", "{completed}");
+    assert!(
+        completed["queue"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["status"] == "completed")
+    );
+
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        "/api/batch-tasks?status=completed&keyword=%E6%89%B9%E9%87%8F",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["total"], 1);
+
+    let (status, rerun) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{queue_id}/rerun"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rerun}");
+    let (status, paused) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{queue_id}/pause"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::CONFLICT,
+        "{paused}"
+    );
 }
