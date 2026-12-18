@@ -21,6 +21,7 @@ dependencies = [
  "agent-runtime",
  "agent-session",
  "agent-tools",
+ "async-trait",
  "axum",
  "futures-util",
  "reqwest 0.12.28",

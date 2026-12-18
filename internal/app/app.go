@@ -92,7 +92,12 @@ func New(cfg *config.Config, log *logger.Logger, configPath, updateActivation st
 		return nil, err
 	}
 	prepareCtx, cancelPrepare := context.WithTimeout(context.Background(), 5*time.Minute)
-	prepareErr := agentruntime.EnsurePiRuntimeWithProxy(prepareCtx, cfg.AgentRuntime.NodePath, cfg.AgentRuntime.WorkerPath, cfg.Update.Proxy)
+	var prepareErr error
+	if strings.EqualFold(strings.TrimSpace(cfg.AgentRuntime.Engine), "rust") {
+		prepareErr = agentruntime.EnsureRustRuntime(cfg.AgentRuntime.RustBinary)
+	} else {
+		prepareErr = agentruntime.EnsurePiRuntimeWithProxy(prepareCtx, cfg.AgentRuntime.NodePath, cfg.AgentRuntime.WorkerPath, cfg.Update.Proxy)
+	}
 	cancelPrepare()
 	if prepareErr != nil {
 		return nil, prepareErr

@@ -47,6 +47,8 @@ pub struct RunRequest {
     pub always_visible_tools: Vec<String>,
     #[serde(default)]
     pub codemode: bool,
+    #[serde(default)]
+    pub generate_only: bool,
     #[serde(default = "default_max_turns")]
     pub max_turns: u32,
 }
@@ -78,6 +80,7 @@ impl RunRequest {
             tool_search_min_tools: default_tool_search_min_tools(),
             always_visible_tools: Vec::new(),
             codemode: false,
+            generate_only: false,
             max_turns: default_max_turns(),
         }
     }
@@ -110,6 +113,11 @@ impl RunRequest {
 
     pub fn with_codemode(mut self, enabled: bool) -> Self {
         self.codemode = enabled;
+        self
+    }
+
+    pub fn with_generate_only(mut self, enabled: bool) -> Self {
+        self.generate_only = enabled;
         self
     }
 

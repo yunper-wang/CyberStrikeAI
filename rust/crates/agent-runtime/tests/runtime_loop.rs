@@ -201,6 +201,81 @@ async fn unknown_tool_becomes_model_visible_error() {
 }
 
 #[tokio::test]
+async fn reused_provider_tool_call_id_is_rewritten_per_invocation() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("echo".into()),
+                arguments_delta: "{\"text\":\"first\"}".into(),
+            }),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::ToolCalls,
+                usage: None,
+            },
+        ],
+        vec![
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("echo".into()),
+                arguments_delta: "{\"text\":\"second\"}".into(),
+            }),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::ToolCalls,
+                usage: None,
+            },
+        ],
+        vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("echo", |call: ToolCall, _ctx: ToolContext| async move {
+        let text = call
+            .arguments
+            .get("text")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        Ok::<ToolResult, ToolError>(ToolResult::ok(text))
+    });
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let RunHandle { events, control: _, join } =
+        runtime.start(RunRequest::new("run-reuse", "conv-reuse", model(), "go"));
+    let _events = collect_events(events).await;
+    let outcome = join.await.expect("task panicked").expect("run failed");
+
+    let assistant_ids: Vec<String> = outcome
+        .history
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| message.tool_calls.iter().map(|call| call.id.clone()))
+        .collect();
+    assert_eq!(assistant_ids.len(), 2);
+    assert_ne!(assistant_ids[0], assistant_ids[1]);
+    for (message, expected) in outcome
+        .history
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .zip(["first", "second"])
+    {
+        assert_eq!(message.text(), expected);
+        let id = message.tool_call_id.clone().expect("tool call id");
+        assert!(assistant_ids.contains(&id));
+    }
+}
+
+#[tokio::test]
 async fn max_turns_stops_after_tool_batch() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
         ModelStreamEvent::ToolCallDelta(ToolCallDelta {

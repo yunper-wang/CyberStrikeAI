@@ -20,5 +20,11 @@ func ProbeImageInput(ctx context.Context, runtime config.AgentRuntimeConfig, oa 
 		Message: "Read the six digits printed in the supplied image. Reply with only those digits. If there is no image, reply NO_IMAGE.",
 		Images:  []agentruntime.Image{img}, Tools: []agentruntime.Tool{}, MaxTurns: 1,
 	}
-	return (agentruntime.Pi{NodePath: runtime.NodePath, WorkerPath: runtime.WorkerPath}).Run(ctx, req, nil, nil, nil)
+	runner := agentruntime.Runner{
+		Engine:     runtime.Engine,
+		NodePath:   runtime.NodePath,
+		WorkerPath: runtime.WorkerPath,
+		RustBinary: runtime.RustBinary,
+	}
+	return runner.Run(ctx, req, nil, nil, nil)
 }

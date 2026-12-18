@@ -49,7 +49,13 @@ func CompleteBackgroundStepWithRuntime(ctx context.Context, runtime config.Agent
 		defs = append(defs, agentruntime.Tool{Name: t.Function.Name, Description: t.Function.Description, Parameters: t.Function.Parameters})
 	}
 	req := agentruntime.Request{RunID: uuid.NewString(), GenerateOnly: true, SystemPrompt: strings.Join(system, "\n\n"), History: raw, Model: piModelConfig(oa, nil, openai.SessionIDFromContext(ctx)), Tools: defs, MaxTurns: 1}
-	result, err := (agentruntime.Pi{NodePath: runtime.NodePath, WorkerPath: runtime.WorkerPath}).Run(ctx, req, nil, nil, nil)
+	runner := agentruntime.Runner{
+		Engine:     runtime.Engine,
+		NodePath:   runtime.NodePath,
+		WorkerPath: runtime.WorkerPath,
+		RustBinary: runtime.RustBinary,
+	}
+	result, err := runner.Run(ctx, req, nil, nil, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -141,7 +147,13 @@ func completeSingleShot(ctx context.Context, runtime config.AgentRuntimeConfig, 
 	if err != nil {
 		return "", err
 	}
-	result, err := (agentruntime.Pi{NodePath: runtime.NodePath, WorkerPath: runtime.WorkerPath}).Run(ctx, agentruntime.Request{
+	runner := agentruntime.Runner{
+		Engine:     runtime.Engine,
+		NodePath:   runtime.NodePath,
+		WorkerPath: runtime.WorkerPath,
+		RustBinary: runtime.RustBinary,
+	}
+	result, err := runner.Run(ctx, agentruntime.Request{
 		RunID: uuid.NewString(), GenerateOnly: true, SystemPrompt: req.SystemPrompt, Message: req.Message,
 		History: history, Images: req.Images, Model: model, FallbackModels: fallbacks,
 		RetryMax: req.RetryMax, RetryMaxDelayMS: req.RetryMaxDelaySec * 1000,

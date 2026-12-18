@@ -104,12 +104,13 @@ impl ModelProvider for DeepSeekProvider {
         let url = chat_completions_url(base_url);
         let body = build_request_body(&request)?;
 
-        let response = self
+        let builder = self
             .client
             .post(url)
             .bearer_auth(api_key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&body)
+            .json(&body);
+        let response = crate::apply_custom_headers(builder, &request.model.headers)
             .send()
             .await
             .map_err(|error| ProviderError::Transport(error.to_string()))?;

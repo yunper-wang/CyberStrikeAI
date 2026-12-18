@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,8 @@ pub struct ModelSpec {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<serde_json::Value>,
 }
@@ -37,6 +40,7 @@ impl ModelSpec {
             max_tokens: None,
             temperature: None,
             reasoning: None,
+            headers: BTreeMap::new(),
             extra: None,
         }
     }
@@ -53,6 +57,7 @@ impl fmt::Debug for ModelSpec {
             .field("max_tokens", &self.max_tokens)
             .field("temperature", &self.temperature)
             .field("reasoning", &self.reasoning)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("extra", &self.extra)
             .finish()
     }

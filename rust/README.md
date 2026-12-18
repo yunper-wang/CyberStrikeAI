@@ -13,6 +13,24 @@
 | `agent-runtime` | Run 状态机、工具循环、取消、steering、压缩、虚拟工具、子代理与 Workflow |
 | `agent-host` | JSONL stdio 与 HTTP 宿主适配层 |
 
+## Go 宿主接入
+
+Go 宿主通过 `internal/agentruntime/Runner` 在 `pi` 与 `rust` 之间切换，配置项为 `agent_runtime.engine`：
+
+```yaml
+agent_runtime:
+  engine: rust
+  rust_binary: "" # 留空自动探测 rust/target/{release,debug}/agent-host 或 runtime/rust/agent-host
+```
+
+构建：
+
+```sh
+bash scripts/build-rust-runtime.sh
+```
+
+Go 侧把 `RunRequest`、模型配置、历史消息与工具定义写入 Rust `agent-host --stdio-bridge`，Rust 运行时通过 `tool_call` / `tool_result` 记录把工具执行回调给 Go。工具执行、HITL、沙箱、证据和模型渠道配置仍由 Go 持有。
+
 ## 已实现
 
 - 统一 `RunRequest` / `RunEvent` / `RunOutcome`
@@ -48,12 +66,28 @@
 cargo run -p agent-host -- --stdio
 ```
 
+`--stdio-bridge` 是 Go 宿主使用的模式：模型选择、凭据和网关地址随每次 Run 传入（`AGENT_PROVIDER=auto` 按 `model.provider` 路由到 DeepSeek / OpenAI / Anthropic），所有工具调用回传给嵌入进程执行，Rust 进程不直接执行工具。
+
 stdin 接受两类记录：
 
 ```json
 {"type":"run","request":{ }}
 {"type":"control","run_id":"run-1","action":"approve","execution_id":"run-1:call-1"}
 ```
+
+桥接模式额外接受：
+
+```json
+{"type":"tool_result","execution_id":"run-1:call-1","result":{"content":"ok","is_error":false}}
+```
+
+桥接模式 stdout 额外输出：
+
+```json
+{"type":"tool_call","run_id":"run-1","call_id":"call-1","execution_id":"run-1:call-1","call":{"id":"call-1","name":"echo","arguments":{}}}
+```
+
+嵌入进程可把 `tool_result` 写到 stdin，Rust 运行时等待对应 `execution_id` 的结果后才继续下一轮模型调用；进程退出或 stdin 关闭时未完成的 Run 会被取消。
 
 `action` 支持 `cancel`、`steer`、`approve`、`deny`；`steer` 使用 `text`，`deny` 可使用 `reason`。stdout 每条记录为：
 

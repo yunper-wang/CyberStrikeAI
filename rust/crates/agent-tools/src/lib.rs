@@ -231,6 +231,7 @@ where
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn ToolExecutor>>,
+    fallback: Option<Arc<dyn ToolExecutor>>,
 }
 
 impl ToolRegistry {
@@ -244,6 +245,11 @@ impl ToolRegistry {
         tool: Arc<dyn ToolExecutor>,
     ) -> &mut Self {
         self.tools.insert(name.into(), tool);
+        self
+    }
+
+    pub fn with_fallback(mut self, fallback: Arc<dyn ToolExecutor>) -> Self {
+        self.fallback = Some(fallback);
         self
     }
 
@@ -267,9 +273,22 @@ impl ToolRegistry {
         self.tools.contains_key(name)
     }
 
+    pub fn can_execute(&self, name: &str) -> bool {
+        self.tools.contains_key(name) || self.fallback.is_some()
+    }
+
     pub async fn execute(&self, call: ToolCall, context: ToolContext) -> ToolResult {
-        let Some(tool) = self.tools.get(&call.name).cloned() else {
-            return ToolResult::error(format!("unknown tool: {}", call.name));
+        let tool = match self.tools.get(&call.name).cloned() {
+            Some(tool) => tool,
+            None => match &self.fallback {
+                Some(fallback) => {
+                    return match fallback.execute(call, context).await {
+                        Ok(result) => result,
+                        Err(error) => ToolResult::error(error.to_string()),
+                    };
+                }
+                None => return ToolResult::error(format!("unknown tool: {}", call.name)),
+            },
         };
 
         match tool.execute(call, context).await {

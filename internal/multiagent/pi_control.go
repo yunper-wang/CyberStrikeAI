@@ -316,7 +316,13 @@ func RunNativeControl(ctx context.Context, cfg *config.Config, storageKey, instr
 	req.RetryMax = cfg.MultiAgent.Runtime.ModelRetryMaxRetries
 	req.RetryMaxDelayMS = cfg.MultiAgent.Runtime.ModelRetryMaxBackoffSec * 1000
 	req.FallbackModels = buildPiFailoverModels(cfg, cfg.OpenAI, nil, storageKey)
-	res, err := (agentruntime.Pi{NodePath: cfg.AgentRuntime.NodePath, WorkerPath: cfg.AgentRuntime.WorkerPath}).Run(actCtx, req, wrappedExecute, wrappedEmit, nil)
+	runner := agentruntime.Runner{
+		Engine:     cfg.AgentRuntime.Engine,
+		NodePath:   cfg.AgentRuntime.NodePath,
+		WorkerPath: cfg.AgentRuntime.WorkerPath,
+		RustBinary: cfg.AgentRuntime.RustBinary,
+	}
+	res, err := runner.Run(actCtx, req, wrappedExecute, wrappedEmit, nil)
 	if te := actCtx.TimeoutError(); te != nil && ctx.Err() == nil {
 		return res, te
 	}

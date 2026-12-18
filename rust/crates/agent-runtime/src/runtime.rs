@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -164,6 +164,7 @@ impl AgentRuntime {
         };
 
         transcript.push(request.user_message.clone());
+        let mut used_call_ids: HashSet<String> = HashSet::new();
         self.sessions
             .append(
                 &request.conversation_id,
@@ -384,7 +385,19 @@ impl AgentRuntime {
                 ));
             };
 
-            let drafts = accumulator.finish(turn);
+            let mut drafts = accumulator.finish(turn);
+            for (index, draft) in drafts.iter_mut().enumerate() {
+                if draft.call.id.trim().is_empty() || used_call_ids.contains(&draft.call.id) {
+                    let mut candidate = format!("{}:turn-{}-{}", request.run_id, turn, index);
+                    let mut suffix = 1;
+                    while used_call_ids.contains(&candidate) {
+                        suffix += 1;
+                        candidate = format!("{}:turn-{}-{}-{}", request.run_id, turn, index, suffix);
+                    }
+                    draft.call.id = candidate;
+                }
+                used_call_ids.insert(draft.call.id.clone());
+            }
             let tool_calls: Vec<ToolCall> =
                 drafts.iter().map(|draft| draft.call.clone()).collect();
 
@@ -411,6 +424,27 @@ impl AgentRuntime {
             last_response = text.clone();
 
             if drafts.is_empty() {
+                self.emit(
+                    &events,
+                    RunEvent::TurnFinished {
+                        turn,
+                        stop_reason: model_stop_reason.clone(),
+                    },
+                )
+                .await?;
+                return self
+                    .finish(
+                        &events,
+                        transcript,
+                        usage,
+                        model_stop_reason,
+                        text,
+                        turn,
+                    )
+                    .await;
+            }
+
+            if request.generate_only {
                 self.emit(
                     &events,
                     RunEvent::TurnFinished {
@@ -519,7 +553,7 @@ impl AgentRuntime {
                             terminate: false,
                         }),
                     }
-                } else if !self.tools.contains(&draft.call.name) {
+                } else if !self.tools.can_execute(&draft.call.name) {
                     Some(ToolResult {
                         content: format!("unknown tool: {}", draft.call.name),
                         is_error: true,

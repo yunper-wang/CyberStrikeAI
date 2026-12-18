@@ -10,6 +10,7 @@ agent-provider = { path = "../agent-provider" }
 agent-runtime = { path = "../agent-runtime" }
 agent-session = { path = "../agent-session" }
 agent-tools = { path = "../agent-tools" }
+async-trait.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 serde.workspace = true

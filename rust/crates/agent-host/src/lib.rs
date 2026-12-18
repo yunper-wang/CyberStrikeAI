@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use agent_core::{RunEvent, RunRequest};
-use agent_provider::{AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAIProvider};
+use agent_core::{RunEvent, RunRequest, ToolCall, ToolContext, ToolResult};
+use agent_provider::{
+    AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAIProvider, RoutingProvider,
+};
 use agent_runtime::{AgentRuntime, RunControl, RunHandle};
 use agent_session::{InMemorySessionStore, JsonlSessionStore, SessionStore};
-use agent_tools::ToolRegistry;
+use agent_tools::{ToolError, ToolExecutor, ToolRegistry};
+use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::{header, StatusCode};
@@ -20,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -78,6 +81,10 @@ pub enum HostInput {
         #[serde(default)]
         reason: Option<String>,
     },
+    ToolResult {
+        execution_id: String,
+        result: ToolResult,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +98,12 @@ pub enum HostOutput {
         #[serde(skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
         message: String,
+    },
+    ToolCall {
+        run_id: String,
+        call_id: String,
+        execution_id: String,
+        call: ToolCall,
     },
 }
 
@@ -148,6 +161,93 @@ impl RunEntry {
     }
 }
 
+/// Delegates every tool execution to the process that owns the host tools.
+///
+/// The Rust runtime keeps the loop, schema validation and cancellation; the
+/// embedding host performs the actual tool call and returns the result.
+pub struct ToolBridge {
+    output: mpsc::UnboundedSender<HostOutput>,
+    pending: Mutex<HashMap<String, oneshot::Sender<ToolResult>>>,
+}
+
+impl ToolBridge {
+    fn new(output: mpsc::UnboundedSender<HostOutput>) -> Self {
+        Self {
+            output,
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn resolve(&self, execution_id: &str, result: ToolResult) -> bool {
+        let sender = self
+            .pending
+            .lock()
+            .expect("tool bridge mutex poisoned")
+            .remove(execution_id);
+        match sender {
+            Some(sender) => sender.send(result).is_ok(),
+            None => false,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for ToolBridge {
+    async fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolContext,
+    ) -> Result<ToolResult, ToolError> {
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|error| ToolError::Execution(error.to_string()))?;
+            if pending
+                .insert(context.execution_id.clone(), sender)
+                .is_some()
+            {
+                return Err(ToolError::Execution(format!(
+                    "duplicate tool execution id: {}",
+                    context.execution_id
+                )));
+            }
+        }
+
+        let sent = self.output.send(HostOutput::ToolCall {
+            run_id: context.run_id.clone(),
+            call_id: context.call_id.clone(),
+            execution_id: context.execution_id.clone(),
+            call,
+        });
+        if sent.is_err() {
+            self.pending
+                .lock()
+                .expect("tool bridge mutex poisoned")
+                .remove(&context.execution_id);
+            return Err(ToolError::Execution(
+                "host tool bridge is closed".to_string(),
+            ));
+        }
+
+        let result = tokio::select! {
+            biased;
+            _ = context.cancel.cancelled() => {
+                Err(ToolError::Execution("tool execution cancelled before host replied".into()))
+            }
+            result = receiver => {
+                result.map_err(|_| ToolError::Execution("host tool bridge closed".into()))
+            }
+        };
+        self.pending
+            .lock()
+            .expect("tool bridge mutex poisoned")
+            .remove(&context.execution_id);
+        result
+    }
+}
+
 #[derive(Clone)]
 pub struct Host {
     runtime: AgentRuntime,
@@ -170,35 +270,19 @@ impl Host {
     }
 
     pub fn from_env() -> Result<Self, HostError> {
-        let provider_name = std::env::var("AGENT_PROVIDER")
-            .unwrap_or_else(|_| "echo".into())
-            .to_ascii_lowercase();
-        let provider: Arc<dyn ModelProvider> = match provider_name.as_str() {
-            "echo" => Arc::new(agent_provider::EchoProvider),
-            "deepseek" => Arc::new(
-                DeepSeekProvider::from_env().map_err(|error| HostError::Provider(error.to_string()))?,
-            ),
-            "openai" => Arc::new(
-                OpenAIProvider::from_env().map_err(|error| HostError::Provider(error.to_string()))?,
-            ),
-            "anthropic" => Arc::new(
-                AnthropicProvider::from_env()
-                    .map_err(|error| HostError::Provider(error.to_string()))?,
-            ),
-            other => {
-                return Err(HostError::Provider(format!(
-                    "unsupported AGENT_PROVIDER: {other}"
-                )));
-            }
-        };
-        let sessions: Arc<dyn SessionStore> = match std::env::var("AGENT_SESSION_DIR")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-        {
-            Some(directory) => Arc::new(JsonlSessionStore::new(directory)),
-            None => Arc::new(InMemorySessionStore::new()),
-        };
+        let provider = provider_from_env(false)?;
+        let sessions = sessions_from_env();
         let runtime = AgentRuntime::new(provider, Arc::new(ToolRegistry::new()), sessions);
+        Ok(Self::new(runtime))
+    }
+
+    pub fn from_env_with_tool_executor(
+        fallback: Arc<dyn ToolExecutor>,
+    ) -> Result<Self, HostError> {
+        let provider = provider_from_env(true)?;
+        let sessions = sessions_from_env();
+        let tools = ToolRegistry::new().with_fallback(fallback);
+        let runtime = AgentRuntime::new(provider, Arc::new(tools), sessions);
         Ok(Self::new(runtime))
     }
 
@@ -314,6 +398,19 @@ impl Host {
             .cloned()
             .ok_or_else(|| HostError::RunNotFound(run_id.to_string()))
     }
+
+    fn cancel_all(&self) {
+        let entries = self
+            .runs
+            .lock()
+            .expect("host runs mutex poisoned")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for entry in entries {
+            entry.control.cancel();
+        }
+    }
 }
 
 fn prune_finished_runs(
@@ -341,11 +438,67 @@ fn is_terminal(event: &RunEvent) -> bool {
     matches!(event, RunEvent::RunFinished { .. } | RunEvent::RunFailed { .. })
 }
 
+fn provider_from_env(allow_routing: bool) -> Result<Arc<dyn ModelProvider>, HostError> {
+    let default = if allow_routing { "auto" } else { "echo" };
+    let provider_name = std::env::var("AGENT_PROVIDER")
+        .unwrap_or_else(|_| default.into())
+        .to_ascii_lowercase();
+    let provider: Arc<dyn ModelProvider> = match provider_name.as_str() {
+        "auto" | "routing" => Arc::new(RoutingProvider::new()),
+        "echo" => Arc::new(agent_provider::EchoProvider),
+        "deepseek" => Arc::new(
+            DeepSeekProvider::from_env().map_err(|error| HostError::Provider(error.to_string()))?,
+        ),
+        "openai" => Arc::new(
+            OpenAIProvider::from_env().map_err(|error| HostError::Provider(error.to_string()))?,
+        ),
+        "anthropic" => Arc::new(
+            AnthropicProvider::from_env()
+                .map_err(|error| HostError::Provider(error.to_string()))?,
+        ),
+        other => {
+            return Err(HostError::Provider(format!(
+                "unsupported AGENT_PROVIDER: {other}"
+            )));
+        }
+    };
+    Ok(provider)
+}
+
+fn sessions_from_env() -> Arc<dyn SessionStore> {
+    match std::env::var("AGENT_SESSION_DIR")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        Some(directory) => Arc::new(JsonlSessionStore::new(directory)),
+        None => Arc::new(InMemorySessionStore::new()),
+    }
+}
+
 pub async fn serve_stdio(host: Host) -> Result<(), HostError> {
     serve_jsonl(
         host,
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
+    )
+    .await
+}
+
+/// Serves JSONL while delegating all tool calls to the embedding process.
+///
+/// The host sends `tool_call` records and waits for matching `tool_result`
+/// records. Without a matching result the tool is never executed in-process.
+pub async fn serve_stdio_bridged() -> Result<(), HostError> {
+    let (output_tx, output_rx) = mpsc::unbounded_channel::<HostOutput>();
+    let bridge = Arc::new(ToolBridge::new(output_tx.clone()));
+    let host = Host::from_env_with_tool_executor(bridge.clone())?;
+    serve_jsonl_inner(
+        host,
+        Some(bridge),
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        output_tx,
+        output_rx,
     )
     .await
 }
@@ -359,7 +512,23 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (output_tx, mut output_rx) = mpsc::unbounded_channel::<HostOutput>();
+    let (output_tx, output_rx) = mpsc::unbounded_channel::<HostOutput>();
+    serve_jsonl_inner(host, None, reader, writer, output_tx, output_rx).await
+}
+
+async fn serve_jsonl_inner<R, W>(
+    host: Host,
+    bridge: Option<Arc<ToolBridge>>,
+    reader: R,
+    writer: W,
+    output_tx: mpsc::UnboundedSender<HostOutput>,
+    output_rx: mpsc::UnboundedReceiver<HostOutput>,
+) -> Result<(), HostError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut output_rx = output_rx;
     let writer_task = tokio::spawn(async move {
         let mut writer = BufWriter::new(writer);
         while let Some(message) = output_rx.recv().await {
@@ -451,12 +620,32 @@ where
                         });
                 }
             }
+            HostInput::ToolResult {
+                execution_id,
+                result,
+            } => {
+                let resolved = bridge
+                    .as_ref()
+                    .is_some_and(|bridge| bridge.resolve(&execution_id, result));
+                if !resolved {
+                    let _ = output_tx.send(HostOutput::Error {
+                        run_id: None,
+                        message: format!("unexpected tool_result for {execution_id}"),
+                    });
+                }
+            }
         }
+    }
+
+    if bridge.is_some() {
+        host.cancel_all();
     }
 
     while let Some(result) = event_tasks.join_next().await {
         result.map_err(|error| HostError::Task(error.to_string()))?;
     }
+    drop(bridge);
+    drop(host);
     drop(output_tx);
     writer_task
         .await
@@ -610,3 +799,6 @@ impl IntoResponse for ApiError {
         (status, Json(json!({ "error": self.0.to_string() }))).into_response()
     }
 }
+
+#[cfg(test)]
+mod bridge_tests;

@@ -692,7 +692,13 @@ func (r *piRun) run(ctx context.Context, message string) (*RunResult, error) {
 		if continuation {
 			req.Images = nil
 		}
-		res, runErr := (agentruntime.Pi{NodePath: r.cfg.AgentRuntime.NodePath, WorkerPath: r.cfg.AgentRuntime.WorkerPath}).Run(segmentCtx, req, invoke, emit, bind)
+		runner := agentruntime.Runner{
+			Engine:     r.cfg.AgentRuntime.Engine,
+			NodePath:   r.cfg.AgentRuntime.NodePath,
+			WorkerPath: r.cfg.AgentRuntime.WorkerPath,
+			RustBinary: r.cfg.AgentRuntime.RustBinary,
+		}
+		res, runErr := runner.Run(segmentCtx, req, invoke, emit, bind)
 		reasoning := thought
 		if thought != "" {
 			progress("reasoning_chain_stream_end", thought, map[string]any{"streamId": reasonID()})

@@ -21,7 +21,23 @@ Chat Completions channels outside the native OpenAI service send instructions wi
 
 ## Configuration
 
-`agent_runtime.engine` accepts only `pi` (also the default). The former engine and dependencies have been removed. Optional `node_path`, `worker_path`, and `session_dir` control deployment. The retired `agent_runtime.purge` key is ignored on load and removed when system settings are saved.
+`agent_runtime.engine` accepts `pi` (default) or `rust`. Optional `node_path`, `worker_path`, `rust_binary`, and `session_dir` control deployment. The retired `agent_runtime.purge` key is ignored on load and removed when system settings are saved.
+
+To run the Rust-native agent loop instead of the Node worker:
+
+```sh
+bash scripts/build-rust-runtime.sh
+```
+
+```yaml
+agent_runtime:
+  engine: rust
+  rust_binary: "" # empty: auto-detect rust/target/release/agent-host or runtime/rust/agent-host
+```
+
+In Rust mode Go still owns model channel configuration, tool execution, HITL, sandboxing, and evidence; the Rust process only runs the agent loop and exchanges model requests and tool callbacks over stdio JSONL. Per-run model credentials are sent with the run request, not stored in the Rust process environment.
+
+Current Rust engine limits: only the primary model channel is used (fallback channels and automatic retries are not yet implemented in the Rust path); `native_workflow` Pi session-file resume does not apply, so continuation relies on the conversation history supplied by Go; images inside tool results are not forwarded back to the model. Keep `engine: pi` when those capabilities are required.
 
 The model worker uses HTTP/1.1 and respects the service's `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment variables. Model redirects stay on the original origin to protect credentials.
 

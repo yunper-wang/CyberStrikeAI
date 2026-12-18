@@ -128,14 +128,16 @@ multi_agent:
 	}
 	cfg := original.AgentRuntime
 	nodePath := "/updated/node"
-	applyAgentRuntimeUpdate(&cfg, &AgentRuntimeUpdate{NodePath: &nodePath})
+	engine := "rust"
+	rustBinary := "/opt/cyberstrike/agent-host"
+	applyAgentRuntimeUpdate(&cfg, &AgentRuntimeUpdate{Engine: &engine, NodePath: &nodePath, RustBinary: &rustBinary})
 	updateAgentRuntimeConfig(&doc, cfg)
 	updateMultiAgentConfig(&doc, config.MultiAgentConfig{})
 	var restored config.Config
 	if err := doc.Decode(&restored); err != nil {
 		t.Fatal(err)
 	}
-	if restored.AgentRuntime.Engine != "pi" || restored.AgentRuntime.NodePath != nodePath || restored.AgentRuntime.WorkerPath != "/custom/worker.js" || restored.AgentRuntime.SessionDir != "/private/sessions" {
+	if restored.AgentRuntime.Engine != "rust" || restored.AgentRuntime.NodePath != nodePath || restored.AgentRuntime.WorkerPath != "/custom/worker.js" || restored.AgentRuntime.RustBinary != rustBinary || restored.AgentRuntime.SessionDir != "/private/sessions" {
 		t.Fatalf("lost runtime settings: %+v", restored.AgentRuntime)
 	}
 	if !restored.MultiAgent.Runtime.ToolSearchEnable {

@@ -25,6 +25,22 @@ agent_runtime:
 
 `worker_path` 是管理员的显式覆盖，适合开发或独立打包。留空使用源码指纹校验后的构建包。
 
+也可以把执行内核切换为 Rust 原生 Runtime：
+
+```sh
+bash scripts/build-rust-runtime.sh
+```
+
+```yaml
+agent_runtime:
+  engine: rust # 默认 pi
+  rust_binary: "" # 留空自动探测 rust/target/release/agent-host 或 runtime/rust/agent-host
+```
+
+Rust 模式下 Go 仍负责模型渠道配置、工具执行、HITL、沙箱和证据；Rust 进程只运行 Agent 循环，通过 stdio JSONL 把模型请求和工具回调转回 Go。模型凭据按每次 Run 传入 Rust，不写入 Rust 进程环境。`engine` 支持 `pi` 与 `rust`，默认 `pi`。
+
+Rust 引擎当前边界：只使用主模型渠道，尚未在 Rust 路径实现备用渠道切换与自动重试；`native_workflow` 的 Pi 会话文件恢复不适用，续跑依赖 Go 侧传入的对话历史；工具结果中的图片不会回传给模型。需要这些能力时请继续使用 `engine: pi`。
+
 源码安装拉取 Worker 修复后，请在该安装目录执行 `bash scripts/build-pi-runtime.sh` 再重启服务。如果设置了 `agent_runtime.worker_path`，请确认它指向新构建。保留原有会话文件：Worker 会在发送 OpenAI 兼容请求时整理被插话打断的工具批次。
 
 模型请求使用 HTTP/1.1，遵循服务进程环境里的 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY`。重定向只允许在原站点内跳转，避免模型凭据外传。

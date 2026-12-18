@@ -210,9 +210,10 @@ shodan:
 # 达到最大迭代次数时，AI 会自动总结测试结果
 # Pi runtime (Node.js >=22.19). Build with: bash scripts/build-pi-runtime.sh
 agent_runtime:
-  engine: pi # Pi is the only agent runtime
+  engine: pi # pi (default) or rust
   node_path: node
   worker_path: "" # empty: use the source-addressed runtime bundle
+  rust_binary: "" # engine=rust: empty auto-detects rust/target/{release,debug}/agent-host or runtime/rust/agent-host
   session_dir: data/pi-sessions
 
 agent:

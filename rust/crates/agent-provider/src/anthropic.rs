@@ -97,13 +97,14 @@ impl ModelProvider for AnthropicProvider {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(&self.base_url);
-        let response = self
+        let builder = self
             .client
             .post(messages_url(base_url))
             .header("x-api-key", api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&build_request_body(&request)?)
+            .json(&build_request_body(&request)?);
+        let response = crate::apply_custom_headers(builder, &request.model.headers)
             .send()
             .await
             .map_err(|error| ProviderError::Transport(error.to_string()))?;

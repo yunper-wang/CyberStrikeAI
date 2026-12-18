@@ -94,12 +94,13 @@ impl ModelProvider for OpenAIProvider {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(&self.base_url);
-        let response = self
+        let builder = self
             .client
             .post(chat_completions_url(base_url))
             .bearer_auth(api_key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&build_request_body(&request)?)
+            .json(&build_request_body(&request)?);
+        let response = crate::apply_custom_headers(builder, &request.model.headers)
             .send()
             .await
             .map_err(|error| ProviderError::Transport(error.to_string()))?;

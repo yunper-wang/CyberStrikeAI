@@ -9,6 +9,7 @@ type AgentRuntimeUpdate struct {
 	Engine     *string `json:"engine,omitempty"`
 	NodePath   *string `json:"node_path,omitempty"`
 	WorkerPath *string `json:"worker_path,omitempty"`
+	RustBinary *string `json:"rust_binary,omitempty"`
 	SessionDir *string `json:"session_dir,omitempty"`
 }
 
@@ -25,6 +26,9 @@ func applyAgentRuntimeUpdate(dst *config.AgentRuntimeConfig, src *AgentRuntimeUp
 	if src.WorkerPath != nil {
 		dst.WorkerPath = *src.WorkerPath
 	}
+	if src.RustBinary != nil {
+		dst.RustBinary = *src.RustBinary
+	}
 	if src.SessionDir != nil {
 		dst.SessionDir = *src.SessionDir
 	}
@@ -32,9 +36,14 @@ func applyAgentRuntimeUpdate(dst *config.AgentRuntimeConfig, src *AgentRuntimeUp
 
 func updateAgentRuntimeConfig(doc *yaml.Node, cfg config.AgentRuntimeConfig) {
 	node := ensureMap(doc.Content[0], "agent_runtime")
-	setStringInMap(node, "engine", "pi")
+	engine := cfg.Engine
+	if engine == "" {
+		engine = "pi"
+	}
+	setStringInMap(node, "engine", engine)
 	setStringInMap(node, "node_path", cfg.NodePath)
 	setStringInMap(node, "worker_path", cfg.WorkerPath)
+	setStringInMap(node, "rust_binary", cfg.RustBinary)
 	setStringInMap(node, "session_dir", cfg.SessionDir)
 	removeKeyFromMap(node, "purge")
 }

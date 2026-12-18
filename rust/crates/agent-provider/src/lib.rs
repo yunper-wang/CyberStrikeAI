@@ -10,6 +10,7 @@ pub use openai::OpenAIProvider;
 use agent_core::{Message, ModelSpec, StopReason, ToolSpec, Usage};
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream};
+use reqwest::RequestBuilder;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +62,78 @@ pub trait ModelProvider: Send + Sync {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelStream, ProviderError>;
+}
+
+/// Selects a built-in provider from `ModelSpec::provider` for every request.
+///
+/// Host adapters forward per-run model configuration (credentials, gateway URL,
+/// headers) instead of fixing one provider at process startup.
+pub struct RoutingProvider {
+    deepseek: DeepSeekProvider,
+    openai: OpenAIProvider,
+    anthropic: AnthropicProvider,
+}
+
+impl Default for RoutingProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RoutingProvider {
+    pub fn new() -> Self {
+        Self {
+            deepseek: DeepSeekProvider::new(""),
+            openai: OpenAIProvider::new(""),
+            anthropic: AnthropicProvider::new(""),
+        }
+    }
+}
+
+impl std::fmt::Debug for RoutingProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutingProvider").finish()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for RoutingProvider {
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ProviderError> {
+        let provider = request.model.provider.trim().to_ascii_lowercase();
+        let deepseek_compat = request
+            .model
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.get("thinkingFormat"))
+            .and_then(|format| format.as_str())
+            .is_some_and(|format| format.eq_ignore_ascii_case("deepseek"))
+            || request
+                .model
+                .base_url
+                .as_deref()
+                .is_some_and(|base_url| base_url.contains("deepseek.com"));
+        match provider.as_str() {
+            "echo" => EchoProvider.stream(request, cancel).await,
+            "deepseek" => self.deepseek.stream(request, cancel).await,
+            "anthropic" | "claude" => self.anthropic.stream(request, cancel).await,
+            _ if deepseek_compat => self.deepseek.stream(request, cancel).await,
+            _ => self.openai.stream(request, cancel).await,
+        }
+    }
+}
+
+pub(crate) fn apply_custom_headers(
+    mut builder: RequestBuilder,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> RequestBuilder {
+    for (name, value) in headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    builder
 }
 
 #[derive(Debug, Default, Clone)]
