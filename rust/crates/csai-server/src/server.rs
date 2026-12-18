@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
@@ -19,6 +20,7 @@ use crate::auth::{AuthError, AuthService, Session, hash_password};
 use crate::assets::{Asset, AssetBulkPatch, AssetFilter};
 use crate::config::AppConfig;
 use crate::db::{Conversation, Database, DatabaseError};
+use crate::operations::AuditFilter;
 use crate::projects::{ProjectFactUpdate, ProjectUpdate};
 use crate::runtime::{
     ChatRequest, ChatResponse, RunCompletion, RuntimeService, RuntimeServiceError,
@@ -281,6 +283,31 @@ pub fn router(state: AppState) -> Router {
             "/api/conversations/{id}/project",
             axum::routing::put(set_conversation_project),
         )
+        .route(
+            "/api/conversations/{id}/delete-turn",
+            post(delete_conversation_turn),
+        )
+        .route(
+            "/api/conversations/{id}/token-usage",
+            get(conversation_token_usage),
+        )
+        .route("/api/usage/tokens", get(global_token_usage))
+        .route(
+            "/api/messages/{id}/process-details",
+            get(message_process_details),
+        )
+        .route("/api/process-details/{id}", get(process_detail))
+        .route("/api/monitor", get(monitor))
+        .route("/api/monitor/stats", get(monitor_stats))
+        .route(
+            "/api/monitor/execution/{id}",
+            get(monitor_execution).delete(delete_monitor_execution),
+        )
+        .route("/api/audit/meta", get(audit_meta))
+        .route("/api/audit/summary", get(audit_summary))
+        .route("/api/audit/logs", get(list_audit_logs))
+        .route("/api/audit/logs/export", get(export_audit_logs))
+        .route("/api/audit/logs/{id}", get(get_audit_log))
         .route("/api/runtime/chat", post(runtime_chat))
         .route("/api/runtime/tools", get(runtime_tools))
         .route("/api/runtime/runs", post(start_runtime_run))
@@ -2052,6 +2079,322 @@ async fn delete_conversation(
     Ok(Json(json!({ "message": "删除成功" })))
 }
 
+async fn delete_conversation_turn(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<DeleteTurnRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:delete")?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    if payload.message_id.trim().is_empty() {
+        return Err(ApiError::BadRequest("messageId required".into()));
+    }
+    let deleted = state
+        .db
+        .delete_conversation_turn(&id, payload.message_id.trim())
+        .await?;
+    Ok(Json(json!({
+        "deletedMessageIds": deleted,
+        "message": "ok",
+    })))
+}
+
+async fn global_token_usage(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<TokenUsageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let (days, limit) = token_usage_window(&query);
+    Ok(Json(
+        state
+            .db
+            .token_usage_stats(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                query.conversation_id.as_deref().unwrap_or("").trim(),
+                query.project_id.as_deref().unwrap_or("").trim(),
+                days,
+                limit,
+            )
+            .await?,
+    ))
+}
+
+async fn conversation_token_usage(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Query(query): Query<TokenUsageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    let (days, limit) = token_usage_window(&query);
+    Ok(Json(
+        state
+            .db
+            .token_usage_stats(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                &id,
+                query.project_id.as_deref().unwrap_or("").trim(),
+                days,
+                limit,
+            )
+            .await?,
+    ))
+}
+
+fn token_usage_window(query: &TokenUsageQuery) -> (i64, i64) {
+    (
+        query.days.unwrap_or(7).clamp(1, 365),
+        query.limit.unwrap_or(10).clamp(1, 500),
+    )
+}
+
+async fn message_process_details(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(message_id): Path<String>,
+    Query(query): Query<ProcessDetailsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let conversation_id = sqlx::query_scalar::<_, String>(
+        "SELECT conversation_id FROM messages WHERE id = ?",
+    )
+    .bind(&message_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?
+    .ok_or_else(|| ApiError::NotFound("message not found".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, &conversation_id).await?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (details, total) = state
+        .db
+        .message_process_details(&message_id, limit, offset)
+        .await?;
+    Ok(Json(json!({
+        "processDetails": details,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "hasMore": offset + limit < total,
+    })))
+}
+
+async fn process_detail(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let detail = state
+        .db
+        .get_process_detail(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("过程详情不存在".into()))?;
+    ensure_conversation_access(&state, &authenticated.0, &detail.conversation_id).await?;
+    Ok(Json(json!({ "processDetail": detail })))
+}
+
+async fn monitor(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<MonitorQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "monitor:read")?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let (executions, total) = state
+        .db
+        .list_tool_executions(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            query.status.as_deref().unwrap_or("").trim(),
+            query.tool.as_deref().unwrap_or("").trim(),
+            page_size,
+            (page - 1) * page_size,
+        )
+        .await?;
+    let (summary, top_tools) = state
+        .db
+        .tool_stats(&authenticated.0.user.id, &authenticated.0.scope)
+        .await?;
+    Ok(Json(json!({
+        "executions": executions,
+        "summary": summary,
+        "topTools": top_tools,
+        "timestamp": Utc::now().to_rfc3339(),
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
+        "totalPages": ((total + page_size - 1) / page_size).max(1),
+        "retentionDays": 30,
+    })))
+}
+
+async fn monitor_stats(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "monitor:read")?;
+    let (summary, top_tools) = state
+        .db
+        .tool_stats(&authenticated.0.user.id, &authenticated.0.scope)
+        .await?;
+    Ok(Json(json!({ "summary": summary, "topTools": top_tools })))
+}
+
+async fn monitor_execution(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "monitor:read")?;
+    let (executions, _) = state
+        .db
+        .list_tool_executions(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            "",
+            "",
+            100_000,
+            0,
+        )
+        .await?;
+    let execution = executions
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| ApiError::NotFound("execution not found".into()))?;
+    Ok(Json(json!({ "execution": execution })))
+}
+
+async fn delete_monitor_execution(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "monitor:delete")?;
+    let allowed = state
+        .db
+        .list_tool_executions(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            "",
+            "",
+            100_000,
+            0,
+        )
+        .await?
+        .0
+        .iter()
+        .any(|item| item.id == id);
+    if !allowed {
+        return Err(ApiError::NotFound("execution not found".into()));
+    }
+    sqlx::query("DELETE FROM tool_executions WHERE id = ?")
+        .bind(&id)
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
+    Ok(Json(json!({ "success": true })))
+}
+
+fn audit_filter_from_query(
+    query: &AuditQuery,
+    session: &Session,
+) -> AuditFilter {
+    AuditFilter {
+        actor: if session.scope == "all" {
+            query.actor.clone().unwrap_or_default().trim().to_owned()
+        } else {
+            session.user.username.clone()
+        },
+        level: query.level.clone().unwrap_or_default(),
+        category: query.category.clone().unwrap_or_default(),
+        action: query.action.clone().unwrap_or_default(),
+        result: query.result.clone().unwrap_or_default(),
+        q: query.q.clone().unwrap_or_default(),
+        since: query.since.clone().unwrap_or_default(),
+        until: query.until.clone().unwrap_or_default(),
+    }
+}
+
+async fn audit_meta(authenticated: Authenticated) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "audit:read")?;
+    Ok(Json(json!({
+        "enabled": true,
+        "retention_days": 0,
+        "default_page_size": 20,
+        "max_page_size": 100,
+        "max_export": 5000,
+    })))
+}
+
+async fn audit_summary(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "audit:read")?;
+    let filter = audit_filter_from_query(&query, &authenticated.0);
+    Ok(Json(state.db.audit_summary(&filter).await?))
+}
+
+async fn list_audit_logs(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "audit:read")?;
+    let filter = audit_filter_from_query(&query, &authenticated.0);
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let (logs, total) = state
+        .db
+        .list_audit_logs(&filter, page_size, (page - 1) * page_size)
+        .await?;
+    Ok(Json(json!({
+        "logs": logs,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })))
+}
+
+async fn export_audit_logs(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "audit:read")?;
+    let filter = audit_filter_from_query(&query, &authenticated.0);
+    let (logs, _) = state.db.list_audit_logs(&filter, 5000, 0).await?;
+    Ok(Json(json!({
+        "exported_at": Utc::now().to_rfc3339(),
+        "logs": logs,
+    })))
+}
+
+async fn get_audit_log(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "audit:read")?;
+    let log = state
+        .db
+        .get_audit_log(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("审计记录不存在".into()))?;
+    if authenticated.0.scope != "all" && log.actor != authenticated.0.user.username {
+        return Err(ApiError::Forbidden("无权访问该资源".into()));
+    }
+    Ok(Json(json!({ "log": log })))
+}
+
 async fn set_conversation_pinned(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -2774,4 +3117,50 @@ struct UpdateVulnerabilityRequest {
 struct ArchiveVulnerabilityRequest {
     #[serde(default)]
     archived: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteTurnRequest {
+    #[serde(default)]
+    message_id: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TokenUsageQuery {
+    conversation_id: Option<String>,
+    project_id: Option<String>,
+    days: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProcessDetailsQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MonitorQuery {
+    page: Option<i64>,
+    page_size: Option<i64>,
+    status: Option<String>,
+    tool: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AuditQuery {
+    actor: Option<String>,
+    level: Option<String>,
+    category: Option<String>,
+    action: Option<String>,
+    result: Option<String>,
+    q: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
 }

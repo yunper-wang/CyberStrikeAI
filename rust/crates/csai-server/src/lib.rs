@@ -4,6 +4,7 @@ pub mod auth;
 pub mod assets;
 pub mod config;
 pub mod db;
+pub mod operations;
 pub mod projects;
 pub mod rbac;
 pub mod runtime;

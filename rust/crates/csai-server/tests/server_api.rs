@@ -1022,3 +1022,325 @@ unknown_legacy_module:
     assert_eq!(config.ai.default_channel, "primary");
     assert_eq!(config.ai.channels["primary"].model, "deepseek-chat");
 }
+
+#[tokio::test]
+async fn operations_api_scopes_monitor_usage_and_audit_data() {
+    let app = test_app().await;
+    let admin_token = login(&app, "admin", "admin-password").await;
+    let admin_id: String = sqlx::query_scalar("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin id");
+    let now = csai_server::db::sqlite_time_now();
+
+    sqlx::query(
+        r#"
+        INSERT INTO conversations
+            (id, title, created_at, updated_at, owner_user_id)
+        VALUES ('ops-conversation', '运行记录', ?, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(&admin_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert conversation");
+    sqlx::query(
+        r#"
+        INSERT INTO messages
+            (id, conversation_id, role, content, created_at, updated_at)
+        VALUES ('ops-message', 'ops-conversation', 'assistant', 'done', ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert message");
+    sqlx::query(
+        r#"
+        INSERT INTO process_details
+            (id, message_id, conversation_id, event_type, message, data, created_at)
+        VALUES ('ops-detail', 'ops-message', 'ops-conversation', 'model', '调用模型', '{"ok":true}', ?)
+        "#,
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert process detail");
+    sqlx::query(
+        r#"
+        INSERT INTO model_token_usage
+            (id, process_detail_id, message_id, conversation_id, project_id, source,
+             orchestration, reason, model, model_calls, prompt_tokens, completion_tokens,
+             total_tokens, cached_tokens, cache_write_tokens, reasoning_tokens,
+             created_at, updated_at)
+        VALUES ('ops-usage', 'ops-detail', 'ops-message', 'ops-conversation', NULL,
+                'chat', 'single', 'reply', 'deepseek-chat', 1, 120, 30, 150, 20, 5, 10, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert usage");
+    for (id, tool, status, conversation, owner) in [
+        (
+            "exec-success",
+            "http_request",
+            "completed",
+            "ops-conversation",
+            Some(admin_id.as_str()),
+        ),
+        (
+            "exec-blocked",
+            "shell",
+            "blocked",
+            "ops-conversation",
+            Some(admin_id.as_str()),
+        ),
+        (
+            "exec-private",
+            "http_request",
+            "completed",
+            "private-conversation",
+            Some("someone-else"),
+        ),
+    ] {
+        sqlx::query(
+            r#"
+            INSERT INTO tool_executions
+                (id, tool_name, arguments, status, start_time, owner_user_id, conversation_id)
+            VALUES (?, ?, '{"target":"example.test"}', ?, ?, ?, ?)
+            "#,
+        )
+        .bind(id)
+        .bind(tool)
+        .bind(status)
+        .bind(&now)
+        .bind(owner)
+        .bind(conversation)
+        .execute(app.state.db.pool())
+        .await
+        .expect("insert execution");
+    }
+    for (id, actor, result) in [
+        ("audit-admin", "admin", "success"),
+        ("audit-user", "opsuser", "failure"),
+    ] {
+        sqlx::query(
+            r#"
+            INSERT INTO audit_logs
+                (id, created_at, level, category, action, result, actor, message, detail_json)
+            VALUES (?, ?, 'info', 'tool', 'execute', ?, ?, 'tool activity', '{"safe":true}')
+            "#,
+        )
+        .bind(id)
+        .bind(&now)
+        .bind(result)
+        .bind(actor)
+        .execute(app.state.db.pool())
+        .await
+        .expect("insert audit");
+    }
+
+    let (status, monitor) = call(
+        &app,
+        Method::GET,
+        "/api/monitor?tool=http&status=completed",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{monitor}");
+    assert_eq!(monitor["total"], 2);
+    assert_eq!(monitor["summary"]["toolCount"], 2);
+    assert_eq!(monitor["summary"]["successCalls"], 2);
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/monitor/stats",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["summary"]["totalCalls"], 3);
+    assert_eq!(stats["summary"]["blockedCalls"], 1);
+
+    let (status, execution) = call(
+        &app,
+        Method::GET,
+        "/api/monitor/execution/exec-success",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{execution}");
+    assert_eq!(execution["execution"]["toolName"], "http_request");
+
+    let (status, usage) = call(
+        &app,
+        Method::GET,
+        "/api/conversations/ops-conversation/token-usage?days=7&limit=5",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["summary"]["totalTokens"], 150);
+    assert_eq!(usage["byModel"][0]["key"], "deepseek-chat");
+    assert_eq!(usage["recent"][0]["id"], "ops-usage");
+
+    let (status, details) = call(
+        &app,
+        Method::GET,
+        "/api/messages/ops-message/process-details?limit=10",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{details}");
+    assert_eq!(details["total"], 1);
+    assert_eq!(details["processDetails"][0]["id"], "ops-detail");
+
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        "/api/process-details/ops-detail",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["processDetail"]["data"]["ok"], true);
+
+    let password_hash = bcrypt::hash("ops-password", 4).expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES ('ops-user-id', 'opsuser', '审计用户', ?, 1, 0, ?, ?)
+        "#,
+    )
+    .bind(password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert scoped user");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_roles
+            (id, name, description, scope, is_system, created_at, updated_at)
+        VALUES ('ops-role', '审计角色', '', 'assigned', 0, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert scoped role");
+    sqlx::query("INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('ops-user-id', 'ops-role', ?)")
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("assign scoped role");
+    for permission in ["monitor:read", "audit:read", "chat:read"] {
+        sqlx::query(
+            "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('ops-role', ?, ?)",
+        )
+        .bind(permission)
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("grant scoped permission");
+    }
+    let scoped_token = login(&app, "opsuser", "ops-password").await;
+    let (status, scoped_monitor) = call(
+        &app,
+        Method::GET,
+        "/api/monitor",
+        Some(&scoped_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{scoped_monitor}");
+    assert_eq!(scoped_monitor["total"], 0);
+
+    let (status, scoped_audit) = call(
+        &app,
+        Method::GET,
+        "/api/audit/logs?actor=admin",
+        Some(&scoped_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{scoped_audit}");
+    assert_eq!(scoped_audit["total"], 1);
+    assert_eq!(scoped_audit["logs"][0]["actor"], "opsuser");
+    assert_eq!(scoped_audit["logs"][0]["result"], "failure");
+}
+
+#[tokio::test]
+async fn delete_turn_removes_only_the_selected_conversation_turn() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "轮次删除" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let conversation_id = created["id"].as_str().expect("conversation id");
+    for (id, role, content, created_at) in [
+        ("turn-1-user", "user", "first", "2026-01-01 10:00:00"),
+        ("turn-1-assistant", "assistant", "answer", "2026-01-01 10:01:00"),
+        ("turn-2-user", "user", "second", "2026-01-01 10:02:00"),
+        ("turn-2-assistant", "assistant", "again", "2026-01-01 10:03:00"),
+    ] {
+        sqlx::query(
+            r#"
+            INSERT INTO messages
+                (id, conversation_id, role, content, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(id)
+        .bind(conversation_id)
+        .bind(role)
+        .bind(content)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(app.state.db.pool())
+        .await
+        .expect("insert turn message");
+    }
+
+    let (status, deleted) = call(
+        &app,
+        Method::POST,
+        &format!("/api/conversations/{conversation_id}/delete-turn"),
+        Some(&token),
+        Some(json!({ "messageId": "turn-1-assistant" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(
+        deleted["deletedMessageIds"],
+        json!(["turn-1-user", "turn-1-assistant"])
+    );
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE conversation_id = ? ORDER BY created_at",
+    )
+    .bind(conversation_id)
+    .fetch_all(app.state.db.pool())
+    .await
+    .expect("remaining messages");
+    assert_eq!(remaining, vec!["turn-2-user", "turn-2-assistant"]);
+}
