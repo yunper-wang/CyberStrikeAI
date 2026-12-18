@@ -80,6 +80,8 @@ cargo run -p csai-server -- --config config.yaml
 - RBAC 管理：角色、用户与资源授权的完整 CRUD（`/api/rbac/roles`、`/api/rbac/users`、`/api/rbac/resource-assignments`），以及元数据、资源枚举接口
 - RBAC 会话安全：修改密码、禁用/删除用户或调整角色后撤销受影响用户的现有会话；内置管理员与内置角色禁止删除
 - 对话管理：`GET/POST /api/conversations`、`GET/PUT/DELETE /api/conversations/{id}`、置顶和项目绑定
+- 项目工作区：`GET/POST /api/projects`、项目详情/更新/删除、仪表盘摘要、统计与项目会话列表
+- 项目事实板：事实 CRUD、弃用/恢复、证据关联、事实关系边，以及按访问范围过滤的项目查询
 - 资源隔离：非全局用户只能访问自己创建或通过 `rbac_resource_assignments` 获得授权的对话与项目
 - Rust Runtime 同步执行：`POST /api/runtime/chat`
 - Rust Runtime 异步执行：`POST /api/runtime/runs`，返回 `202` 与 `runId`

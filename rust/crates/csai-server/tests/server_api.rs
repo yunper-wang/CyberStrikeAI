@@ -617,6 +617,102 @@ async fn rbac_admin_manages_users_roles_and_resource_assignments() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn project_workspace_manages_projects_facts_edges_and_stats() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({
+            "name": "Rust migration",
+            "description": "backend parity",
+            "scope_json": "{\"targets\":[\"example.test\"]}",
+            "lessons_mode": "shadow"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    let project_id = project["id"].as_str().expect("project id");
+
+    let (status, fact) = call(
+        &app,
+        Method::POST,
+        &format!("/api/projects/{project_id}/facts"),
+        Some(&token),
+        Some(json!({
+            "fact_key": "target/api",
+            "category": "target",
+            "summary": "API target",
+            "body": "https://example.test",
+            "confidence": "confirmed"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fact}");
+    assert_eq!(fact["fact_key"], "target/api");
+
+    let (status, edge) = call(
+        &app,
+        Method::POST,
+        &format!("/api/projects/{project_id}/fact-edges"),
+        Some(&token),
+        Some(json!({
+            "source_fact_key": "target/api",
+            "target_fact_key": "finding/login-sqli",
+            "edge_type": "leads_to"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edge}");
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        &format!("/api/projects/{project_id}/stats"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["fact_count"], 1);
+
+    let (status, facts) = call(
+        &app,
+        Method::GET,
+        &format!("/api/projects/{project_id}/facts?search=api"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{facts}");
+    assert_eq!(facts.as_array().unwrap().len(), 1);
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/projects/{project_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["success"], true);
+
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/projects/{project_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[test]
 fn parses_existing_yaml_config_shape() {
     let config: AppConfig = serde_yaml::from_str(

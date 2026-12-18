@@ -16,6 +16,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::auth::{AuthError, AuthService, Session, hash_password};
 use crate::config::AppConfig;
 use crate::db::{Conversation, Database, DatabaseError};
+use crate::projects::{ProjectFactUpdate, ProjectUpdate};
 use crate::runtime::{
     ChatRequest, ChatResponse, RunCompletion, RuntimeService, RuntimeServiceError,
 };
@@ -159,6 +160,49 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(rbac_delete_assignment),
         )
         .route("/api/rbac/resources", get(rbac_list_resources))
+        .route(
+            "/api/projects/dashboard-summary",
+            get(project_dashboard_summary),
+        )
+        .route(
+            "/api/projects",
+            get(list_projects).post(create_project),
+        )
+        .route(
+            "/api/projects/{id}",
+            get(get_project)
+                .put(update_project)
+                .delete(delete_project),
+        )
+        .route("/api/projects/{id}/stats", get(project_stats))
+        .route(
+            "/api/projects/{id}/conversations",
+            get(project_conversations),
+        )
+        .route(
+            "/api/projects/{id}/facts",
+            get(list_project_facts).post(create_project_fact),
+        )
+        .route(
+            "/api/projects/{id}/facts/{fact_id}",
+            axum::routing::put(update_project_fact).delete(delete_project_fact),
+        )
+        .route(
+            "/api/projects/{id}/facts/deprecate",
+            post(deprecate_project_fact),
+        )
+        .route(
+            "/api/projects/{id}/facts/restore",
+            post(restore_project_fact),
+        )
+        .route(
+            "/api/projects/{id}/fact-edges",
+            get(list_project_fact_edges).post(create_project_fact_edge),
+        )
+        .route(
+            "/api/projects/{id}/fact-edges/{edge_id}",
+            axum::routing::delete(delete_project_fact_edge),
+        )
         .route(
             "/api/conversations",
             get(list_conversations).post(create_conversation),
@@ -561,6 +605,416 @@ async fn revoke_role_sessions(state: &AppState, role_id: &str) -> Result<(), Api
     Ok(())
 }
 
+async fn project_dashboard_summary(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<ProjectDashboardQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:read")?;
+    let fact_limit = query.fact_limit.unwrap_or(5).clamp(1, 50);
+    let summary = state
+        .db
+        .project_dashboard_summary(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            fact_limit,
+        )
+        .await?;
+    let mut value = json!(summary);
+    let summaries = state
+        .db
+        .list_project_summaries(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            50,
+        )
+        .await?;
+    value["projects"] = json!(summaries);
+    Ok(Json(value))
+}
+
+async fn list_projects(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<ListProjectsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:read")?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let status = query.status.unwrap_or_default();
+    let search = query.search.unwrap_or_default();
+    let (projects, total) = state
+        .db
+        .list_projects_for_access(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            status.trim(),
+            search.trim(),
+            limit,
+            offset,
+        )
+        .await?;
+    Ok(Json(json!({
+        "projects": projects,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<CreateProjectRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    let project = state
+        .db
+        .create_project(
+            &authenticated.0.user.id,
+            &payload.name,
+            &payload.description,
+            &payload.scope_json,
+            &payload.lessons_mode,
+            &payload.status,
+            payload.pinned,
+        )
+        .await?;
+    Ok(Json(json!(project)))
+}
+
+async fn get_project(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:read")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    let project = state
+        .db
+        .get_project(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("项目不存在".into()))?;
+    Ok(Json(json!(project)))
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateProjectRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    if payload
+        .name
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(ApiError::BadRequest("项目名称不能为空".into()));
+    }
+    let project = state
+        .db
+        .update_project(
+            &id,
+            ProjectUpdate {
+                name: payload.name,
+                description: payload.description,
+                scope_json: payload.scope_json,
+                lessons_mode: payload.lessons_mode,
+                status: payload.status,
+                pinned: payload.pinned,
+            },
+        )
+        .await?
+        .ok_or_else(|| ApiError::NotFound("项目不存在".into()))?;
+    Ok(Json(json!(project)))
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:delete")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    if !state.db.delete_project_records(&id).await? {
+        return Err(ApiError::NotFound("项目不存在".into()));
+    }
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn project_stats(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:read")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    if state.db.get_project(&id).await?.is_none() {
+        return Err(ApiError::NotFound("项目不存在".into()));
+    }
+    Ok(Json(json!(state.db.project_stats(&id).await?)))
+}
+
+async fn project_conversations(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Query(query): Query<ProjectConversationsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:read")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    if state.db.get_project(&id).await?.is_none() {
+        return Err(ApiError::NotFound("项目不存在".into()));
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (conversations, total) = state.db.project_conversations(&id, limit, offset).await?;
+    Ok(Json(json!({
+        "conversations": conversations,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+async fn list_project_facts(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Query(query): Query<ListProjectFactsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:read")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    if state.db.get_project(&id).await?.is_none() {
+        return Err(ApiError::NotFound("项目不存在".into()));
+    }
+    if let Some(key) = query.fact_key.filter(|value| !value.trim().is_empty()) {
+        let fact = state
+            .db
+            .get_project_fact_by_key(&id, key.trim())
+            .await?
+            .ok_or_else(|| ApiError::NotFound("事实不存在".into()))?;
+        return Ok(Json(json!(fact)));
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let facts = state
+        .db
+        .list_project_facts(
+            &id,
+            query.category.as_deref().unwrap_or(""),
+            query.confidence.as_deref().unwrap_or(""),
+            query.search.as_deref().unwrap_or(""),
+            query.exclude_deprecated,
+            limit,
+            offset,
+        )
+        .await?;
+    Ok(Json(json!(facts)))
+}
+
+async fn create_project_fact(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<UpsertProjectFactRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    if state.db.get_project(&id).await?.is_none() {
+        return Err(ApiError::NotFound("项目不存在".into()));
+    }
+    if payload.fact_key.starts_with("note/context-") {
+        return Err(ApiError::BadRequest(
+            "note/context-* 为系统续接记录，不能通过项目事实接口写入".into(),
+        ));
+    }
+    let category = if payload.category.trim().is_empty() {
+        "note"
+    } else {
+        payload.category.trim()
+    };
+    let confidence = if payload.confidence.trim().is_empty() {
+        "tentative"
+    } else {
+        payload.confidence.trim()
+    };
+    let fact = state
+        .db
+        .save_project_fact(
+            &id,
+            &payload.fact_key,
+            category,
+            &payload.summary,
+            &payload.body,
+            confidence,
+            payload.pinned,
+            payload.related_vulnerability_id.as_deref().unwrap_or(""),
+            payload.confirmation_note.as_deref().unwrap_or(""),
+            payload.asset_ids.as_deref(),
+            payload.execution_ids.as_deref(),
+        )
+        .await?;
+    Ok(Json(json!(fact)))
+}
+
+async fn update_project_fact(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path((project_id, fact_id)): Path<(String, String)>,
+    Json(payload): Json<UpdateProjectFactRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    ensure_project_access(&state, &authenticated.0, &project_id).await?;
+    let existing = state
+        .db
+        .get_project_fact_by_id(&fact_id)
+        .await?
+        .filter(|fact| fact.project_id == project_id)
+        .ok_or_else(|| ApiError::NotFound("事实不存在".into()))?;
+    if existing.fact_key.starts_with("note/context-")
+        || payload
+            .fact_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("note/context-"))
+    {
+        return Err(ApiError::BadRequest(
+            "note/context-* 为系统续接记录，不能通过项目事实接口改写".into(),
+        ));
+    }
+    let fact = state
+        .db
+        .update_project_fact(
+            &fact_id,
+            ProjectFactUpdate {
+                fact_key: payload.fact_key,
+                category: payload.category,
+                summary: payload.summary,
+                body: payload.body,
+                clear_body: payload.clear_body,
+                confidence: payload.confidence,
+                pinned: payload.pinned,
+                related_vulnerability_id: payload.related_vulnerability_id,
+                confirmation_note: payload.confirmation_note,
+                asset_ids: payload.asset_ids,
+                execution_ids: payload.execution_ids,
+            },
+        )
+        .await?
+        .ok_or_else(|| ApiError::NotFound("事实不存在".into()))?;
+    Ok(Json(json!(fact)))
+}
+
+async fn delete_project_fact(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path((project_id, fact_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    ensure_project_access(&state, &authenticated.0, &project_id).await?;
+    let fact = state
+        .db
+        .get_project_fact_by_id(&fact_id)
+        .await?
+        .filter(|fact| fact.project_id == project_id)
+        .ok_or_else(|| ApiError::NotFound("事实不存在".into()))?;
+    if fact.fact_key.starts_with("note/context-") {
+        return Err(ApiError::BadRequest(
+            "note/context-* 不能通过项目事实接口删除".into(),
+        ));
+    }
+    state.db.delete_project_fact(&fact_id).await?;
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn deprecate_project_fact(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<FactKeyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    if !state
+        .db
+        .deprecate_project_fact(&id, payload.fact_key.trim())
+        .await?
+    {
+        return Err(ApiError::NotFound("事实不存在".into()));
+    }
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn restore_project_fact(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<RestoreFactRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    if !state
+        .db
+        .restore_project_fact(
+            &id,
+            payload.fact_key.trim(),
+            payload.confidence.as_deref().unwrap_or("tentative"),
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound("事实不存在".into()));
+    }
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn list_project_fact_edges(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:read")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    Ok(Json(json!(state.db.list_project_fact_edges(&id).await?)))
+}
+
+async fn create_project_fact_edge(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<CreateFactEdgeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    ensure_project_access(&state, &authenticated.0, &id).await?;
+    let edge = state
+        .db
+        .create_project_fact_edge(
+            &id,
+            &payload.source_fact_key,
+            &payload.target_fact_key,
+            &payload.edge_type,
+            payload.confidence.as_deref().unwrap_or("tentative"),
+        )
+        .await?;
+    Ok(Json(json!(edge)))
+}
+
+async fn delete_project_fact_edge(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path((project_id, edge_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "project:write")?;
+    ensure_project_access(&state, &authenticated.0, &project_id).await?;
+    let edges = state.db.list_project_fact_edges(&project_id).await?;
+    if !edges.iter().any(|edge| edge.id == edge_id) {
+        return Err(ApiError::NotFound("边不存在".into()));
+    }
+    state.db.delete_project_fact_edge(&edge_id).await?;
+    Ok(Json(json!({ "success": true })))
+}
+
 async fn list_conversations(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -903,6 +1357,9 @@ async fn ensure_project_access(
     if project_id.is_empty() {
         return Ok(());
     }
+    if state.db.get_project(project_id).await?.is_none() {
+        return Ok(());
+    }
     if state
         .db
         .user_can_access_project(&session.user.id, &session.scope, project_id)
@@ -1114,4 +1571,143 @@ struct RbacResourcesQuery {
     q: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProjectDashboardQuery {
+    fact_limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListProjectsQuery {
+    status: Option<String>,
+    search: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreateProjectRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    scope_json: String,
+    #[serde(default)]
+    lessons_mode: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    pinned: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateProjectRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    scope_json: Option<String>,
+    #[serde(default)]
+    lessons_mode: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProjectConversationsQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListProjectFactsQuery {
+    fact_key: Option<String>,
+    category: Option<String>,
+    confidence: Option<String>,
+    search: Option<String>,
+    #[serde(default)]
+    exclude_deprecated: bool,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpsertProjectFactRequest {
+    #[serde(default)]
+    fact_key: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    confidence: String,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    related_vulnerability_id: Option<String>,
+    #[serde(default)]
+    confirmation_note: Option<String>,
+    #[serde(default)]
+    asset_ids: Option<Vec<String>>,
+    #[serde(default)]
+    execution_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateProjectFactRequest {
+    #[serde(default)]
+    fact_key: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    clear_body: bool,
+    #[serde(default)]
+    confidence: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    related_vulnerability_id: Option<String>,
+    #[serde(default)]
+    confirmation_note: Option<String>,
+    #[serde(default)]
+    asset_ids: Option<Vec<String>>,
+    #[serde(default)]
+    execution_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FactKeyRequest {
+    #[serde(default)]
+    fact_key: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RestoreFactRequest {
+    #[serde(default)]
+    fact_key: String,
+    #[serde(default)]
+    confidence: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreateFactEdgeRequest {
+    #[serde(default)]
+    source_fact_key: String,
+    #[serde(default)]
+    target_fact_key: String,
+    #[serde(default)]
+    edge_type: String,
+    #[serde(default)]
+    confidence: Option<String>,
 }
