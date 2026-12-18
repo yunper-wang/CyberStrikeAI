@@ -1,6 +1,6 @@
-# Pi runtime
+# Agent runtime (Pi / Rust)
 
-CyberStrikeAI uses Pi 1.10.0 as its only runtime. Go owns business state, permissions, MCP execution, evidence, and delivery checks; an isolated Node worker hosts the Pi SDK. The source repository is [Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI).
+CyberStrikeAI uses Pi 1.10.0 by default and can also run the native Rust Agent Runtime. Go owns business state, permissions, MCP execution, evidence, and delivery checks; an isolated Node worker hosts the Pi SDK. The source repository is [Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI).
 
 Prefer public APIs from the pinned Pi SDK. Add host or worker logic where project permissions, business records, or compatibility require it.
 
@@ -37,7 +37,16 @@ agent_runtime:
 
 In Rust mode Go still owns model channel configuration, tool execution, HITL, sandboxing, and evidence; the Rust process only runs the agent loop and exchanges model requests and tool callbacks over stdio JSONL. Per-run model credentials are sent with the run request, not stored in the Rust process environment.
 
-Current Rust engine limits: model protocols cover DeepSeek, OpenAI-compatible Chat Completions, and Anthropic Messages; only the primary model channel is used (fallback channels and automatic retries are not yet implemented in the Rust path); `native_workflow` Pi session-file resume does not apply, so continuation relies on the conversation history supplied by Go; images inside tool results are not forwarded back to the model. Keep `engine: pi` when those capabilities are required.
+The Rust engine covers DeepSeek, OpenAI-compatible Chat Completions, and Anthropic Messages; model calls support same-channel exponential-backoff retries and backup-channel failover. `native_workflow` persists sessions in `native-session.json` under the session directory, repairs unresolved tool results from host receipts after restart, and supports completion tools and wrapup windows. Tool-result images are returned to models that support image input within the same run. Go history does not persist tool images, so they are not restored from database history across runs.
+
+### Canary rollout and rollback
+
+The default remains `engine: pi`. Keep both the Pi worker and Rust binary available during rollout:
+
+1. Build with `bash scripts/build-rust-runtime.sh` and verify that both runtimes start. Smoke-test `engine: rust` with the echo provider and synthetic tools, then compare retries, failover, approvals, cancellation, and execution receipts.
+2. Enable `agent_runtime.engine: rust` in a canary environment only, restart, and monitor `auto_retry_start`, `model_failover`, `segment_wrapup_start`, `yielded`/`incomplete`, and uncertain tool-result events. A successful HTTP request alone is not sufficient validation.
+3. To roll back, set `agent_runtime.engine: pi` and restart. No Rust-specific database migration is involved. Pi keeps its existing session files, while Rust uses `native-session.json` and does not overwrite `session.jsonl`.
+4. Before continuing work after rollback, inspect unresolved tool receipts; the system never replays an unknown outcome automatically. Resume from Go history with Pi, or keep `engine: rust` and resume the native workflow session.
 
 The model worker uses HTTP/1.1 and respects the service's `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment variables. Model redirects stay on the original origin to protect credentials.
 

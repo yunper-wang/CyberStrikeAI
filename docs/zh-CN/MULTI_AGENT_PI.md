@@ -1,21 +1,21 @@
 # Pi 单代理与多代理
 
-CyberStrikeAI 仅使用 Pi 运行时。Go 负责业务、权限、工具执行与结果验收；Pi SDK 负责模型循环、会话、流式事件和压缩。部署与配置见 [Pi 运行时](pi-runtime.md)。
+CyberStrikeAI 默认使用 Pi 运行时，也可通过 `agent_runtime.engine: rust` 切换到 Rust 原生 Runtime。Go 负责业务、权限、工具执行与结果验收；运行时负责模型循环、会话、流式事件和压缩。部署与配置见 [Agent 运行时](pi-runtime.md)。
 
 ## 入口与模式
 
 - 单代理：`POST /api/agent`、`POST /api/agent/stream`，模式值 `single`。
 - 多代理：`POST /api/multi-agent`、`POST /api/multi-agent/stream`，模式 `deep`、`plan_execute`、`supervisor`。
 - 后台回执：`POST /api/agent/runs`、`POST /api/multi-agent/runs`。
-- 机器人、批量任务及工作流 Agent 节点复用同一 Pi 调度入口。
+- 机器人、批量任务及工作流 Agent 节点复用同一运行时调度入口。
 
-旧 `/api/eino-agent` 路由和 `eino_single` 模式只作为输入兼容，执行仍进入 Pi；不存在旧引擎或切换选项。
+旧 `/api/eino-agent` 路由和 `eino_single` 模式只作为输入兼容，执行进入配置的 Pi／Rust Runtime；旧 Eino 引擎不再提供。
 
 ## 分工
 
 | 模式 | 行为 |
 | --- | --- |
-| single | 一个 Pi 会话调用被允许的工具完成当前工作 |
+| single | 一个运行时会话调用被允许的工具完成当前工作 |
 | deep | 主代理通过 task 委派专家，核对返回结果并综合交付 |
 | plan_execute | 维护计划，逐步委派 executor，根据结果调整后续步骤，受规划轮数与 Agent 轮数限制 |
 | supervisor | 按专家职责委派 task／transfer_to_agent，汇总后通过 exit 交付 |

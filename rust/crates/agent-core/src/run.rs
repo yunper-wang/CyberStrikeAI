@@ -2,6 +2,39 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Message, ModelSpec, ToolSpec};
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeReceipt {
+    pub session_entry_id: String,
+    pub provider_id: String,
+    pub name: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeWorkflow {
+    #[serde(default)]
+    pub receipts: Vec<NativeReceipt>,
+    #[serde(default)]
+    pub resume_required: bool,
+    #[serde(default)]
+    pub context: String,
+    pub completion_tool: String,
+    #[serde(default)]
+    pub checkpoint_tool: Option<String>,
+    #[serde(default)]
+    pub segment_seconds: u64,
+    #[serde(default)]
+    pub wrapup_prompt: Option<String>,
+    #[serde(default)]
+    pub wrapup_turns: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Usage {
     #[serde(default)]
@@ -49,6 +82,16 @@ pub struct RunRequest {
     pub codemode: bool,
     #[serde(default)]
     pub generate_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_workflow: Option<NativeWorkflow>,
+    #[serde(default)]
+    pub fallback_models: Vec<ModelSpec>,
+    #[serde(default)]
+    pub retry_max: u32,
+    #[serde(default)]
+    pub retry_max_delay_ms: u64,
     #[serde(default = "default_max_turns")]
     pub max_turns: u32,
 }
@@ -81,6 +124,11 @@ impl RunRequest {
             always_visible_tools: Vec::new(),
             codemode: false,
             generate_only: false,
+            session_dir: None,
+            native_workflow: None,
+            fallback_models: Vec::new(),
+            retry_max: 0,
+            retry_max_delay_ms: 0,
             max_turns: default_max_turns(),
         }
     }
@@ -118,6 +166,27 @@ impl RunRequest {
 
     pub fn with_generate_only(mut self, enabled: bool) -> Self {
         self.generate_only = enabled;
+        self
+    }
+
+    pub fn with_session_dir(mut self, directory: impl Into<String>) -> Self {
+        self.session_dir = Some(directory.into());
+        self
+    }
+
+    pub fn with_native_workflow(mut self, workflow: NativeWorkflow) -> Self {
+        self.native_workflow = Some(workflow);
+        self
+    }
+
+    pub fn with_fallback_models(mut self, models: Vec<ModelSpec>) -> Self {
+        self.fallback_models = models;
+        self
+    }
+
+    pub fn with_retry_policy(mut self, max_retries: u32, max_delay_ms: u64) -> Self {
+        self.retry_max = max_retries;
+        self.retry_max_delay_ms = max_delay_ms;
         self
     }
 

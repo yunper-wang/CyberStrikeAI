@@ -125,6 +125,7 @@ impl ToolExecutor for SubagentTool {
             execution_id: None,
             structured: Some(structured),
             terminate: false,
+            images: Vec::new(),
         })
     }
 }

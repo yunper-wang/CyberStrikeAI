@@ -103,6 +103,8 @@ pub enum HostOutput {
         run_id: String,
         call_id: String,
         execution_id: String,
+        session_entry_id: Option<String>,
+        provider_id: Option<String>,
         call: ToolCall,
     },
 }
@@ -219,6 +221,8 @@ impl ToolExecutor for ToolBridge {
             run_id: context.run_id.clone(),
             call_id: context.call_id.clone(),
             execution_id: context.execution_id.clone(),
+            session_entry_id: context.session_entry_id.clone(),
+            provider_id: call.provider_id.clone(),
             call,
         });
         if sent.is_err() {

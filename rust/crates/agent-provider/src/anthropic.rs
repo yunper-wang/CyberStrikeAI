@@ -376,7 +376,11 @@ fn build_request_body(request: &ModelRequest) -> Result<Value, ProviderError> {
             }
         }
     }
-    let (system, messages) = build_messages(&request.system_prompt, &request.messages);
+    let (system, messages) = build_messages(
+        &request.system_prompt,
+        &request.messages,
+        request.model.image_input.unwrap_or(true),
+    );
     body.insert("model".into(), json!(request.model.model));
     body.insert(
         "max_tokens".into(),
@@ -411,7 +415,11 @@ fn build_request_body(request: &ModelRequest) -> Result<Value, ProviderError> {
     Ok(Value::Object(body))
 }
 
-fn build_messages(system_prompt: &str, messages: &[Message]) -> (String, Vec<Value>) {
+fn build_messages(
+    system_prompt: &str,
+    messages: &[Message],
+    include_tool_images: bool,
+) -> (String, Vec<Value>) {
     let mut system_parts = Vec::new();
     if !system_prompt.trim().is_empty() {
         system_parts.push(system_prompt.to_string());
@@ -471,16 +479,44 @@ fn build_messages(system_prompt: &str, messages: &[Message]) -> (String, Vec<Val
                 }
                 push_message(&mut output, "assistant", blocks);
             }
-            Role::Tool => push_message(
-                &mut output,
-                "user",
-                vec![json!({
-                    "type": "tool_result",
-                    "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-                    "content": message.text(),
-                    "is_error": message.is_error.unwrap_or(false)
-                })],
-            ),
+            Role::Tool => {
+                let text = message.text();
+                let include_images = include_tool_images
+                    && message
+                        .content
+                        .iter()
+                        .any(|part| matches!(part, ContentPart::Image { .. }));
+                let content = if include_images {
+                    let mut blocks = Vec::new();
+                    if !text.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                    blocks.extend(message.content.iter().filter_map(|part| match part {
+                        ContentPart::Image { mime_type, data } => Some(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": mime_type,
+                                "data": data
+                            }
+                        })),
+                        _ => None,
+                    }));
+                    Value::Array(blocks)
+                } else {
+                    json!(text)
+                };
+                push_message(
+                    &mut output,
+                    "user",
+                    vec![json!({
+                        "type": "tool_result",
+                        "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+                        "content": content,
+                        "is_error": message.is_error.unwrap_or(false)
+                    })],
+                );
+            }
         }
     }
     (system_parts.join("\n\n"), output)
@@ -552,11 +588,13 @@ mod tests {
                             id: "call-1".into(),
                             name: "echo".into(),
                             arguments: json!({ "text": "one" }),
+                            provider_id: None,
                         },
                         ToolCall {
                             id: "call-2".into(),
                             name: "echo".into(),
                             arguments: json!({ "text": "two" }),
+                            provider_id: None,
                         },
                     ],
                 ),
@@ -577,6 +615,32 @@ mod tests {
         assert_eq!(body["messages"][2]["role"], "user");
         assert_eq!(body["messages"][2]["content"].as_array().unwrap().len(), 2);
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+    }
+
+    #[test]
+    fn includes_tool_result_images_as_base64_blocks() {
+        let mut tool = Message::tool("call-1", "screenshot", "captured", false);
+        tool.content.push(agent_core::ContentPart::Image {
+            mime_type: "image/png".into(),
+            data: "YWJj".into(),
+        });
+        let request = ModelRequest {
+            model: ModelSpec::new("anthropic", "claude-sonnet-4-5"),
+            system_prompt: String::new(),
+            messages: vec![tool],
+            tools: Vec::new(),
+        };
+
+        let body = build_request_body(&request).expect("body");
+
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"][0]["text"],
+            "captured"
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"][1]["source"]["data"],
+            "YWJj"
+        );
     }
 
     #[test]

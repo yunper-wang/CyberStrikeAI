@@ -107,9 +107,11 @@ type rustContentPart struct {
 }
 
 type rustToolCall struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Arguments map[string]any `json:"arguments"`
+	ID             string         `json:"id"`
+	ProviderID     string         `json:"provider_id,omitempty"`
+	SessionEntryID string         `json:"session_entry_id,omitempty"`
+	Name           string         `json:"name"`
+	Arguments      map[string]any `json:"arguments"`
 }
 
 type rustMessage struct {
@@ -131,6 +133,9 @@ type rustModelSpec struct {
 	Temperature   *float64          `json:"temperature,omitempty"`
 	Reasoning     *bool             `json:"reasoning,omitempty"`
 	Headers       map[string]string `json:"headers,omitempty"`
+	ChannelID     string            `json:"channel_id,omitempty"`
+	ChannelName   string            `json:"channel_name,omitempty"`
+	ImageInput    *bool             `json:"image_input,omitempty"`
 	Extra         map[string]any    `json:"extra,omitempty"`
 }
 
@@ -142,19 +147,24 @@ type rustToolSpec struct {
 }
 
 type rustRunRequest struct {
-	RunID              string         `json:"run_id"`
-	ConversationID     string         `json:"conversation_id"`
-	SystemPrompt       string         `json:"system_prompt"`
-	History            []rustMessage  `json:"history"`
-	UserMessage        rustMessage    `json:"user_message"`
-	Model              rustModelSpec  `json:"model"`
-	Tools              []rustToolSpec `json:"tools"`
-	ToolSearch         bool           `json:"tool_search"`
-	ToolSearchMinTools int            `json:"tool_search_min_tools,omitempty"`
-	AlwaysVisibleTools []string       `json:"always_visible_tools,omitempty"`
-	Codemode           bool           `json:"codemode"`
-	GenerateOnly       bool           `json:"generate_only,omitempty"`
-	MaxTurns           int            `json:"max_turns"`
+	RunID              string          `json:"run_id"`
+	ConversationID     string          `json:"conversation_id"`
+	SystemPrompt       string          `json:"system_prompt"`
+	History            []rustMessage   `json:"history"`
+	UserMessage        rustMessage     `json:"user_message"`
+	Model              rustModelSpec   `json:"model"`
+	Tools              []rustToolSpec  `json:"tools"`
+	ToolSearch         bool            `json:"tool_search"`
+	ToolSearchMinTools int             `json:"tool_search_min_tools,omitempty"`
+	AlwaysVisibleTools []string        `json:"always_visible_tools,omitempty"`
+	Codemode           bool            `json:"codemode"`
+	GenerateOnly       bool            `json:"generate_only,omitempty"`
+	SessionDir         string          `json:"session_dir,omitempty"`
+	NativeWorkflow     *NativeWorkflow `json:"native_workflow,omitempty"`
+	FallbackModels     []rustModelSpec `json:"fallback_models,omitempty"`
+	RetryMax           int             `json:"retry_max,omitempty"`
+	RetryMaxDelayMS    int             `json:"retry_max_delay_ms,omitempty"`
+	MaxTurns           int             `json:"max_turns"`
 }
 
 type rustUsage struct {
@@ -165,31 +175,52 @@ type rustUsage struct {
 }
 
 type rustRecord struct {
-	Type        string          `json:"type"`
-	RunID       string          `json:"run_id,omitempty"`
-	ExecutionID string          `json:"execution_id,omitempty"`
-	Call        json.RawMessage `json:"call,omitempty"`
-	Event       json.RawMessage `json:"event,omitempty"`
-	Message     string          `json:"message,omitempty"`
+	Type           string          `json:"type"`
+	RunID          string          `json:"run_id,omitempty"`
+	ExecutionID    string          `json:"execution_id,omitempty"`
+	Call           json.RawMessage `json:"call,omitempty"`
+	SessionEntryID string          `json:"session_entry_id,omitempty"`
+	ProviderID     string          `json:"provider_id,omitempty"`
+	Event          json.RawMessage `json:"event,omitempty"`
+	Message        string          `json:"message,omitempty"`
 }
 
 type rustEvent struct {
-	Type       string          `json:"type"`
-	Turn       int             `json:"turn,omitempty"`
-	Text       string          `json:"text,omitempty"`
-	Response   string          `json:"response,omitempty"`
-	Error      string          `json:"error,omitempty"`
-	StopReason json.RawMessage `json:"stop_reason,omitempty"`
-	History    []rustMessage   `json:"history,omitempty"`
-	Usage      rustUsage       `json:"usage,omitempty"`
+	Type            string          `json:"type"`
+	Turn            int             `json:"turn,omitempty"`
+	Text            string          `json:"text,omitempty"`
+	Response        string          `json:"response,omitempty"`
+	Error           string          `json:"error,omitempty"`
+	StopReason      json.RawMessage `json:"stop_reason,omitempty"`
+	History         []rustMessage   `json:"history,omitempty"`
+	Usage           rustUsage       `json:"usage,omitempty"`
+	Attempt         int             `json:"attempt,omitempty"`
+	MaxAttempts     int             `json:"max_attempts,omitempty"`
+	DelayMS         int64           `json:"delay_ms,omitempty"`
+	MaxTurns        int             `json:"max_turns,omitempty"`
+	FromModel       string          `json:"from_model,omitempty"`
+	ToModel         string          `json:"to_model,omitempty"`
+	FromIndex       int             `json:"from_index,omitempty"`
+	ToIndex         int             `json:"to_index,omitempty"`
+	FromChannelID   string          `json:"from_channel_id,omitempty"`
+	FromChannelName string          `json:"from_channel_name,omitempty"`
+	ToChannelID     string          `json:"to_channel_id,omitempty"`
+	ToChannelName   string          `json:"to_channel_name,omitempty"`
+	Reason          string          `json:"reason,omitempty"`
 }
 
 type rustToolResult struct {
-	Content     string `json:"content"`
-	IsError     bool   `json:"is_error"`
-	ExecutionID string `json:"execution_id,omitempty"`
-	Structured  any    `json:"structured,omitempty"`
-	Terminate   bool   `json:"terminate,omitempty"`
+	Content     string      `json:"content"`
+	Images      []rustImage `json:"images,omitempty"`
+	IsError     bool        `json:"is_error"`
+	ExecutionID string      `json:"execution_id,omitempty"`
+	Structured  any         `json:"structured,omitempty"`
+	Terminate   bool        `json:"terminate,omitempty"`
+}
+
+type rustImage struct {
+	MimeType string `json:"mime_type"`
+	Data     string `json:"data"`
 }
 
 func (r Rust) Run(ctx context.Context, req Request, execute ToolExecutor, emit func(Event), bind func(Control) func()) (*Result, error) {
@@ -204,6 +235,11 @@ func (r Rust) Run(ctx context.Context, req Request, execute ToolExecutor, emit f
 	if conversationID == "" {
 		conversationID = req.RunID
 	}
+	releaseSession, err := acquireSession(ctx, req.SessionDir)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSession()
 	systemPrompt := req.SystemPrompt + req.SystemPromptDynamic
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -237,6 +273,11 @@ func (r Rust) Run(ctx context.Context, req Request, execute ToolExecutor, emit f
 		})
 	}
 	model, providerKind := rustModelFromRequest(req.Model)
+	fallbackModels := make([]rustModelSpec, 0, len(req.FallbackModels))
+	for _, fallback := range req.FallbackModels {
+		spec, _ := rustModelFromRequest(fallback)
+		fallbackModels = append(fallbackModels, spec)
+	}
 	maxTurns := req.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 32
@@ -254,6 +295,11 @@ func (r Rust) Run(ctx context.Context, req Request, execute ToolExecutor, emit f
 		AlwaysVisibleTools: req.AlwaysVisibleTools,
 		Codemode:           req.Codemode,
 		GenerateOnly:       req.GenerateOnly,
+		SessionDir:         req.SessionDir,
+		NativeWorkflow:     req.NativeWorkflow,
+		FallbackModels:     fallbackModels,
+		RetryMax:           req.RetryMax,
+		RetryMaxDelayMS:    req.RetryMaxDelayMS,
 		MaxTurns:           maxTurns,
 	}
 
@@ -340,8 +386,8 @@ func (r Rust) Run(ctx context.Context, req Request, execute ToolExecutor, emit f
 		}
 		switch record.Type {
 		case "tool_call":
-			var call ToolCall
-			if len(record.Call) == 0 || json.Unmarshal(record.Call, &call) != nil {
+			var wireCall rustToolCall
+			if len(record.Call) == 0 || json.Unmarshal(record.Call, &wireCall) != nil {
 				_ = writeRecord(map[string]any{
 					"type":         "tool_result",
 					"execution_id": record.ExecutionID,
@@ -351,6 +397,15 @@ func (r Rust) Run(ctx context.Context, req Request, execute ToolExecutor, emit f
 					},
 				})
 				continue
+			}
+			providerID := firstNonEmpty(record.ProviderID, wireCall.ProviderID, wireCall.ID)
+			sessionEntryID := firstNonEmpty(record.SessionEntryID, wireCall.SessionEntryID, wireCall.ID)
+			call := ToolCall{
+				ID:             wireCall.ID,
+				ProviderID:     providerID,
+				SessionEntryID: sessionEntryID,
+				Name:           wireCall.Name,
+				Arguments:      wireCall.Arguments,
 			}
 			executionID := record.ExecutionID
 			pending.Add(1)
@@ -381,6 +436,7 @@ func (r Rust) Run(ctx context.Context, req Request, execute ToolExecutor, emit f
 					"execution_id": executionID,
 					"result": rustToolResult{
 						Content:     reply.Content,
+						Images:      rustImagesFromGo(reply.Images),
 						IsError:     reply.IsError,
 						ExecutionID: reply.ExecutionID,
 						Structured:  reply.StructuredContent,
@@ -405,6 +461,35 @@ func (r Rust) Run(ctx context.Context, req Request, execute ToolExecutor, emit f
 			case "thinking_delta":
 				if emit != nil {
 					emit(piStreamEvent("thinking_delta", event.Text))
+				}
+			case "model_retry":
+				if emit != nil {
+					data, _ := json.Marshal(map[string]any{
+						"attempt":      event.Attempt,
+						"maxAttempts":  event.MaxAttempts,
+						"delayMs":      event.DelayMS,
+						"errorMessage": event.Error,
+					})
+					emit(Event{Type: "auto_retry_start", Data: data})
+				}
+			case "model_failover":
+				if emit != nil {
+					data, _ := json.Marshal(map[string]any{
+						"model":           event.ToModel,
+						"channel":         event.ToIndex,
+						"channelId":       event.ToChannelID,
+						"channelName":     event.ToChannelName,
+						"fromModel":       event.FromModel,
+						"fromChannelId":   event.FromChannelID,
+						"fromChannelName": event.FromChannelName,
+						"reason":          event.Reason,
+					})
+					emit(Event{Type: "model_failover", Data: data})
+				}
+			case "segment_wrapup_start":
+				if emit != nil {
+					data, _ := json.Marshal(map[string]any{"maxTurns": event.MaxTurns})
+					emit(Event{Type: "segment_wrapup_start", Data: data})
 				}
 			case "usage":
 				turnUsage.InputTokens += event.Usage.InputTokens
@@ -506,6 +591,9 @@ func rustModelFromRequest(model Model) (rustModelSpec, string) {
 		MaxTokens:     model.MaxTokens,
 		Temperature:   model.Temperature,
 		Headers:       model.Headers,
+		ChannelID:     model.ChannelID,
+		ChannelName:   model.ChannelName,
+		ImageInput:    model.ImageInput,
 		Extra:         model.ExtraFields,
 	}
 	if kind == "deepseek" {
@@ -683,9 +771,36 @@ func rustStatus(raw json.RawMessage) string {
 		return "output_truncated"
 	case "max_turns":
 		return "iteration_limit"
+	case "yielded":
+		return "yielded"
+	case "incomplete":
+		return "incomplete"
 	case "cancelled":
 		return "canceled"
 	default:
 		return "failed"
 	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func rustImagesFromGo(images []Image) []rustImage {
+	if len(images) == 0 {
+		return nil
+	}
+	out := make([]rustImage, 0, len(images))
+	for _, image := range images {
+		out = append(out, rustImage{
+			MimeType: image.MIMEType,
+			Data:     base64.StdEncoding.EncodeToString(image.Data),
+		})
+	}
+	return out
 }

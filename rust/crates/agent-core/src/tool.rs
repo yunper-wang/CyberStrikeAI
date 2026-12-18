@@ -30,6 +30,14 @@ pub struct ToolResult {
     pub structured: Option<Value>,
     #[serde(default)]
     pub terminate: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageData {
+    pub mime_type: String,
+    pub data: String,
 }
 
 impl ToolResult {
@@ -40,6 +48,7 @@ impl ToolResult {
             execution_id: None,
             structured: None,
             terminate: false,
+            images: Vec::new(),
         }
     }
 
@@ -50,6 +59,7 @@ impl ToolResult {
             execution_id: None,
             structured: None,
             terminate: false,
+            images: Vec::new(),
         }
     }
 }
@@ -61,6 +71,7 @@ pub struct ToolContext {
     pub call_id: String,
     pub execution_id: String,
     pub cancel: CancellationToken,
+    pub session_entry_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

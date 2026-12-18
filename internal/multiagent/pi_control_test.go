@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cyberstrike-ai/internal/agentruntime"
+	"cyberstrike-ai/internal/config"
 )
 
 func TestActivityTimeoutContextRenewsOnProgressAndDistinguishesTimeoutKinds(t *testing.T) {
@@ -184,5 +185,96 @@ func TestRunNativeControlTimeWrapupBlocksReadOnlyToolsAndCompletes(t *testing.T)
 	}
 	if !submitted.Load() {
 		t.Fatal("expected submit_plan to complete during wrapup turns")
+	}
+}
+
+func TestRunNativeControlUsesRustRuntimeAndPreservesReceiptIdentity(t *testing.T) {
+	binary, err := agentruntime.ResolveRustBinary("")
+	if err != nil {
+		t.Skip("Rust agent-host binary not built")
+	}
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch calls.Add(1) {
+		case 1:
+			piReply(w, "submit_plan", "provider-call-1", map[string]any{"summary": "rust path"}, "")
+		default:
+			var sawResult bool
+			for _, message := range body.Messages {
+				if message.Role == "tool" && strings.Contains(string(message.Content), "rust submitted") {
+					sawResult = true
+				}
+			}
+			if !sawResult {
+				t.Errorf("second model request is missing the Rust tool result: %+v", body.Messages)
+			}
+			piReply(w, "", "", nil, "finished")
+		}
+	}))
+	defer server.Close()
+
+	cfg := &config.Config{
+		AgentRuntime: config.AgentRuntimeConfig{
+			Engine:     "rust",
+			RustBinary: binary,
+			SessionDir: t.TempDir(),
+		},
+		OpenAI: config.OpenAIConfig{
+			Provider: "openai", APIKey: "fixture-key", Model: "fixture",
+			BaseURL: server.URL + "/v1", MaxTotalTokens: 32000, MaxCompletionTokens: 1024,
+		},
+	}
+	cfg.MultiAgent.Skills.Disable = true
+
+	definition := []agentruntime.Tool{{
+		Name:        "submit_plan",
+		Description: "Submit final decision",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"summary": map[string]any{"type": "string"}},
+			"required":   []string{"summary"},
+		},
+		Exposure: "direct",
+	}}
+	var submitted atomic.Bool
+	res, err := RunNativeControl(
+		context.Background(),
+		cfg,
+		"rust-native-fixture",
+		"Use submit_plan.",
+		agentruntime.NativeWorkflow{Context: "fixture state", CompletionTool: "submit_plan"},
+		definition,
+		func(_ context.Context, call agentruntime.ToolCall) (agentruntime.ToolResult, error) {
+			if call.Name != "submit_plan" {
+				t.Fatalf("unexpected call: %+v", call)
+			}
+			if call.ProviderID != "provider-call-1" || call.SessionEntryID == "" || call.ID == "" {
+				t.Fatalf("Rust call identity was not preserved: %+v", call)
+			}
+			submitted.Store(true)
+			return agentruntime.ToolResult{Content: "rust submitted"}, nil
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("RunNativeControl failed: %v (res=%+v)", err, res)
+	}
+	if !submitted.Load() || res == nil || res.Status != "completed" {
+		t.Fatalf("submitted = %v, result = %+v", submitted.Load(), res)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("model calls = %d, want 2", calls.Load())
 	}
 }

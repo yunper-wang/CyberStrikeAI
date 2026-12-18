@@ -390,7 +390,11 @@ fn build_request_body(request: &ModelRequest) -> Result<Value, ProviderError> {
     body.insert("model".into(), json!(request.model.model));
     body.insert(
         "messages".into(),
-        Value::Array(build_messages(&request.system_prompt, &request.messages)),
+        Value::Array(build_messages(
+            &request.system_prompt,
+            &request.messages,
+            request.model.image_input.unwrap_or(true),
+        )),
     );
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), json!({ "include_usage": true }));
@@ -429,7 +433,11 @@ fn build_request_body(request: &ModelRequest) -> Result<Value, ProviderError> {
     Ok(Value::Object(body))
 }
 
-fn build_messages(system_prompt: &str, messages: &[Message]) -> Vec<Value> {
+fn build_messages(
+    system_prompt: &str,
+    messages: &[Message],
+    include_tool_images: bool,
+) -> Vec<Value> {
     let mut output = Vec::new();
     if !system_prompt.is_empty() {
         output.push(json!({ "role": "system", "content": system_prompt }));
@@ -512,11 +520,43 @@ fn build_messages(system_prompt: &str, messages: &[Message]) -> Vec<Value> {
                 }
                 output.push(Value::Object(object));
             }
-            Role::Tool => output.push(json!({
-                "role": "tool",
-                "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
-                "content": text,
-            })),
+            Role::Tool => {
+                let images = if include_tool_images {
+                    message
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Image { mime_type, data } => Some(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{mime_type};base64,{data}")
+                                }
+                            })),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                if images.is_empty() {
+                    output.push(json!({
+                        "role": "tool",
+                        "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+                        "content": text,
+                    }));
+                } else {
+                    let mut parts = Vec::with_capacity(images.len() + 1);
+                    if !text.is_empty() {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                    parts.extend(images);
+                    output.push(json!({
+                        "role": "tool",
+                        "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+                        "content": parts,
+                    }));
+                }
+            }
         }
     }
 
@@ -595,6 +635,7 @@ mod tests {
                 id: "call-1".into(),
                 name: "echo".into(),
                 arguments: json!({ "text": "hi" }),
+                provider_id: None,
             }],
             tool_call_id: None,
             name: None,
@@ -670,6 +711,31 @@ mod tests {
             body["messages"][0]["content"][1]["image_url"]["url"],
             "data:image/png;base64,YWJj"
         );
+    }
+
+    #[test]
+    fn includes_tool_result_images_and_honors_image_input_switch() {
+        let mut tool = Message::tool("call-1", "screenshot", "captured", false);
+        tool.content.push(ContentPart::Image {
+            mime_type: "image/png".into(),
+            data: "YWJj".into(),
+        });
+        let request = ModelRequest {
+            model: ModelSpec::new("deepseek", "deepseek-chat"),
+            system_prompt: String::new(),
+            messages: vec![tool.clone()],
+            tools: Vec::new(),
+        };
+        let body = build_request_body(&request).expect("request body");
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,YWJj"
+        );
+
+        let mut text_only_request = request;
+        text_only_request.model.image_input = Some(false);
+        let text_only = build_request_body(&text_only_request).expect("request body");
+        assert_eq!(text_only["messages"][0]["content"], "captured");
     }
 
     #[test]

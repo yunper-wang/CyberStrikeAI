@@ -11,6 +11,8 @@ pub enum StopReason {
     Cancelled,
     MaxTokens,
     StopSequence,
+    Yielded,
+    Incomplete,
     Other(String),
 }
 
@@ -58,6 +60,30 @@ pub enum RunEvent {
     },
     Usage {
         usage: Usage,
+    },
+    ModelRetry {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        error: String,
+    },
+    ModelFailover {
+        from_model: String,
+        to_model: String,
+        from_index: usize,
+        to_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_channel_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_channel_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_channel_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_channel_name: Option<String>,
+        reason: String,
+    },
+    SegmentWrapupStart {
+        max_turns: u32,
     },
     ContextCompacted {
         original_messages: usize,

@@ -26,6 +26,12 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<serde_json::Value>,
 }
 
@@ -41,6 +47,9 @@ impl ModelSpec {
             temperature: None,
             reasoning: None,
             headers: BTreeMap::new(),
+            channel_id: None,
+            channel_name: None,
+            image_input: None,
             extra: None,
         }
     }
@@ -58,6 +67,9 @@ impl fmt::Debug for ModelSpec {
             .field("temperature", &self.temperature)
             .field("reasoning", &self.reasoning)
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("channel_id", &self.channel_id)
+            .field("channel_name", &self.channel_name)
+            .field("image_input", &self.image_input)
             .field("extra", &self.extra)
             .finish()
     }

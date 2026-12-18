@@ -291,6 +291,7 @@ async fn valid_structured_output_is_validated_and_forwarded_to_the_model() {
             execution_id: None,
             structured: Some(json!({ "count": 2 })),
             terminate: false,
+            images: Vec::new(),
         })
     });
     let provider = Arc::new(ScriptedProvider::new(vec![

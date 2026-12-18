@@ -1,6 +1,6 @@
-# Pi 原生运行时
+# Agent 运行时（Pi / Rust）
 
-CyberStrikeAI 仅使用 Pi 1.10.0（`@earendil-works/pi-coding-agent`、`pi-ai`），Go 保留业务、权限、工具执行和证据管理。个人主仓库为 [Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI)。
+CyberStrikeAI 默认使用 Pi 1.10.0（`@earendil-works/pi-coding-agent`、`pi-ai`），也可选择 Rust 原生 Agent Runtime。Go 保留业务、权限、工具执行和证据管理。个人主仓库为 [Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI)。
 
 维护时优先使用当前锁定版本的 Pi SDK 公共接口。只有需要项目权限、业务记录或兼容行为时，才在宿主或 Worker 增加逻辑。
 
@@ -39,7 +39,16 @@ agent_runtime:
 
 Rust 模式下 Go 仍负责模型渠道配置、工具执行、HITL、沙箱和证据；Rust 进程只运行 Agent 循环，通过 stdio JSONL 把模型请求和工具回调转回 Go。模型凭据按每次 Run 传入 Rust，不写入 Rust 进程环境。`engine` 支持 `pi` 与 `rust`，默认 `pi`。
 
-Rust 引擎当前边界：模型协议支持 DeepSeek、OpenAI 兼容 Chat Completions 与 Anthropic Messages；只使用主模型渠道，尚未在 Rust 路径实现备用渠道切换与自动重试；`native_workflow` 的 Pi 会话文件恢复不适用，续跑依赖 Go 侧传入的对话历史；工具结果中的图片不会回传给模型。需要这些能力时请继续使用 `engine: pi`。
+Rust 引擎支持 DeepSeek、OpenAI 兼容 Chat Completions 与 Anthropic Messages；模型请求支持同渠道指数退避重试与备用渠道切换；`native_workflow` 会把会话写入会话目录下的 `native-session.json`，重启后用宿主执行回执修复未落盘的工具结果，并支持完成工具与收尾窗口；工具结果图片会在同一 Run 内回传给声明支持图片输入的模型。Go 的历史消息结构暂不持久化工具图片，因此跨 Run 续跑时图片不会从数据库历史恢复。
+
+### 灰度与回滚
+
+Rust Runtime 的默认状态仍是 `engine: pi`，上线时保持 Pi Worker 与 Rust 二进制同时可用：
+
+1. 先用 `bash scripts/build-rust-runtime.sh` 构建，确认二进制与 Pi Worker 都能启动；用 `engine: rust` 的回声模型和合成工具做一轮烟雾验证，再抽样对比重试、备用渠道、审批、取消与执行回执。
+2. 只在试点环境切换 `agent_runtime.engine: rust` 并重启，观察 `auto_retry_start`、`model_failover`、`segment_wrapup_start`、`yielded`／`incomplete` 与工具结果不确定事件；不要仅按“请求成功”判断健康。
+3. 出现兼容性或稳定性问题时，把 `agent_runtime.engine` 改回 `pi` 并重启即可回滚。Go 数据库、权限、工具记录与证据结构没有为 Rust 另建迁移；Pi 会话文件仍使用原有目录，Rust 的原生会话文件名为 `native-session.json`，不会覆盖 `session.jsonl`。
+4. 回滚后继续任务前，先核对遗留的未提交工具回执；系统不会自动重放状态未知的调用。确认后可从 Go 会话历史重建 Pi 上下文，或在保持 `engine: rust` 的情况下恢复原生工作流会话。
 
 源码安装拉取 Worker 修复后，请在该安装目录执行 `bash scripts/build-pi-runtime.sh` 再重启服务。如果设置了 `agent_runtime.worker_path`，请确认它指向新构建。保留原有会话文件：Worker 会在发送 OpenAI 兼容请求时整理被插话打断的工具批次。
 
@@ -53,8 +62,8 @@ Rust 引擎当前边界：模型协议支持 DeepSeek、OpenAI 兼容 Chat Compl
 
 ## 执行边界
 
-- 聊天、机器人、批量任务、工作流 Agent 节点通过统一调度入口进入 Pi。正式单代理路由为 `/api/agent`、模式值为 `single`；旧路由与模式只做输入兼容，执行始终使用 Pi。
-- Go 管理每次调用的 Worker，转发流式事件和工具回调；补充指令进入 Pi 原生队列，取消由 Pi 和 Go 分别停止模型请求和宿主工具。同一进程中的相同会话存储串行访问，不同会话独立运行。
+- 聊天、机器人、批量任务、工作流 Agent 节点通过统一调度入口进入配置的运行时（默认 Pi，可切换 Rust）。正式单代理路由为 `/api/agent`、模式值为 `single`；旧路由与模式只做输入兼容，执行不再固定为 Pi。
+- Go 管理每次调用的 Worker／Rust 进程，转发流式事件和工具回调；补充指令进入运行时队列，取消由运行时和 Go 分别停止模型请求和宿主工具。同一进程中的相同会话存储串行访问，不同会话独立运行。
 - Worker 使用显式模型、内存凭据和资源加载器，不自动发现个人 Pi 配置、全局插件或默认文件／Shell 工具。
 - 工具较多时使用 Pi 原生 tool_search 按需加载，减少模型一次接收的工具定义。TaskCreate／Update／Get／List 和 write_todos 继续写入现有对话任务板。
 - MCP、文件和 Shell 工具回到 Go，经角色过滤、HITL 和现有执行监控处理。子代理工具集合受主代理集合约束。
@@ -69,7 +78,7 @@ Rust 引擎当前边界：模型协议支持 DeepSeek、OpenAI 兼容 Chat Compl
 - 会话目录变更会在数据库保留历次目录，重启后删除对话或轮次仍会清理新旧目录；清理失败不会报告删除成功。
 - 每次实际调用都有独立的运行期传输 ID；模型复用自身的 tool-call ID 不会吞掉新调用。同一个传输 ID 重发时复用已完成结果；不同参数复用同一个传输 ID 会被拒绝。
 - 进程中断后，未提交结果的调用标记为结果不确定。系统不把它自动当成成功，也不直接重放它；继续前须核对执行记录。这不是跨所有外部系统的“恰好一次”保证。
-- Eino 执行内核、模型适配、桥接和依赖已全部删除。`engine` 只接受 `pi`；旧 `eino_skills`／`eino_middleware` 配置可迁移读取，保存使用 `skills`／`runtime`，旧 callbacks 设置删除。
+- Eino 执行内核、模型适配、桥接和依赖已全部删除。`engine` 接受 `pi`（默认）或 `rust`；旧 `eino_skills`／`eino_middleware` 配置可迁移读取，保存使用 `skills`／`runtime`，旧 callbacks 设置删除。
 - Workflow 已使用原生 DAG 和 JSON 检查点。旧 Eino Workflow 二进制检查点不能由新版直接恢复；升级前应完成旧工作流，或导出材料后建立新的 Pi 任务。新检查点记录图指纹和执行中的节点，拒绝用已修改的图或结果不确定的节点自动续跑。
 - 知识库使用自身 Document、切分、Embedding HTTP、向量检索、查询扩展和重排流程。向量与表结构保持兼容，新索引准备成功后在事务中替换旧行。
 - 本地测试和源码集成不等于真实模型、真实任务的长时验收。当前尚无拒答率、发现率或成本改进的实测结论。

@@ -39,6 +39,9 @@ Go 侧把 `RunRequest`、模型配置、历史消息与工具定义写入 Rust `
 - `OpenAIProvider`：Chat Completions SSE、工具调用、usage，兼容 OpenAI API 与同源网关
 - `AnthropicProvider`：Messages API SSE、工具调用、`tool_result` 合并、usage
 - 图片输入：DeepSeek / OpenAI 使用 `image_url` data URL，Anthropic 使用 base64 image block
+- 模型重试与故障切换：同渠道指数退避重试，耗尽后按 `fallback_models` 顺序切换，并发出 `model_retry` / `model_failover` 事件；取消可打断退避
+- 工具结果图片：`ToolResult.images` 经桥接转为 base64，OpenAI／DeepSeek `tool` 消息与 Anthropic `tool_result` 块在同一 Run 内回传给模型；`ModelSpec.image_input` 可关闭
+- 原生工作流：`session_dir/native-session.json` 原子持久化，支持 `resume_required`、从宿主回执修复中断的工具调用、未确认调用保守占位、完成工具、收尾窗口与 `yielded` / `incomplete`
 - 工具调用参数增量拼接与 JSON 校验
 - 并发执行工具、按调用顺序回写结果
 - HITL：`ToolApprovalPolicy` 标记需要审批的调用，Runtime 发出审批事件并等待控制通道回执
@@ -84,10 +87,10 @@ stdin 接受两类记录：
 桥接模式 stdout 额外输出：
 
 ```json
-{"type":"tool_call","run_id":"run-1","call_id":"call-1","execution_id":"run-1:call-1","call":{"id":"call-1","name":"echo","arguments":{}}}
+{"type":"tool_call","run_id":"run-1","call_id":"call-1","execution_id":"run-1:call-1","session_entry_id":"call-1","provider_id":"call-1","call":{"id":"call-1","name":"echo","arguments":{}}}
 ```
 
-嵌入进程可把 `tool_result` 写到 stdin，Rust 运行时等待对应 `execution_id` 的结果后才继续下一轮模型调用；进程退出或 stdin 关闭时未完成的 Run 会被取消。
+嵌入进程可把 `tool_result` 写到 stdin，Rust 运行时等待对应 `execution_id` 的结果后才继续下一轮模型调用；`result.images` 使用 `{"mime_type":"image/png","data":"<base64>"}` 数组回传图片。进程退出或 stdin 关闭时未完成的 Run 会被取消。
 
 `action` 支持 `cancel`、`steer`、`approve`、`deny`；`steer` 使用 `text`，`deny` 可使用 `reason`。stdout 每条记录为：
 
@@ -120,6 +123,8 @@ cargo run -p agent-host -- --http 127.0.0.1:8787
 | `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` |
 
 设置 `AGENT_SESSION_DIR` 后，宿主使用 `JsonlSessionStore`；否则使用内存会话。宿主二进制默认挂载空工具注册表，嵌入方可通过 `Host::new` 注入带工具、审批策略和执行回执存储的 `AgentRuntime`。
+
+Go 的历史消息结构目前只保存文本与推理内容，不保存工具结果图片，因此跨 Run 续跑时不能从 Go 数据库恢复历史图片；同一 Run 内的图片回传不受影响。
 
 ## 验证
 
