@@ -1,3 +1,7 @@
+mod deepseek;
+
+pub use deepseek::DeepSeekProvider;
+
 use agent_core::{Message, ModelSpec, StopReason, ToolSpec, Usage};
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream};

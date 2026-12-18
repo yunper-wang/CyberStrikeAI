@@ -16,6 +16,7 @@
 
 - 统一 `RunRequest` / `RunEvent` / `RunOutcome`
 - `ModelProvider` 流式文本、推理、工具调用增量和 usage 事件
+- `DeepSeekProvider`：Chat Completions SSE、`reasoning_content`、工具调用、usage、同源重定向限制
 - 工具调用参数增量拼接与 JSON 校验
 - 并发执行工具、按调用顺序回写结果
 - HITL 扩展点：`ToolExecutor` 由宿主实现，审批逻辑不进入 Runtime
@@ -26,7 +27,7 @@
 
 ## 还没实现
 
-- 真实 DeepSeek / OpenAI / Anthropic Provider
+- OpenAI / Anthropic Provider
 - 工具 HITL 审批协议和幂等执行回执
 - 上下文压缩、恢复点和会话事件日志
 - `tool_search`、`codemode`、图片输入
@@ -41,4 +42,11 @@ cargo test --workspace
 cargo run -p agent-runtime --example echo
 ```
 
-当前默认使用 `EchoProvider` 和内存会话存储，不依赖网络和真实模型密钥。
+`DeepSeekProvider` 通过 `DEEPSEEK_API_KEY` 和可选的 `DEEPSEEK_BASE_URL` 接入真实模型：
+
+```sh
+DEEPSEEK_API_KEY=sk-xxx DEEPSEEK_MODEL=deepseek-chat \
+  cargo run -p agent-runtime --example deepseek
+```
+
+默认示例仍使用 `EchoProvider` 和内存会话存储，不依赖网络和真实模型密钥。
