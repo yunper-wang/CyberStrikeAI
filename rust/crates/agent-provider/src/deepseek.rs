@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
 };
+use crate::sse::{SseDecoder, SseItem};
 
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 const MAX_ERROR_CHARS: usize = 2_000;
@@ -437,7 +438,33 @@ fn build_messages(system_prompt: &str, messages: &[Message]) -> Vec<Value> {
         let text = message.text();
         match message.role {
             Role::System => output.push(json!({ "role": "system", "content": text })),
-            Role::User => output.push(json!({ "role": "user", "content": text })),
+            Role::User => {
+                let has_images = message
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::Image { .. }));
+                if has_images {
+                    let parts = message
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Text { text } if !text.is_empty() => {
+                                Some(json!({ "type": "text", "text": text }))
+                            }
+                            ContentPart::Image { mime_type, data } => Some(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{mime_type};base64,{data}")
+                                }
+                            })),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    output.push(json!({ "role": "user", "content": parts }));
+                } else {
+                    output.push(json!({ "role": "user", "content": text }));
+                }
+            }
             Role::Assistant => {
                 let reasoning = message
                     .content
@@ -530,84 +557,6 @@ fn same_origin_redirects() -> Policy {
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SseItem {
-    Data(String),
-    Done,
-}
-
-#[derive(Default)]
-struct SseDecoder {
-    pending: Vec<u8>,
-    data_lines: Vec<String>,
-}
-
-impl SseDecoder {
-    fn push(&mut self, chunk: &[u8], output: &mut Vec<SseItem>) -> Result<(), ProviderError> {
-        self.pending.extend_from_slice(chunk);
-        while let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=position).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.process_line(&line, output)?;
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self, output: &mut Vec<SseItem>) -> Result<(), ProviderError> {
-        if !self.pending.is_empty() {
-            let line = std::mem::take(&mut self.pending);
-            self.process_line(&line, output)?;
-        }
-        self.flush_event(output);
-        Ok(())
-    }
-
-    fn process_line(
-        &mut self,
-        raw: &[u8],
-        output: &mut Vec<SseItem>,
-    ) -> Result<(), ProviderError> {
-        let line = std::str::from_utf8(raw).map_err(|error| {
-            ProviderError::Protocol(format!("invalid UTF-8 in DeepSeek SSE line: {error}"))
-        })?;
-
-        if line.is_empty() {
-            self.flush_event(output);
-            return Ok(());
-        }
-        if line.starts_with(':') {
-            return Ok(());
-        }
-
-        if let Some(value) = line.strip_prefix("data:") {
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            if value.trim() == "[DONE]" {
-                self.data_lines.clear();
-                output.push(SseItem::Done);
-            } else {
-                self.data_lines.push(value.to_string());
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_event(&mut self, output: &mut Vec<SseItem>) {
-        if self.data_lines.is_empty() {
-            return;
-        }
-        let payload = self.data_lines.join("\n");
-        self.data_lines.clear();
-        if payload.trim() == "[DONE]" {
-            output.push(SseItem::Done);
-        } else {
-            output.push(SseItem::Data(payload));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +638,37 @@ mod tests {
         );
         assert_eq!(body["messages"][3]["tool_call_id"], "call-1");
         assert_eq!(body["tools"][0]["function"]["name"], "echo");
+    }
+
+    #[test]
+    fn encodes_user_image_as_data_url_content_part() {
+        let request = ModelRequest {
+            model: ModelSpec::new("deepseek", "deepseek-chat"),
+            system_prompt: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    ContentPart::Text {
+                        text: "inspect".into(),
+                    },
+                    ContentPart::Image {
+                        mime_type: "image/png".into(),
+                        data: "YWJj".into(),
+                    },
+                ],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+                is_error: None,
+            }],
+            tools: Vec::new(),
+        };
+        let body = build_request_body(&request).expect("request body");
+        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,YWJj"
+        );
     }
 
     #[test]

@@ -39,12 +39,24 @@ pub struct RunRequest {
     pub model: ModelSpec,
     #[serde(default)]
     pub tools: Vec<ToolSpec>,
+    #[serde(default)]
+    pub tool_search: bool,
+    #[serde(default = "default_tool_search_min_tools")]
+    pub tool_search_min_tools: usize,
+    #[serde(default)]
+    pub always_visible_tools: Vec<String>,
+    #[serde(default)]
+    pub codemode: bool,
     #[serde(default = "default_max_turns")]
     pub max_turns: u32,
 }
 
 fn default_max_turns() -> u32 {
     32
+}
+
+fn default_tool_search_min_tools() -> usize {
+    20
 }
 
 impl RunRequest {
@@ -62,6 +74,10 @@ impl RunRequest {
             user_message: Message::user(user_message),
             model,
             tools: Vec::new(),
+            tool_search: false,
+            tool_search_min_tools: default_tool_search_min_tools(),
+            always_visible_tools: Vec::new(),
+            codemode: false,
             max_turns: default_max_turns(),
         }
     }
@@ -78,6 +94,22 @@ impl RunRequest {
 
     pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    pub fn with_tool_search(mut self, min_tools: usize) -> Self {
+        self.tool_search = true;
+        self.tool_search_min_tools = min_tools.max(1);
+        self
+    }
+
+    pub fn with_always_visible_tools(mut self, names: Vec<String>) -> Self {
+        self.always_visible_tools = names;
+        self
+    }
+
+    pub fn with_codemode(mut self, enabled: bool) -> Self {
+        self.codemode = enabled;
         self
     }
 

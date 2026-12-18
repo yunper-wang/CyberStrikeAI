@@ -362,3 +362,65 @@ async fn cancellation_while_waiting_for_approval_skips_tool_and_persists_error_r
             && message.text().contains("cancelled before approval")
     }));
 }
+
+#[tokio::test]
+async fn approval_timeout_denies_tool_without_executing_it() {
+    let executions = Arc::new(AtomicUsize::new(0));
+    let executions_for_tool = executions.clone();
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("echo", move |_call: ToolCall, _ctx: ToolContext| {
+        let executions = executions_for_tool.clone();
+        async move {
+            executions.fetch_add(1, Ordering::SeqCst);
+            Ok::<ToolResult, ToolError>(ToolResult::ok("must not run"))
+        }
+    });
+
+    let provider = ScriptedProvider::new(vec![
+        tool_call_script("call-timeout", "echo", "{}"),
+        text_script("timeout handled"),
+    ]);
+    let runtime = AgentRuntime::new(
+        Arc::new(provider),
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    )
+    .with_approval_policy(RequireAllTools)
+    .with_approval_timeout(Duration::from_millis(20));
+
+    let RunHandle {
+        mut events,
+        control: _control,
+        join,
+    } = runtime.start(RunRequest::new(
+        "run-timeout",
+        "conv-timeout",
+        model(),
+        "go",
+    ));
+
+    let emitted = timeout(Duration::from_secs(2), collect_until_terminal(&mut events))
+        .await
+        .expect("approval timeout did not resolve");
+    let outcome = timeout(Duration::from_secs(2), join)
+        .await
+        .expect("runtime did not finish")
+        .expect("task panicked")
+        .expect("run failed");
+
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.response, "timeout handled");
+    assert!(emitted.iter().any(|event| matches!(
+        event,
+        RunEvent::ToolApprovalResolved {
+            approved: false,
+            reason: Some(reason),
+            ..
+        } if reason.contains("timed out")
+    )));
+    assert!(outcome.history.iter().any(|message| {
+        message.role == Role::Tool
+            && message.is_error == Some(true)
+            && message.text().contains("timed out")
+    }));
+}

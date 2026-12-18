@@ -59,6 +59,11 @@ pub enum RunEvent {
     Usage {
         usage: Usage,
     },
+    ContextCompacted {
+        original_messages: usize,
+        compacted_messages: usize,
+        summary: Option<String>,
+    },
     TurnFinished {
         turn: u32,
         stop_reason: StopReason,

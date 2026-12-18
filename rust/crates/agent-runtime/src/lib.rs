@@ -1,4 +1,8 @@
+mod context;
 mod runtime;
+mod subagent;
+mod virtual_tools;
+mod workflow;
 
 use std::sync::Arc;
 
@@ -11,6 +15,13 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use runtime::AgentRuntime;
+pub use context::{CompactionResult, ContextCompactor, SlidingWindowCompactor};
+pub use subagent::{SUBAGENT_TOOL_NAME, SubagentTool, subagent_tool_spec};
+pub use virtual_tools::{
+    CODEMODE_NAME, CodemodeCall, TOOL_SEARCH_NAME, codemode_spec, parse_codemode_calls,
+    search_enabled, search_tools, tool_search_spec, visible_tools,
+};
+pub use workflow::{Workflow, WorkflowResult, WorkflowStep, WorkflowStepResult};
 
 #[derive(Debug)]
 pub(crate) enum RunCommand {

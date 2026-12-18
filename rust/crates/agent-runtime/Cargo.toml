@@ -9,6 +9,7 @@ agent-core = { path = "../agent-core" }
 agent-provider = { path = "../agent-provider" }
 agent-session = { path = "../agent-session" }
 agent-tools = { path = "../agent-tools" }
+async-trait.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -17,4 +18,3 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 agent-provider = { path = "../agent-provider", features = ["testing"] }
-async-trait.workspace = true

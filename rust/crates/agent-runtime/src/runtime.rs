@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_core::{
     ApprovalDecision, ContentPart, Message, RunEvent, RunRequest, RuntimeError, StopReason,
-    ToolCall, ToolContext, ToolResult, Usage,
+    ToolCall, ToolContext, ToolResult, ToolSpec, Usage,
 };
 use agent_provider::{
     ModelProvider, ModelRequest, ModelStreamEvent, ToolCallDelta,
@@ -20,6 +21,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::{RunCommand, RunControl, RunHandle, RunOutcome};
+use crate::ContextCompactor;
+use crate::virtual_tools::{
+    CODEMODE_NAME, CodemodeCall, TOOL_SEARCH_NAME, codemode_spec, parse_codemode_calls,
+    search_enabled, search_tools, tool_search_spec, visible_tools,
+};
 
 #[derive(Clone)]
 pub struct AgentRuntime {
@@ -27,6 +33,8 @@ pub struct AgentRuntime {
     tools: Arc<ToolRegistry>,
     sessions: Arc<dyn SessionStore>,
     approval_policy: Arc<dyn ToolApprovalPolicy>,
+    approval_timeout: Option<Duration>,
+    compactor: Option<Arc<dyn ContextCompactor>>,
     execution_store: Option<Arc<dyn ToolExecutionStore>>,
     conversation_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
@@ -42,6 +50,8 @@ impl AgentRuntime {
             tools,
             sessions,
             approval_policy: Arc::new(NoApprovalPolicy),
+            approval_timeout: None,
+            compactor: None,
             execution_store: None,
             conversation_locks: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -54,6 +64,16 @@ impl AgentRuntime {
 
     pub fn with_execution_store(mut self, store: Arc<dyn ToolExecutionStore>) -> Self {
         self.execution_store = Some(store);
+        self
+    }
+
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_compactor(mut self, compactor: impl ContextCompactor + 'static) -> Self {
+        self.compactor = Some(Arc::new(compactor));
         self
     }
 
@@ -157,6 +177,16 @@ impl AgentRuntime {
         let mut pending_steering = Vec::new();
         let mut pending_approvals: HashMap<String, ApprovalDecision> = HashMap::new();
         let mut last_response = String::new();
+        let search_is_enabled = search_enabled(&request);
+        let mut active_tools = if search_is_enabled {
+            request.always_visible_tools.iter().cloned().collect()
+        } else {
+            request
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect()
+        };
 
         for turn in 1..=max_turns {
             drain_commands(
@@ -189,11 +219,29 @@ impl AgentRuntime {
 
             self.emit(&events, RunEvent::TurnStarted { turn }).await?;
 
+            let context_messages = if let Some(compactor) = &self.compactor {
+                let compacted = compactor.compact(&transcript).await?;
+                if compacted.dropped_messages > 0 {
+                    self.emit(
+                        &events,
+                        RunEvent::ContextCompacted {
+                            original_messages: transcript.len(),
+                            compacted_messages: compacted.messages.len(),
+                            summary: compacted.summary,
+                        },
+                    )
+                    .await?;
+                }
+                compacted.messages
+            } else {
+                transcript.clone()
+            };
+
             let model_request = ModelRequest {
                 model: request.model.clone(),
                 system_prompt: request.system_prompt.clone(),
-                messages: transcript.clone(),
-                tools: request.tools.clone(),
+                messages: context_messages,
+                tools: visible_tools(&request, &active_tools),
             };
 
             let stream = {
@@ -389,12 +437,13 @@ impl AgentRuntime {
 
             let mut results: Vec<Option<ToolResult>> = vec![None; drafts.len()];
             let mut reused = vec![false; drafts.len()];
-            let mut to_execute: Vec<(usize, ToolCall, ToolContext)> = Vec::new();
+            let mut to_execute: Vec<(usize, ToolCall, ToolContext, ExecutionKind)> = Vec::new();
             let mut cancelled_while_waiting = false;
 
             for (index, (draft, execution_id)) in
                 drafts.iter().zip(execution_ids.iter()).enumerate()
             {
+                let mut execution_kind = ExecutionKind::Direct;
                 let mut result = if let Some(argument_error) = &draft.argument_error {
                     Some(ToolResult {
                         content: format!("invalid tool arguments: {argument_error}"),
@@ -403,6 +452,53 @@ impl AgentRuntime {
                         structured: None,
                         terminate: false,
                     })
+                } else if search_is_enabled && draft.call.name == TOOL_SEARCH_NAME {
+                    validate_arguments(&tool_search_spec(), &draft.call.arguments).map_or_else(
+                        |error| {
+                            Some(ToolResult {
+                                content: format!("invalid tool arguments: {error}"),
+                                is_error: true,
+                                execution_id: Some(execution_id.clone()),
+                                structured: None,
+                                terminate: false,
+                            })
+                        },
+                        |_| {
+                            let query = draft
+                                .call
+                                .arguments
+                                .get("query")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default();
+                            let found = search_tools(&request, query);
+                            active_tools
+                                .extend(found.iter().map(|tool| tool.name.clone()));
+                            Some(ToolResult {
+                                content: serde_json::json!({ "tools": found }).to_string(),
+                                is_error: false,
+                                execution_id: None,
+                                structured: Some(serde_json::json!({ "tools": found })),
+                                terminate: false,
+                            })
+                        },
+                    )
+                } else if request.codemode && draft.call.name == CODEMODE_NAME {
+                    match validate_arguments(&codemode_spec(), &draft.call.arguments)
+                        .map_err(|error| error.to_string())
+                        .and_then(|_| parse_codemode_calls(&draft.call.arguments))
+                    {
+                        Ok(calls) => {
+                            execution_kind = ExecutionKind::Codemode(calls);
+                            None
+                        }
+                        Err(error) => Some(ToolResult {
+                            content: format!("invalid codemode arguments: {error}"),
+                            is_error: true,
+                            execution_id: Some(execution_id.clone()),
+                            structured: None,
+                            terminate: false,
+                        }),
+                    }
                 } else if !self.tools.contains(&draft.call.name) {
                     Some(ToolResult {
                         content: format!("unknown tool: {}", draft.call.name),
@@ -528,7 +624,7 @@ impl AgentRuntime {
                     execution_id: execution_id.clone(),
                     cancel: cancel.clone(),
                 };
-                to_execute.push((index, draft.call.clone(), context));
+                to_execute.push((index, draft.call.clone(), context, execution_kind));
             }
 
             if cancelled_while_waiting {
@@ -567,7 +663,7 @@ impl AgentRuntime {
                     .await;
             }
 
-            for (_, call, context) in &to_execute {
+            for (_, call, context, _) in &to_execute {
                 self.emit(
                     &events,
                     RunEvent::ToolExecutionStarted {
@@ -580,15 +676,25 @@ impl AgentRuntime {
             }
 
             let tools = self.tools.clone();
-            let executions = to_execute.iter().map(|(_, call, context)| {
+            let available_tools = request.tools.clone();
+            let executions = to_execute.iter().map(|(_, call, context, kind)| {
                 let tools = tools.clone();
+                let available_tools = available_tools.clone();
                 let call = call.clone();
                 let context = context.clone();
-                async move { tools.execute(call, context).await }
+                let kind = kind.clone();
+                async move {
+                    match kind {
+                        ExecutionKind::Direct => tools.execute(call, context).await,
+                        ExecutionKind::Codemode(calls) => {
+                            execute_codemode(tools, available_tools, calls, context).await
+                        }
+                    }
+                }
             });
             let executed_results = join_all(executions).await;
 
-            for ((index, _, context), mut result) in
+            for ((index, _, context, _), mut result) in
                 to_execute.into_iter().zip(executed_results)
             {
                 if result.execution_id.is_none() {
@@ -775,6 +881,45 @@ impl AgentRuntime {
         pending_approvals: &mut HashMap<String, ApprovalDecision>,
         pending_steering: &mut Vec<Message>,
     ) -> Result<Option<ApprovalDecision>, RuntimeError> {
+        if let Some(timeout) = self.approval_timeout {
+            match tokio::time::timeout(
+                timeout,
+                self.wait_for_approval_inner(
+                    commands,
+                    cancel,
+                    execution_id,
+                    pending_approvals,
+                    pending_steering,
+                ),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Ok(Some(ApprovalDecision::denied(format!(
+                    "approval timed out after {} ms",
+                    timeout.as_millis()
+                )))),
+            }
+        } else {
+            self.wait_for_approval_inner(
+                commands,
+                cancel,
+                execution_id,
+                pending_approvals,
+                pending_steering,
+            )
+            .await
+        }
+    }
+
+    async fn wait_for_approval_inner(
+        &self,
+        commands: &mut mpsc::UnboundedReceiver<RunCommand>,
+        cancel: &CancellationToken,
+        execution_id: &str,
+        pending_approvals: &mut HashMap<String, ApprovalDecision>,
+        pending_steering: &mut Vec<Message>,
+    ) -> Result<Option<ApprovalDecision>, RuntimeError> {
         if let Some(decision) = pending_approvals.remove(execution_id) {
             return Ok(Some(decision));
         }
@@ -832,6 +977,82 @@ fn drain_commands(
                 | tokio::sync::mpsc::error::TryRecvError::Disconnected,
             ) => break,
         }
+    }
+}
+
+#[derive(Clone)]
+enum ExecutionKind {
+    Direct,
+    Codemode(Vec<CodemodeCall>),
+}
+
+async fn execute_codemode(
+    tools: Arc<ToolRegistry>,
+    available_tools: Vec<ToolSpec>,
+    calls: Vec<CodemodeCall>,
+    context: ToolContext,
+) -> ToolResult {
+    let mut outputs = Vec::with_capacity(calls.len());
+
+    for (index, call) in calls.into_iter().enumerate() {
+        let execution_id = format!("{}:cm:{index}", context.execution_id);
+        let tool_call_id = format!("{}:cm:{index}", context.call_id);
+        let output = if context.cancel.is_cancelled() {
+            serde_json::json!({
+                "tool": call.tool,
+                "is_error": true,
+                "content": "tool execution cancelled",
+                "execution_id": execution_id
+            })
+        } else {
+            match available_tools.iter().find(|spec| spec.name == call.tool) {
+                None => serde_json::json!({
+                    "tool": call.tool,
+                    "is_error": true,
+                    "content": format!("unknown tool: {}", call.tool),
+                    "execution_id": execution_id
+                }),
+                Some(spec) => match validate_arguments(spec, &call.arguments) {
+                    Err(error) => serde_json::json!({
+                        "tool": call.tool,
+                        "is_error": true,
+                        "content": format!("invalid tool arguments: {error}"),
+                        "execution_id": execution_id
+                    }),
+                    Ok(()) => {
+                        let result = tools
+                            .execute(
+                                ToolCall {
+                                    id: tool_call_id,
+                                    name: call.tool.clone(),
+                                    arguments: call.arguments,
+                                },
+                                ToolContext {
+                                    execution_id: execution_id.clone(),
+                                    ..context.clone()
+                                },
+                            )
+                            .await;
+                        serde_json::json!({
+                            "tool": call.tool,
+                            "is_error": result.is_error,
+                            "content": result.content,
+                            "execution_id": execution_id
+                        })
+                    }
+                },
+            }
+        };
+        outputs.push(output);
+    }
+
+    let structured = serde_json::json!({ "results": outputs });
+    ToolResult {
+        content: structured.to_string(),
+        is_error: false,
+        execution_id: None,
+        structured: Some(structured),
+        terminate: false,
     }
 }
 

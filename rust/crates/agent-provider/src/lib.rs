@@ -1,6 +1,11 @@
+mod anthropic;
 mod deepseek;
+mod openai;
+mod sse;
 
+pub use anthropic::AnthropicProvider;
 pub use deepseek::DeepSeekProvider;
+pub use openai::OpenAIProvider;
 
 use agent_core::{Message, ModelSpec, StopReason, ToolSpec, Usage};
 use async_trait::async_trait;
@@ -124,6 +129,32 @@ pub mod testing {
         }
     }
 
+    #[derive(Debug, Clone)]
+    pub struct RecordingScriptedProvider {
+        inner: ScriptedProvider,
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+    }
+
+    impl RecordingScriptedProvider {
+        pub fn new(scripts: Vec<Vec<ModelStreamEvent>>) -> Self {
+            Self {
+                inner: ScriptedProvider::new(scripts),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        pub fn calls(&self) -> usize {
+            self.inner.calls()
+        }
+
+        pub fn requests(&self) -> Vec<ModelRequest> {
+            self.requests
+                .lock()
+                .expect("recorded requests mutex poisoned")
+                .clone()
+        }
+    }
+
     #[async_trait]
     impl ModelProvider for ScriptedProvider {
         async fn stream(
@@ -145,6 +176,21 @@ pub mod testing {
 
             let events = events.into_iter().map(Ok);
             Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for RecordingScriptedProvider {
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            cancel: CancellationToken,
+        ) -> Result<ModelStream, ProviderError> {
+            self.requests
+                .lock()
+                .expect("recorded requests mutex poisoned")
+                .push(request.clone());
+            self.inner.stream(request, cancel).await
         }
     }
 }
