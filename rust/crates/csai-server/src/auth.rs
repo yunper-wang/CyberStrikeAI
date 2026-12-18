@@ -251,6 +251,18 @@ impl AuthService {
         }
     }
 
+    pub fn revoke_user_sessions(&self, user_id: &str) {
+        if let Ok(mut sessions) = self.sessions.write() {
+            sessions.retain(|_, session| session.user.id != user_id);
+        }
+    }
+
+    pub fn revoke_all_sessions(&self) {
+        if let Ok(mut sessions) = self.sessions.write() {
+            sessions.clear();
+        }
+    }
+
     pub async fn change_password(
         &self,
         session: &Session,
@@ -305,6 +317,14 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
     hasher.update(password.as_bytes());
     let actual = hasher.finalize();
     actual.as_slice().ct_eq(expected.as_slice()).into()
+}
+
+pub fn hash_password(password: &str) -> Result<String, AuthError> {
+    let password = password.trim();
+    if password.chars().count() < 8 {
+        return Err(AuthError::WeakPassword);
+    }
+    bcrypt::hash(password, 12).map_err(|error| AuthError::Hash(error.to_string()))
 }
 
 fn unix_now() -> u64 {

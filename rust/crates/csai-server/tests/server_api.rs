@@ -419,6 +419,204 @@ async fn async_run_streams_events_and_lists_real_tools() {
     );
 }
 
+#[tokio::test]
+async fn rbac_admin_manages_users_roles_and_resource_assignments() {
+    let app = test_app().await;
+    let mut admin_token = login(&app, "admin", "admin-password").await;
+
+    let (status, metadata) = call(
+        &app,
+        Method::GET,
+        "/api/rbac/metadata",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(metadata["permissions"]["rbac:write"].is_string());
+    assert!(!metadata["roles"].as_array().unwrap().is_empty());
+
+    let (status, role_response) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/roles",
+        Some(&admin_token),
+        Some(json!({
+            "name": "审计员",
+            "description": "只读审计",
+            "scope": "assigned",
+            "permissions": ["chat:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{role_response}");
+    let role_id = role_response["role"]["id"].as_str().unwrap().to_owned();
+
+    let (status, user_response) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "Alice",
+            "display_name": "Alice",
+            "password": "alice-password",
+            "roles": [role_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{user_response}");
+    let user_id = user_response["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut alice_token = login(&app, "alice", "alice-password").await;
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/conversations",
+        Some(&alice_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&alice_token),
+        Some(json!({ "title": "无权创建" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let now = csai_server::db::sqlite_time_now();
+    sqlx::query(
+        r#"
+        INSERT INTO projects
+            (id, name, status, created_at, updated_at, owner_user_id)
+        VALUES ('rbac-project', 'RBAC 测试项目', 'active', ?, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(
+        sqlx::query_scalar::<_, String>("SELECT id FROM rbac_users WHERE username = 'admin'")
+            .fetch_one(app.state.db.pool())
+            .await
+            .unwrap(),
+    )
+    .execute(app.state.db.pool())
+    .await
+    .expect("project");
+    let (status, assigned) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/resource-assignments",
+        Some(&admin_token),
+        Some(json!({
+            "user_id": user_id,
+            "resource_type": "project",
+            "resource_ids": ["rbac-project"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assigned}");
+    assert_eq!(assigned["created"], 1);
+    let (status, resources) = call(
+        &app,
+        Method::GET,
+        "/api/rbac/resources?type=project&q=RBAC",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resources}");
+    assert_eq!(resources["total"], 1);
+    assert_eq!(resources["resources"][0]["id"], "rbac-project");
+
+    let (status, updated_role) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/rbac/roles/{role_id}"),
+        Some(&admin_token),
+        Some(json!({
+            "name": "审计员",
+            "scope": "assigned",
+            "permissions": ["chat:read", "chat:write"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_role}");
+    let (status, _) = call(&app, Method::GET, "/api/auth/validate", Some(&alice_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    alice_token = login(&app, "alice", "alice-password").await;
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&alice_token),
+        Some(json!({ "title": "授权后创建" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    admin_token = login(&app, "admin", "admin-password").await;
+    let (status, updated_user) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/rbac/users/{user_id}"),
+        Some(&admin_token),
+        Some(json!({
+            "display_name": "Alice Updated",
+            "password": "new-alice-password",
+            "enabled": true,
+            "roles": [role_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_user}");
+    assert_eq!(updated_user["user"]["displayName"], "Alice Updated");
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "alice", "password": "alice-password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    login(&app, "alice", "new-alice-password").await;
+
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/rbac/users/{user_id}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/rbac/roles/{role_id}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/rbac/roles/builtin-admin",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[test]
 fn parses_existing_yaml_config_shape() {
     let config: AppConfig = serde_yaml::from_str(

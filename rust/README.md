@@ -76,7 +76,9 @@ cargo run -p csai-server -- --config config.yaml
 已迁移的核心能力：
 
 - 会话鉴权：`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/validate`、`POST /api/auth/change-password`
-- RBAC 身份：`GET /api/rbac/me`，权限从现有 `rbac_*` 表读取，资源范围按 `all` / `assigned` 生效
+- RBAC 身份与权限：`GET /api/rbac/me`，权限从现有 `rbac_*` 表读取，资源范围按 `all` / `assigned` 生效
+- RBAC 管理：角色、用户与资源授权的完整 CRUD（`/api/rbac/roles`、`/api/rbac/users`、`/api/rbac/resource-assignments`），以及元数据、资源枚举接口
+- RBAC 会话安全：修改密码、禁用/删除用户或调整角色后撤销受影响用户的现有会话；内置管理员与内置角色禁止删除
 - 对话管理：`GET/POST /api/conversations`、`GET/PUT/DELETE /api/conversations/{id}`、置顶和项目绑定
 - 资源隔离：非全局用户只能访问自己创建或通过 `rbac_resource_assignments` 获得授权的对话与项目
 - Rust Runtime 同步执行：`POST /api/runtime/chat`
