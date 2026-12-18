@@ -14,13 +14,20 @@ struct TestApp {
 
 async fn test_app() -> TestApp {
     let temp = tempfile::tempdir().expect("tempdir");
-    let config = AppConfig {
-        version: "test".into(),
-        database: csai_server::config::DatabaseConfig {
-            path: temp.path().join("conversations.db").display().to_string(),
-        },
-        ..Default::default()
-    };
+    let database_path = temp.path().join("conversations.db").display().to_string();
+    let config_path = temp.path().join("config.yaml");
+    let quoted_database = serde_json::to_string(&database_path).expect("quoted path");
+    std::fs::write(
+        &config_path,
+        format!(
+            "version: test\n\
+             database:\n  path: {quoted_database}\n\
+             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: deepseek\n      api_key: stored-secret\n      base_url: https://api.deepseek.com/v1\n      model: deepseek-chat\n\
+             unknown_legacy_module:\n  enabled: true\n"
+        ),
+    )
+    .expect("write config");
+    let config = AppConfig::load(&config_path).expect("load config");
     let state = AppState::new(config).await.expect("app state");
     let created = state
         .auth
@@ -926,6 +933,63 @@ async fn vulnerability_workflow_lists_filters_stats_updates_and_archives() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
+}
+
+#[tokio::test]
+async fn config_api_masks_secrets_preserves_unknown_sections_and_writes_atomically() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, config) = call(
+        &app,
+        Method::GET,
+        "/api/config",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert_eq!(config["ai"]["channels"]["primary"]["api_key"], "***");
+    assert_eq!(config["unknown_legacy_module"]["enabled"], true);
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "proxy": {
+                "http_proxy": "http://127.0.0.1:8080"
+            },
+            "ai": {
+                "default_channel": "primary",
+                "channels": {
+                    "primary": {
+                        "provider": "deepseek",
+                        "api_key": "***",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "model": "deepseek-chat"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["success"], true);
+    assert_eq!(updated["restart_required"], true);
+    assert_eq!(updated["config"]["ai"]["channels"]["primary"]["api_key"], "***");
+    assert_eq!(
+        updated["config"]["unknown_legacy_module"]["enabled"],
+        true
+    );
+
+    let config_path = app.state.config_path.as_ref().expect("config path");
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("stored-secret"));
+    assert!(stored.contains("http_proxy: http://127.0.0.1:8080"));
+    assert!(stored.contains("unknown_legacy_module"));
+    assert!(std::path::PathBuf::from(format!("{}.backup", config_path.display())).exists());
 }
 
 #[test]

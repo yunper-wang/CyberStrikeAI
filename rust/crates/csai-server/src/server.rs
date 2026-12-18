@@ -1,4 +1,6 @@
 use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -29,6 +31,8 @@ use crate::vulnerabilities::{
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
+    pub config_path: Option<PathBuf>,
+    pub config_document: Arc<RwLock<serde_yaml::Value>>,
     pub db: Database,
     pub auth: AuthService,
     pub runtime: RuntimeService,
@@ -43,8 +47,12 @@ impl AppState {
             config.version.clone(),
         );
         let runtime = RuntimeService::new(&config, db.clone())?;
+        let config_path = config.source_path.clone();
+        let config_document = load_config_document(&config, config_path.as_deref());
         Ok(Self {
             config,
+            config_path,
+            config_document: Arc::new(RwLock::new(config_document)),
             db,
             auth,
             runtime,
@@ -164,6 +172,14 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(rbac_delete_assignment),
         )
         .route("/api/rbac/resources", get(rbac_list_resources))
+        .route(
+            "/api/config",
+            get(get_config).put(update_config),
+        )
+        .route("/api/config/apply", post(apply_config))
+        .route("/api/config/tools", get(config_tools))
+        .route("/api/config/tools/{name}/schema", get(config_tool_schema))
+        .route("/api/config/list-models", post(config_list_models))
         .route(
             "/api/projects/dashboard-summary",
             get(project_dashboard_summary),
@@ -647,6 +663,290 @@ async fn revoke_role_sessions(state: &AppState, role_id: &str) -> Result<(), Api
         state.auth.revoke_user_sessions(&user_id);
     }
     Ok(())
+}
+
+const SENSITIVE_CONFIG_KEYS: &[&str] = &[
+    "api_key",
+    "secret",
+    "password",
+    "token",
+    "access_token",
+    "refresh_token",
+    "service_token",
+    "webhook_secret",
+];
+
+const CONFIG_UPDATE_ALLOWLIST: &[&str] = &[
+    "proxy",
+    "agent_runtime",
+    "ai",
+    "openai",
+    "vision",
+    "fofa",
+    "zoomeye",
+    "quake",
+    "shodan",
+    "mcp",
+    "agent",
+    "hitl",
+    "knowledge",
+    "robots",
+    "multi_agent",
+    "c2",
+    "storage",
+];
+
+fn load_config_document(
+    config: &AppConfig,
+    path: Option<&std::path::Path>,
+) -> serde_yaml::Value {
+    if let Some(path) = path
+        && let Ok(content) = std::fs::read_to_string(path)
+        && !content.trim().is_empty()
+        && let Ok(document) = serde_yaml::from_str::<serde_yaml::Value>(&content)
+    {
+        return document;
+    }
+    serde_yaml::to_value(config).unwrap_or_else(|_| serde_yaml::Value::Mapping(Default::default()))
+}
+
+fn is_sensitive_config_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase();
+    SENSITIVE_CONFIG_KEYS
+        .iter()
+        .any(|sensitive| normalized == *sensitive || normalized.ends_with(&format!("_{sensitive}")))
+}
+
+fn is_masked_secret(value: &str) -> bool {
+    value == "***"
+        || value == "********"
+        || value == "••••"
+        || value.starts_with("••••")
+        || value == "[REDACTED]"
+}
+
+fn mask_config_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if is_sensitive_config_key(key) {
+                    if child
+                        .as_str()
+                        .is_some_and(|secret| !secret.trim().is_empty())
+                    {
+                        *child = json!("***");
+                    }
+                } else {
+                    mask_config_value(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                mask_config_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn yaml_to_masked_json(value: &serde_yaml::Value) -> serde_json::Value {
+    let mut value = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+    mask_config_value(&mut value);
+    value
+}
+
+fn merge_config_value(
+    target: &mut serde_yaml::Value,
+    incoming: serde_yaml::Value,
+    key: Option<&str>,
+) {
+    if key.is_some_and(is_sensitive_config_key)
+        && incoming
+            .as_str()
+            .is_some_and(is_masked_secret)
+    {
+        return;
+    }
+    match (target, incoming) {
+        (serde_yaml::Value::Mapping(target), serde_yaml::Value::Mapping(incoming)) => {
+            for (child_key, child_value) in incoming {
+                let child_name = child_key.as_str();
+                if let Some(existing) = target.get_mut(&child_key) {
+                    merge_config_value(existing, child_value, child_name);
+                } else if !child_name.is_some_and(is_sensitive_config_key)
+                    || !child_value.as_str().is_some_and(is_masked_secret)
+                {
+                    target.insert(child_key, child_value);
+                }
+            }
+        }
+        (target, incoming) => *target = incoming,
+    }
+}
+
+async fn get_config(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "config:read")?;
+    let document = state
+        .config_document
+        .read()
+        .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
+    Ok(Json(yaml_to_masked_json(&document)))
+}
+
+async fn update_config(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "config:write")?;
+    let object = payload
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("configuration must be a JSON object".into()))?;
+    let incoming = serde_yaml::to_value(&payload)
+        .map_err(|error| ApiError::BadRequest(format!("invalid configuration: {error}")))?;
+    let serde_yaml::Value::Mapping(incoming_map) = incoming else {
+        return Err(ApiError::BadRequest(
+            "configuration must be a JSON object".into(),
+        ));
+    };
+    let mut document = state
+        .config_document
+        .write()
+        .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
+    if !document.is_mapping() {
+        *document = serde_yaml::Value::Mapping(Default::default());
+    }
+    let target = document
+        .as_mapping_mut()
+        .ok_or_else(|| ApiError::Internal("configuration document is invalid".into()))?;
+    for (key, value) in incoming_map {
+        let Some(name) = key.as_str() else {
+            continue;
+        };
+        if !CONFIG_UPDATE_ALLOWLIST.contains(&name) {
+            continue;
+        }
+        if let Some(existing) = target.get_mut(&key) {
+            merge_config_value(existing, value, Some(name));
+        } else {
+            target.insert(key, value);
+        }
+    }
+    let serialized = serde_yaml::to_string(&*document)
+        .map_err(|error| ApiError::Internal(format!("failed to serialize configuration: {error}")))?;
+    if let Some(path) = state.config_path.as_deref() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                ApiError::Internal(format!("failed to create config directory: {error}"))
+            })?;
+        }
+        if path.exists() {
+            std::fs::copy(path, format!("{}.backup", path.display())).map_err(|error| {
+                ApiError::Internal(format!("failed to back up configuration: {error}"))
+            })?;
+        }
+        let temporary = PathBuf::from(format!("{}.tmp", path.display()));
+        std::fs::write(&temporary, serialized).map_err(|error| {
+            ApiError::Internal(format!("failed to write configuration: {error}"))
+        })?;
+        std::fs::rename(&temporary, path).map_err(|error| {
+            ApiError::Internal(format!("failed to replace configuration: {error}"))
+        })?;
+    }
+    let response = yaml_to_masked_json(&document);
+    drop(document);
+    Ok(Json(json!({
+        "success": true,
+        "restart_required": true,
+        "config": response,
+        "updated_sections": object.keys().filter(|key| CONFIG_UPDATE_ALLOWLIST.contains(&key.as_str())).collect::<Vec<_>>(),
+    })))
+}
+
+async fn apply_config(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "config:write")?;
+    let document = state
+        .config_document
+        .read()
+        .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
+    Ok(Json(json!({
+        "success": true,
+        "restart_required": true,
+        "config": yaml_to_masked_json(&document),
+    })))
+}
+
+async fn config_tools(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "config:read")?;
+    let tools = state.runtime.tool_specs();
+    Ok(Json(json!({
+        "tools": tools,
+        "total": tools.len(),
+        "total_enabled": tools.len(),
+    })))
+}
+
+async fn config_tool_schema(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "config:read")?;
+    let tool = state
+        .runtime
+        .tool_specs()
+        .iter()
+        .find(|tool| tool.name == name)
+        .ok_or_else(|| ApiError::NotFound("tool not found".into()))?;
+    Ok(Json(json!({
+        "name": tool.name,
+        "description": tool.description,
+        "input_schema": tool.parameters,
+    })))
+}
+
+async fn config_list_models(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "config:read")?;
+    let mut models = state
+        .config
+        .ai
+        .channels
+        .iter()
+        .map(|(id, channel)| {
+            json!({
+                "id": channel.model,
+                "channel": id,
+                "provider": channel.provider,
+                "base_url": channel.base_url,
+                "context_window": channel.context_window,
+            })
+        })
+        .collect::<Vec<_>>();
+    if models.is_empty() && !state.config.openai.model.trim().is_empty() {
+        models.push(json!({
+            "id": state.config.openai.model,
+            "channel": "",
+            "provider": state.config.openai.provider,
+            "base_url": state.config.openai.base_url,
+            "context_window": state.config.openai.context_window,
+        }));
+    }
+    Ok(Json(json!({ "models": models })))
 }
 
 async fn project_dashboard_summary(

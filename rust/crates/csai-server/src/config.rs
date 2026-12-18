@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub version: String,
@@ -14,9 +14,11 @@ pub struct AppConfig {
     pub openai: OpenAiConfig,
     pub agent: AgentConfig,
     pub agent_runtime: AgentRuntimeConfig,
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub host: String,
@@ -34,7 +36,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DatabaseConfig {
     pub path: String,
@@ -48,7 +50,7 @@ impl Default for DatabaseConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AuthConfig {
     pub session_duration_hours: u64,
@@ -62,14 +64,14 @@ impl Default for AuthConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AiConfig {
     pub default_channel: String,
     pub channels: BTreeMap<String, AiChannelConfig>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AiChannelConfig {
     pub name: String,
@@ -82,7 +84,7 @@ pub struct AiChannelConfig {
     pub headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct OpenAiConfig {
     pub provider: String,
@@ -94,7 +96,7 @@ pub struct OpenAiConfig {
     pub headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentConfig {
     pub max_iterations: u32,
@@ -116,7 +118,7 @@ impl Default for AgentConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentRuntimeConfig {
     pub engine: String,
@@ -129,7 +131,10 @@ impl AppConfig {
         let content = std::fs::read_to_string(path).map_err(|error| {
             ConfigError::Read(format!("failed to read {}: {error}", path.display()))
         })?;
-        serde_yaml::from_str(&content).map_err(|error| ConfigError::Parse(error.to_string()))
+        let mut config: Self =
+            serde_yaml::from_str(&content).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        config.source_path = Some(path.to_path_buf());
+        Ok(config)
     }
 
     pub fn load_or_default(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
@@ -137,7 +142,10 @@ impl AppConfig {
         if path.exists() {
             Self::load(path)
         } else {
-            Ok(Self::default())
+            Ok(Self {
+                source_path: Some(path.to_path_buf()),
+                ..Self::default()
+            })
         }
     }
 }

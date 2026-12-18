@@ -84,6 +84,8 @@ cargo run -p csai-server -- --config config.yaml
 - 项目事实板：事实 CRUD、弃用/恢复、证据关联、事实关系边，以及按访问范围过滤的项目查询
 - 资产库：批量导入与去重、分页筛选、统计、批量更新/删除、项目绑定和资产事实查询所需的数据接口
 - 漏洞库：创建、筛选分页、严重度/状态统计、更新、归档、删除和批量筛选删除
+- 系统配置：读取/合并更新现有 YAML，密钥递归脱敏与占位回填，保留未知业务配置段并原子写入备份
+- 配置辅助接口：工具发现与 schema、已配置模型列表，以及显式返回重启状态的配置应用接口
 - 资源隔离：非全局用户只能访问自己创建或通过 `rbac_resource_assignments` 获得授权的对话与项目
 - Rust Runtime 同步执行：`POST /api/runtime/chat`
 - Rust Runtime 异步执行：`POST /api/runtime/runs`，返回 `202` 与 `runId`
