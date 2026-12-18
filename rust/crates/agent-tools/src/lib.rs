@@ -1,9 +1,13 @@
+mod jsonl;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use agent_core::{ToolCall, ToolContext, ToolResult};
+use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec};
 use async_trait::async_trait;
+
+pub use jsonl::JsonlToolExecutionStore;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
@@ -76,7 +80,7 @@ pub trait ToolExecutionStore: Send + Sync {
 }
 
 #[derive(Debug, Clone)]
-enum StoredExecution {
+pub(crate) enum StoredExecution {
     InFlight,
     Completed(ToolResult),
     Uncertain,
@@ -150,6 +154,38 @@ impl ToolExecutionStore for InMemoryToolExecutionStore {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ToolValidationError {
+    #[error("invalid tool schema: {0}")]
+    InvalidSchema(String),
+    #[error("tool arguments do not match schema: {0}")]
+    InvalidArguments(String),
+}
+
+pub fn validate_arguments(
+    spec: &ToolSpec,
+    arguments: &serde_json::Value,
+) -> Result<(), ToolValidationError> {
+    let validator = jsonschema::validator_for(&spec.parameters)
+        .map_err(|error| ToolValidationError::InvalidSchema(error.to_string()))?;
+
+    if validator.is_valid(arguments) {
+        return Ok(());
+    }
+
+    let mut messages = Vec::new();
+    for error in validator.iter_errors(arguments).take(5) {
+        let message = format!("{} at {}", error, error.instance_path());
+        if !messages.contains(&message) {
+            messages.push(message);
+        }
+    }
+    if messages.is_empty() {
+        messages.push("schema validation failed".to_string());
+    }
+    Err(ToolValidationError::InvalidArguments(messages.join("; ")))
+}
+
 struct FnExecutor<F>(F);
 
 #[async_trait]
@@ -215,5 +251,49 @@ impl ToolRegistry {
             Ok(result) => result,
             Err(error) => ToolResult::error(error.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn echo_spec() -> ToolSpec {
+        ToolSpec {
+            name: "echo".into(),
+            description: "Echo text".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+        }
+    }
+
+    #[test]
+    fn accepts_arguments_matching_schema() {
+        let result = validate_arguments(&echo_spec(), &json!({ "text": "hello" }));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn rejects_missing_required_property() {
+        let error = validate_arguments(&echo_spec(), &json!({})).expect_err("must reject");
+        let message = error.to_string();
+        assert!(message.contains("text"));
+        assert!(message.contains("required"));
+    }
+
+    #[test]
+    fn rejects_wrong_type_and_additional_property() {
+        let error = validate_arguments(&echo_spec(), &json!({ "text": 1, "extra": true }))
+            .expect_err("must reject");
+        let message = error.to_string();
+        assert!(message.contains("string"));
+        let lower = message.to_lowercase();
+        assert!(lower.contains("additional") || lower.contains("extra"));
     }
 }

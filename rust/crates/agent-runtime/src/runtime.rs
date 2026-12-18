@@ -10,7 +10,8 @@ use agent_provider::{
 };
 use agent_session::SessionStore;
 use agent_tools::{
-    BeginExecution, NoApprovalPolicy, ToolApprovalPolicy, ToolExecutionStore, ToolRegistry,
+    validate_arguments, BeginExecution, NoApprovalPolicy, ToolApprovalPolicy,
+    ToolExecutionStore, ToolRegistry,
 };
 use futures_util::future::join_all;
 use futures_util::StreamExt;
@@ -410,6 +411,21 @@ impl AgentRuntime {
                         structured: None,
                         terminate: false,
                     })
+                } else if let Some(spec) = request
+                    .tools
+                    .iter()
+                    .find(|spec| spec.name == draft.call.name)
+                {
+                    match validate_arguments(spec, &draft.call.arguments) {
+                        Ok(()) => None,
+                        Err(error) => Some(ToolResult {
+                            content: format!("invalid tool arguments: {error}"),
+                            is_error: true,
+                            execution_id: Some(execution_id.clone()),
+                            structured: None,
+                            terminate: false,
+                        }),
+                    }
                 } else {
                     None
                 };
