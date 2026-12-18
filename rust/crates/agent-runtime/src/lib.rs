@@ -2,7 +2,7 @@ mod runtime;
 
 use std::sync::Arc;
 
-use agent_core::{Message, RunEvent, RuntimeError, Usage};
+use agent_core::{ApprovalDecision, Message, RunEvent, RuntimeError, Usage};
 use agent_provider::ModelProvider;
 use agent_session::SessionStore;
 use agent_tools::ToolRegistry;
@@ -16,6 +16,10 @@ pub use runtime::AgentRuntime;
 pub(crate) enum RunCommand {
     Steer(Message),
     Cancel,
+    Approval {
+        execution_id: String,
+        decision: ApprovalDecision,
+    },
 }
 
 #[derive(Debug)]
@@ -34,6 +38,31 @@ impl RunControl {
     pub fn cancel(&self) {
         self.cancel.cancel();
         let _ = self.command_tx.send(RunCommand::Cancel);
+    }
+
+    pub fn approve(&self, execution_id: impl Into<String>) -> bool {
+        self.resolve_approval(execution_id, ApprovalDecision::approved())
+    }
+
+    pub fn deny(
+        &self,
+        execution_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> bool {
+        self.resolve_approval(execution_id, ApprovalDecision::denied(reason))
+    }
+
+    pub fn resolve_approval(
+        &self,
+        execution_id: impl Into<String>,
+        decision: ApprovalDecision,
+    ) -> bool {
+        self.command_tx
+            .send(RunCommand::Approval {
+                execution_id: execution_id.into(),
+                decision,
+            })
+            .is_ok()
     }
 }
 

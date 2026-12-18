@@ -62,3 +62,26 @@ pub struct ToolContext {
     pub execution_id: String,
     pub cancel: CancellationToken,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ApprovalDecision {
+    pub fn approved() -> Self {
+        Self {
+            approved: true,
+            reason: None,
+        }
+    }
+
+    pub fn denied(reason: impl Into<String>) -> Self {
+        Self {
+            approved: false,
+            reason: Some(reason.into()),
+        }
+    }
+}

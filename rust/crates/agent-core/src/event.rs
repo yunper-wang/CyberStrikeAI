@@ -34,10 +34,23 @@ pub enum RunEvent {
     ToolCallRequested {
         call: ToolCall,
     },
+    ToolApprovalRequested {
+        execution_id: String,
+        call: ToolCall,
+    },
+    ToolApprovalResolved {
+        execution_id: String,
+        approved: bool,
+        reason: Option<String>,
+    },
     ToolExecutionStarted {
         call_id: String,
         execution_id: String,
         name: String,
+    },
+    ToolExecutionReused {
+        call_id: String,
+        result: ToolResult,
     },
     ToolExecutionFinished {
         call_id: String,

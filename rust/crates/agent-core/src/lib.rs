@@ -10,4 +10,4 @@ pub use event::{RunEvent, StopReason};
 pub use message::{ContentPart, Message, Role, ToolCall};
 pub use model::ModelSpec;
 pub use run::{RunRequest, Usage};
-pub use tool::{ToolContext, ToolResult, ToolSpec};
+pub use tool::{ApprovalDecision, ToolContext, ToolResult, ToolSpec};

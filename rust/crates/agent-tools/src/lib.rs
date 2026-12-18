@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent_core::{ToolCall, ToolContext, ToolResult};
 use async_trait::async_trait;
@@ -18,6 +18,136 @@ pub trait ToolExecutor: Send + Sync {
         call: ToolCall,
         context: ToolContext,
     ) -> Result<ToolResult, ToolError>;
+}
+
+pub trait ToolApprovalPolicy: Send + Sync {
+    fn requires_approval(&self, call: &ToolCall) -> bool;
+}
+
+impl<F> ToolApprovalPolicy for F
+where
+    F: Fn(&ToolCall) -> bool + Send + Sync,
+{
+    fn requires_approval(&self, call: &ToolCall) -> bool {
+        self(call)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoApprovalPolicy;
+
+impl ToolApprovalPolicy for NoApprovalPolicy {
+    fn requires_approval(&self, _call: &ToolCall) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RequireAllTools;
+
+impl ToolApprovalPolicy for RequireAllTools {
+    fn requires_approval(&self, _call: &ToolCall) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecutionStoreError {
+    #[error("tool execution store failed: {0}")]
+    Backend(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BeginExecution {
+    Execute,
+    Reuse(ToolResult),
+    Uncertain,
+}
+
+#[async_trait]
+pub trait ToolExecutionStore: Send + Sync {
+    async fn begin(&self, execution_id: &str) -> Result<BeginExecution, ExecutionStoreError>;
+    async fn complete(
+        &self,
+        execution_id: &str,
+        result: &ToolResult,
+    ) -> Result<(), ExecutionStoreError>;
+    async fn mark_uncertain(&self, execution_id: &str) -> Result<(), ExecutionStoreError>;
+}
+
+#[derive(Debug, Clone)]
+enum StoredExecution {
+    InFlight,
+    Completed(ToolResult),
+    Uncertain,
+}
+
+#[derive(Default)]
+pub struct InMemoryToolExecutionStore {
+    records: Mutex<HashMap<String, StoredExecution>>,
+}
+
+impl InMemoryToolExecutionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.records
+            .lock()
+            .expect("execution store mutex poisoned")
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[async_trait]
+impl ToolExecutionStore for InMemoryToolExecutionStore {
+    async fn begin(&self, execution_id: &str) -> Result<BeginExecution, ExecutionStoreError> {
+        let mut records = self
+            .records
+            .lock()
+            .map_err(|error| ExecutionStoreError::Backend(error.to_string()))?;
+
+        match records.get(execution_id) {
+            None => {
+                records.insert(execution_id.to_owned(), StoredExecution::InFlight);
+                Ok(BeginExecution::Execute)
+            }
+            Some(StoredExecution::Completed(result)) => Ok(BeginExecution::Reuse(result.clone())),
+            Some(StoredExecution::InFlight | StoredExecution::Uncertain) => {
+                Ok(BeginExecution::Uncertain)
+            }
+        }
+    }
+
+    async fn complete(
+        &self,
+        execution_id: &str,
+        result: &ToolResult,
+    ) -> Result<(), ExecutionStoreError> {
+        let mut records = self
+            .records
+            .lock()
+            .map_err(|error| ExecutionStoreError::Backend(error.to_string()))?;
+        records.insert(
+            execution_id.to_owned(),
+            StoredExecution::Completed(result.clone()),
+        );
+        Ok(())
+    }
+
+    async fn mark_uncertain(&self, execution_id: &str) -> Result<(), ExecutionStoreError> {
+        let mut records = self
+            .records
+            .lock()
+            .map_err(|error| ExecutionStoreError::Backend(error.to_string()))?;
+        records.insert(execution_id.to_owned(), StoredExecution::Uncertain);
+        Ok(())
+    }
 }
 
 struct FnExecutor<F>(F);

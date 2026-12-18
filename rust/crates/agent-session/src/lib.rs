@@ -1,8 +1,12 @@
+mod jsonl;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use agent_core::Message;
 use async_trait::async_trait;
+
+pub use jsonl::JsonlSessionStore;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {

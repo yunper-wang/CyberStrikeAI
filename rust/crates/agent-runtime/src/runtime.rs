@@ -2,14 +2,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use agent_core::{
-    ContentPart, Message, RunEvent, RunRequest, RuntimeError, StopReason, ToolCall,
-    ToolContext, ToolResult, Usage,
+    ApprovalDecision, ContentPart, Message, RunEvent, RunRequest, RuntimeError, StopReason,
+    ToolCall, ToolContext, ToolResult, Usage,
 };
 use agent_provider::{
     ModelProvider, ModelRequest, ModelStreamEvent, ToolCallDelta,
 };
 use agent_session::SessionStore;
-use agent_tools::ToolRegistry;
+use agent_tools::{
+    BeginExecution, NoApprovalPolicy, ToolApprovalPolicy, ToolExecutionStore, ToolRegistry,
+};
 use futures_util::future::join_all;
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -23,6 +25,8 @@ pub struct AgentRuntime {
     provider: Arc<dyn ModelProvider>,
     tools: Arc<ToolRegistry>,
     sessions: Arc<dyn SessionStore>,
+    approval_policy: Arc<dyn ToolApprovalPolicy>,
+    execution_store: Option<Arc<dyn ToolExecutionStore>>,
     conversation_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -36,8 +40,20 @@ impl AgentRuntime {
             provider,
             tools,
             sessions,
+            approval_policy: Arc::new(NoApprovalPolicy),
+            execution_store: None,
             conversation_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_approval_policy(mut self, policy: impl ToolApprovalPolicy + 'static) -> Self {
+        self.approval_policy = Arc::new(policy);
+        self
+    }
+
+    pub fn with_execution_store(mut self, store: Arc<dyn ToolExecutionStore>) -> Self {
+        self.execution_store = Some(store);
+        self
     }
 
     pub fn start(&self, request: RunRequest) -> RunHandle {
@@ -138,10 +154,16 @@ impl AgentRuntime {
         let max_turns = request.max_turns.max(1);
         let mut usage = Usage::default();
         let mut pending_steering = Vec::new();
+        let mut pending_approvals: HashMap<String, ApprovalDecision> = HashMap::new();
         let mut last_response = String::new();
 
         for turn in 1..=max_turns {
-            drain_commands(&mut commands, &mut pending_steering, &cancel);
+            drain_commands(
+                &mut commands,
+                &mut pending_steering,
+                &mut pending_approvals,
+                &cancel,
+            );
             if cancel.is_cancelled() {
                 return self
                     .finish(
@@ -214,6 +236,12 @@ impl AgentRuntime {
                                 cancel.cancel();
                                 interrupted = true;
                                 break;
+                            }
+                            Some(RunCommand::Approval {
+                                execution_id,
+                                decision,
+                            }) => {
+                                pending_approvals.insert(execution_id, decision);
                             }
                             None => commands_open = false,
                         }
@@ -348,7 +376,7 @@ impl AgentRuntime {
                 .map(|draft| format!("{}:{}", request.run_id, draft.call.id))
                 .collect();
 
-            for (draft, execution_id) in drafts.iter().zip(execution_ids.iter()) {
+            for draft in &drafts {
                 self.emit(
                     &events,
                     RunEvent::ToolCallRequested {
@@ -356,23 +384,127 @@ impl AgentRuntime {
                     },
                 )
                 .await?;
-                self.emit(
-                    &events,
-                    RunEvent::ToolExecutionStarted {
-                        call_id: draft.call.id.clone(),
-                        execution_id: execution_id.clone(),
-                        name: draft.call.name.clone(),
-                    },
-                )
-                .await?;
             }
 
-            let tools = self.tools.clone();
-            let mut executions = Vec::with_capacity(drafts.len());
-            for (draft, execution_id) in drafts.iter().zip(execution_ids.iter()) {
-                let tools = tools.clone();
-                let call = draft.call.clone();
-                let argument_error = draft.argument_error.clone();
+            let mut results: Vec<Option<ToolResult>> = vec![None; drafts.len()];
+            let mut reused = vec![false; drafts.len()];
+            let mut to_execute: Vec<(usize, ToolCall, ToolContext)> = Vec::new();
+            let mut cancelled_while_waiting = false;
+
+            for (index, (draft, execution_id)) in
+                drafts.iter().zip(execution_ids.iter()).enumerate()
+            {
+                let mut result = if let Some(argument_error) = &draft.argument_error {
+                    Some(ToolResult {
+                        content: format!("invalid tool arguments: {argument_error}"),
+                        is_error: true,
+                        execution_id: Some(execution_id.clone()),
+                        structured: None,
+                        terminate: false,
+                    })
+                } else if !self.tools.contains(&draft.call.name) {
+                    Some(ToolResult {
+                        content: format!("unknown tool: {}", draft.call.name),
+                        is_error: true,
+                        execution_id: Some(execution_id.clone()),
+                        structured: None,
+                        terminate: false,
+                    })
+                } else {
+                    None
+                };
+
+                if result.is_none() && self.approval_policy.requires_approval(&draft.call) {
+                    self.emit(
+                        &events,
+                        RunEvent::ToolApprovalRequested {
+                            execution_id: execution_id.clone(),
+                            call: draft.call.clone(),
+                        },
+                    )
+                    .await?;
+
+                    let Some(decision) = self
+                        .wait_for_approval(
+                            &mut commands,
+                            &cancel,
+                            execution_id,
+                            &mut pending_approvals,
+                            &mut pending_steering,
+                        )
+                        .await?
+                    else {
+                        cancelled_while_waiting = true;
+                        break;
+                    };
+
+                    self.emit(
+                        &events,
+                        RunEvent::ToolApprovalResolved {
+                            execution_id: execution_id.clone(),
+                            approved: decision.approved,
+                            reason: decision.reason.clone(),
+                        },
+                    )
+                    .await?;
+
+                    if !decision.approved {
+                        let reason = decision
+                            .reason
+                            .unwrap_or_else(|| "no reason provided".to_string());
+                        result = Some(ToolResult {
+                            content: format!("tool approval denied: {reason}"),
+                            is_error: true,
+                            execution_id: Some(execution_id.clone()),
+                            structured: None,
+                            terminate: false,
+                        });
+                    }
+                }
+
+                if let Some(existing) = result {
+                    results[index] = Some(existing);
+                    continue;
+                }
+
+                if let Some(store) = &self.execution_store {
+                    match store
+                        .begin(execution_id)
+                        .await
+                        .map_err(|error| RuntimeError::Internal(error.to_string()))?
+                    {
+                        BeginExecution::Execute => {}
+                        BeginExecution::Reuse(mut completed) => {
+                            if completed.execution_id.is_none() {
+                                completed.execution_id = Some(execution_id.clone());
+                            }
+                            reused[index] = true;
+                            self.emit(
+                                &events,
+                                RunEvent::ToolExecutionReused {
+                                    call_id: draft.call.id.clone(),
+                                    result: completed.clone(),
+                                },
+                            )
+                            .await?;
+                            results[index] = Some(completed);
+                            continue;
+                        }
+                        BeginExecution::Uncertain => {
+                            results[index] = Some(ToolResult {
+                                content: format!(
+                                    "tool execution outcome is uncertain for {execution_id}; verify before retrying"
+                                ),
+                                is_error: true,
+                                execution_id: Some(execution_id.clone()),
+                                structured: None,
+                                terminate: false,
+                            });
+                            continue;
+                        }
+                    }
+                }
+
                 let context = ToolContext {
                     run_id: request.run_id.clone(),
                     conversation_id: request.conversation_id.clone(),
@@ -380,38 +512,105 @@ impl AgentRuntime {
                     execution_id: execution_id.clone(),
                     cancel: cancel.clone(),
                 };
-                executions.push(async move {
-                    if let Some(error) = argument_error {
-                        return ToolResult {
-                            content: format!("invalid tool arguments: {error}"),
-                            is_error: true,
-                            execution_id: Some(context.execution_id.clone()),
-                            structured: None,
-                            terminate: false,
-                        };
-                    }
-                    let mut result = tools.execute(call, context.clone()).await;
-                    if result.execution_id.is_none() {
-                        result.execution_id = Some(context.execution_id);
-                    }
-                    result
-                });
+                to_execute.push((index, draft.call.clone(), context));
             }
 
-            let results = join_all(executions).await;
+            if cancelled_while_waiting {
+                for (index, draft) in drafts.iter().enumerate() {
+                    let result = results[index].clone().unwrap_or_else(|| ToolResult {
+                        content: "tool execution cancelled before approval".into(),
+                        is_error: true,
+                        execution_id: Some(execution_ids[index].clone()),
+                        structured: None,
+                        terminate: false,
+                    });
+                    let message = Message::tool(
+                        draft.call.id.clone(),
+                        draft.call.name.clone(),
+                        result.content,
+                        result.is_error,
+                    );
+                    transcript.push(message.clone());
+                    self.sessions
+                        .append(
+                            &request.conversation_id,
+                            std::slice::from_ref(&message),
+                        )
+                        .await
+                        .map_err(|error| RuntimeError::Session(error.to_string()))?;
+                }
+                return self
+                    .finish(
+                        &events,
+                        transcript,
+                        usage,
+                        StopReason::Cancelled,
+                        last_response,
+                        turn,
+                    )
+                    .await;
+            }
 
-            for (draft, result) in drafts.iter().zip(results.iter()) {
+            for (_, call, context) in &to_execute {
                 self.emit(
                     &events,
-                    RunEvent::ToolExecutionFinished {
-                        call_id: draft.call.id.clone(),
-                        result: result.clone(),
+                    RunEvent::ToolExecutionStarted {
+                        call_id: call.id.clone(),
+                        execution_id: context.execution_id.clone(),
+                        name: call.name.clone(),
                     },
                 )
                 .await?;
             }
 
+            let tools = self.tools.clone();
+            let executions = to_execute.iter().map(|(_, call, context)| {
+                let tools = tools.clone();
+                let call = call.clone();
+                let context = context.clone();
+                async move { tools.execute(call, context).await }
+            });
+            let executed_results = join_all(executions).await;
+
+            for ((index, _, context), mut result) in
+                to_execute.into_iter().zip(executed_results)
+            {
+                if result.execution_id.is_none() {
+                    result.execution_id = Some(context.execution_id.clone());
+                }
+                if let Some(store) = &self.execution_store {
+                    store
+                        .complete(&context.execution_id, &result)
+                        .await
+                        .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+                }
+                results[index] = Some(result);
+            }
+
             if cancel.is_cancelled() {
+                for (index, draft) in drafts.iter().enumerate() {
+                    let result = results[index].clone().unwrap_or_else(|| ToolResult {
+                        content: "tool execution cancelled".into(),
+                        is_error: true,
+                        execution_id: Some(execution_ids[index].clone()),
+                        structured: None,
+                        terminate: false,
+                    });
+                    let message = Message::tool(
+                        draft.call.id.clone(),
+                        draft.call.name.clone(),
+                        result.content,
+                        result.is_error,
+                    );
+                    transcript.push(message.clone());
+                    self.sessions
+                        .append(
+                            &request.conversation_id,
+                            std::slice::from_ref(&message),
+                        )
+                        .await
+                        .map_err(|error| RuntimeError::Session(error.to_string()))?;
+                }
                 return self
                     .finish(
                         &events,
@@ -425,7 +624,20 @@ impl AgentRuntime {
             }
 
             let mut should_terminate = false;
-            for (draft, result) in drafts.iter().zip(results.iter()) {
+            for (index, draft) in drafts.iter().enumerate() {
+                let result = results[index]
+                    .as_ref()
+                    .expect("every tool call must have a result");
+                if !reused[index] {
+                    self.emit(
+                        &events,
+                        RunEvent::ToolExecutionFinished {
+                            call_id: draft.call.id.clone(),
+                            result: result.clone(),
+                        },
+                    )
+                    .await?;
+                }
                 should_terminate |= result.terminate;
                 let message = Message::tool(
                     draft.call.id.clone(),
@@ -538,17 +750,67 @@ impl AgentRuntime {
         };
         lock.lock_owned().await
     }
+
+    async fn wait_for_approval(
+        &self,
+        commands: &mut mpsc::UnboundedReceiver<RunCommand>,
+        cancel: &CancellationToken,
+        execution_id: &str,
+        pending_approvals: &mut HashMap<String, ApprovalDecision>,
+        pending_steering: &mut Vec<Message>,
+    ) -> Result<Option<ApprovalDecision>, RuntimeError> {
+        if let Some(decision) = pending_approvals.remove(execution_id) {
+            return Ok(Some(decision));
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                command = commands.recv() => {
+                    match command {
+                        Some(RunCommand::Approval {
+                            execution_id: resolved_id,
+                            decision,
+                        }) => {
+                            if resolved_id == execution_id {
+                                return Ok(Some(decision));
+                            }
+                            pending_approvals.insert(resolved_id, decision);
+                        }
+                        Some(RunCommand::Steer(message)) => pending_steering.push(message),
+                        Some(RunCommand::Cancel) => {
+                            cancel.cancel();
+                            return Ok(None);
+                        }
+                        None => {
+                            return Err(RuntimeError::Internal(
+                                "control channel closed while waiting for tool approval".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn drain_commands(
     commands: &mut mpsc::UnboundedReceiver<RunCommand>,
     pending_steering: &mut Vec<Message>,
+    pending_approvals: &mut HashMap<String, ApprovalDecision>,
     cancel: &CancellationToken,
 ) {
     loop {
         match commands.try_recv() {
             Ok(RunCommand::Steer(message)) => pending_steering.push(message),
             Ok(RunCommand::Cancel) => cancel.cancel(),
+            Ok(RunCommand::Approval {
+                execution_id,
+                decision,
+            }) => {
+                pending_approvals.insert(execution_id, decision);
+            }
             Err(
                 tokio::sync::mpsc::error::TryRecvError::Empty
                 | tokio::sync::mpsc::error::TryRecvError::Disconnected,

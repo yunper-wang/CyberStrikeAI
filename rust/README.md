@@ -19,17 +19,19 @@
 - `DeepSeekProvider`：Chat Completions SSE、`reasoning_content`、工具调用、usage、同源重定向限制
 - 工具调用参数增量拼接与 JSON 校验
 - 并发执行工具、按调用顺序回写结果
-- HITL 扩展点：`ToolExecutor` 由宿主实现，审批逻辑不进入 Runtime
+- HITL：`ToolApprovalPolicy` 标记需要审批的调用，Runtime 发出审批事件并等待控制通道回执
+- 工具执行幂等：`ToolExecutionStore` 按 `execution_id` 复用完成结果，禁止自动重放未完成调用
 - 取消令牌、流式取消、工具取消、partial text 保留
 - 同一 `conversation_id` 串行，不同会话可并行
 - `SessionStore` 会话读写抽象
+- `JsonlSessionStore`：按会话落盘 JSONL，重启后可恢复历史
 - `run_id + call_id` 生成确定性 `execution_id`
 
 ## 还没实现
 
 - OpenAI / Anthropic Provider
-- 工具 HITL 审批协议和幂等执行回执
-- 上下文压缩、恢复点和会话事件日志
+- 持久化的工具执行回执存储（当前提供内存实现）
+- 上下文压缩和压缩恢复点（JSONL 会话事件日志已实现）
 - `tool_search`、`codemode`、图片输入
 - 多 Agent 委派和 Workflow
 - 与 Go 宿主的 HTTP / stdio 适配层
