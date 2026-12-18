@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use agent_core::{ModelSpec, RunRequest, StopReason};
-use agent_host::{Host, serve_http, serve_jsonl};
+use agent_host::{Host, serve_http, serve_http_with_token, serve_jsonl};
 use agent_provider::testing::ScriptedProvider;
 use agent_provider::ModelStreamEvent;
 use agent_runtime::AgentRuntime;
 use agent_session::InMemorySessionStore;
 use agent_tools::ToolRegistry;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -114,6 +115,115 @@ async fn http_creates_run_and_streams_ndjson_events() {
         .await
         .expect("control request");
     assert_eq!(control.status(), reqwest::StatusCode::NO_CONTENT);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn completed_run_history_is_pruned_to_the_retention_limit() {
+    let provider = ScriptedProvider::new(vec![
+        vec![
+            ModelStreamEvent::TextDelta("first".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+        vec![
+            ModelStreamEvent::TextDelta("second".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+    ]);
+    let runtime = AgentRuntime::new(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let host = Host::new(runtime).with_max_retained_runs(1);
+
+    host.start(request("run-retained-1", "one"))
+        .expect("first run");
+    let mut first_events = host
+        .subscribe_events("run-retained-1")
+        .expect("first stream");
+    while first_events.next().await.is_some() {}
+
+    host.start(request("run-retained-2", "two"))
+        .expect("second run");
+    assert!(host.subscribe_events("run-retained-1").is_err());
+    let second_events = host
+        .subscribe_events("run-retained-2")
+        .expect("second stream")
+        .collect::<Vec<_>>()
+        .await;
+    assert!(second_events.iter().any(|event| matches!(
+        event,
+        agent_core::RunEvent::RunFinished { response, .. } if response == "second"
+    )));
+}
+
+#[tokio::test]
+async fn http_bearer_auth_protects_runs_while_health_remains_public() {
+    let host = host_with_final("authorized answer");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(serve_http_with_token(
+        listener,
+        host,
+        Some("secret-token".into()),
+    ));
+    let client = reqwest::Client::new();
+
+    let health = client
+        .get(format!("http://{address}/healthz"))
+        .send()
+        .await
+        .expect("health request");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        health.json::<Value>().await.expect("health body")["status"],
+        "ok"
+    );
+
+    let unauthorized = client
+        .post(format!("http://{address}/runs"))
+        .json(&request("run-auth", "hello"))
+        .send()
+        .await
+        .expect("unauthorized request");
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let wrong_token = client
+        .post(format!("http://{address}/runs"))
+        .bearer_auth("wrong-token")
+        .json(&request("run-auth-wrong", "hello"))
+        .send()
+        .await
+        .expect("wrong token request");
+    assert_eq!(wrong_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let authorized = client
+        .post(format!("http://{address}/runs"))
+        .bearer_auth("secret-token")
+        .json(&request("run-auth", "hello"))
+        .send()
+        .await
+        .expect("authorized request");
+    assert_eq!(authorized.status(), reqwest::StatusCode::ACCEPTED);
+
+    let events = client
+        .get(format!("http://{address}/runs/run-auth/events"))
+        .bearer_auth("secret-token")
+        .send()
+        .await
+        .expect("authorized events request")
+        .text()
+        .await
+        .expect("events body");
+    assert!(events.contains("\"response\":\"authorized answer\""));
 
     server.abort();
 }

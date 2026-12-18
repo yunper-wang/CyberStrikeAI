@@ -37,7 +37,7 @@
 - `codemode`：一次调用顺序执行最多 20 个工具，并返回结构化结果数组
 - `SubagentTool`：隔离的子 Run、独立会话、递归深度限制与结果回传
 - `Workflow`：顺序步骤执行，支持 `{{input}}` 与 `{{previous}}` 模板变量
-- `agent-host`：stdio JSONL 与 HTTP 运行控制、NDJSON 事件订阅
+- `agent-host`：stdio JSONL、HTTP 运行控制、NDJSON 事件订阅、健康检查、可选 Bearer 鉴权与已完成 Run 的有界保留
 - `run_id + call_id` 生成确定性 `execution_id`
 
 ## 宿主协议
@@ -69,9 +69,12 @@ cargo run -p agent-host -- --http 127.0.0.1:8787
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| `GET` | `/healthz` | 无需鉴权的健康检查，返回 `{"status":"ok"}` |
 | `POST` | `/runs` | 请求体为 `RunRequest`，返回 `202` 与 `{"run_id":"..."}` |
 | `GET` | `/runs/{run_id}/events` | `application/x-ndjson` 事件流，重放已发生事件后持续推送 |
 | `POST` | `/runs/{run_id}/control` | 控制体与 stdio `control` 字段一致，成功返回 `204` |
+
+设置 `AGENT_HOST_TOKEN` 后，所有 `/runs` 路由要求 `Authorization: Bearer <token>`；`/healthz` 保持公开。宿主默认保留最近 256 个 Run 的事件历史，超过上限时优先淘汰最早完成的 Run；嵌入方可使用 `Host::with_max_retained_runs` 调整。
 
 宿主通过环境变量选择 Provider：
 

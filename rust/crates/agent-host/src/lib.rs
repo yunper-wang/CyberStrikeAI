@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use agent_core::{RunEvent, RunRequest};
 use agent_provider::{AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAIProvider};
@@ -7,8 +8,9 @@ use agent_runtime::{AgentRuntime, RunControl, RunHandle};
 use agent_session::{InMemorySessionStore, JsonlSessionStore, SessionStore};
 use agent_tools::ToolRegistry;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -95,6 +97,7 @@ pub enum HostOutput {
 struct RunState {
     events: Vec<RunEvent>,
     terminal: bool,
+    finished_at: Option<Instant>,
 }
 
 struct RunEntry {
@@ -111,6 +114,7 @@ impl RunEntry {
             state: Mutex::new(RunState {
                 events: Vec::new(),
                 terminal: false,
+                finished_at: None,
             }),
             version,
         }
@@ -122,6 +126,7 @@ impl RunEntry {
         state.events.push(event);
         if terminal {
             state.terminal = true;
+            state.finished_at = Some(Instant::now());
         }
         drop(state);
         self.version.send_modify(|version| *version = version.wrapping_add(1));
@@ -134,12 +139,20 @@ impl RunEntry {
             state.terminal,
         )
     }
+
+    fn finished_at(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .expect("run state mutex poisoned")
+            .finished_at
+    }
 }
 
 #[derive(Clone)]
 pub struct Host {
     runtime: AgentRuntime,
     runs: Arc<Mutex<HashMap<String, Arc<RunEntry>>>>,
+    max_retained_runs: usize,
 }
 
 impl Host {
@@ -147,7 +160,13 @@ impl Host {
         Self {
             runtime,
             runs: Arc::new(Mutex::new(HashMap::new())),
+            max_retained_runs: 256,
         }
+    }
+
+    pub fn with_max_retained_runs(mut self, max_runs: usize) -> Self {
+        self.max_retained_runs = max_runs.max(1);
+        self
     }
 
     pub fn from_env() -> Result<Self, HostError> {
@@ -202,6 +221,7 @@ impl Host {
             } = self.runtime.start(request);
             let entry = Arc::new(RunEntry::new(control));
             runs.insert(run_id.clone(), entry.clone());
+            prune_finished_runs(&mut runs, self.max_retained_runs);
             (events, entry, join)
         };
         tokio::spawn(async move {
@@ -293,6 +313,27 @@ impl Host {
             .get(run_id)
             .cloned()
             .ok_or_else(|| HostError::RunNotFound(run_id.to_string()))
+    }
+}
+
+fn prune_finished_runs(
+    runs: &mut HashMap<String, Arc<RunEntry>>,
+    max_retained_runs: usize,
+) {
+    if runs.len() <= max_retained_runs {
+        return;
+    }
+    let mut finished = runs
+        .iter()
+        .filter_map(|(run_id, entry)| entry.finished_at().map(|at| (at, run_id.clone())))
+        .collect::<Vec<_>>();
+    finished.sort_by_key(|(at, _)| *at);
+
+    for (_, run_id) in finished {
+        if runs.len() <= max_retained_runs {
+            break;
+        }
+        runs.remove(&run_id);
     }
 }
 
@@ -426,18 +467,89 @@ where
 #[derive(Clone)]
 struct AppState {
     host: Host,
+    auth_token: Option<Arc<str>>,
 }
 
 pub fn router(host: Host) -> Router {
-    Router::new()
+    router_with_token(host, None)
+}
+
+pub fn router_with_token(host: Host, auth_token: Option<String>) -> Router {
+    let state = AppState {
+        host,
+        auth_token: auth_token
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .map(Arc::<str>::from),
+    };
+    let protected = Router::new()
         .route("/runs", post(start_run))
         .route("/runs/{run_id}/events", get(run_events))
         .route("/runs/{run_id}/control", post(control_run))
-        .with_state(AppState { host })
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+    let health = Router::new().route("/healthz", get(health));
+    Router::new()
+        .merge(protected)
+        .merge(health)
+        .with_state(state)
 }
 
 pub async fn serve_http(listener: TcpListener, host: Host) -> std::io::Result<()> {
-    axum::serve(listener, router(host)).await
+    serve_http_with_token(listener, host, None).await
+}
+
+pub async fn serve_http_with_token(
+    listener: TcpListener,
+    host: Host,
+    auth_token: Option<String>,
+) -> std::io::Result<()> {
+    axum::serve(listener, router_with_token(host, auth_token)).await
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn require_bearer_auth(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = state.auth_token.as_deref() else {
+        return next.run(request).await;
+    };
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, provided)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(provided.trim().as_bytes(), expected.as_bytes())
+        });
+    if authorized {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({ "error": "missing or invalid bearer token" })),
+        )
+            .into_response()
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
 }
 
 async fn start_run(
