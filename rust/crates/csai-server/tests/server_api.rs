@@ -713,6 +713,221 @@ async fn project_workspace_manages_projects_facts_edges_and_stats() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn asset_library_deduplicates_filters_updates_and_binds_projects() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, imported) = call(
+        &app,
+        Method::POST,
+        "/api/assets/import",
+        Some(&token),
+        Some(json!({
+            "source": "manual",
+            "assets": [{
+                "host": "https://api.example.test:8443",
+                "title": "API",
+                "tags": ["prod", "prod"],
+                "criticality": "HIGH"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["created"], 1);
+
+    let (status, imported_again) = call(
+        &app,
+        Method::POST,
+        "/api/assets/import",
+        Some(&token),
+        Some(json!({
+            "assets": [{
+                "host": "https://api.example.test:8443",
+                "title": "API updated"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported_again}");
+    assert_eq!(imported_again["updated"], 1);
+
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        "/api/assets?q=example",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["total"], 1);
+    let asset = &listed["assets"][0];
+    assert_eq!(asset["domain"], "api.example.test");
+    assert_eq!(asset["protocol"], "https");
+    assert_eq!(asset["port"], 8443);
+    assert_eq!(asset["title"], "API updated");
+    let asset_id = asset["id"].as_str().expect("asset id");
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/assets/bulk",
+        Some(&token),
+        Some(json!({
+            "asset_ids": [asset_id],
+            "status": "inactive",
+            "add_tags": ["needs-review"],
+            "remove_tags": ["prod"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["updated"], 1);
+
+    let (status, filtered) = call(
+        &app,
+        Method::GET,
+        "/api/assets?status=inactive&tag=needs-review",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total"], 1);
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/assets/stats?days=7",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["total"], 1);
+    assert_eq!(stats["period_days"], 7);
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/assets/{asset_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["success"], true);
+}
+
+#[tokio::test]
+async fn vulnerability_workflow_lists_filters_stats_updates_and_archives() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities",
+        Some(&token),
+        Some(json!({
+            "title": "SQL injection in login",
+            "description": "unsafe query",
+            "severity": "high",
+            "target": "https://example.test/login",
+            "type": "sql_injection",
+            "evidence": "boolean differential"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["status"], "open");
+    let vulnerability_id = created["id"].as_str().expect("vulnerability id");
+
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?q=sql&severity=high&status=open",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["vulnerabilities"][0]["id"], vulnerability_id);
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities/stats",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["total"], 1);
+    assert_eq!(stats["by_severity"]["high"], 1);
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/vulnerabilities/{vulnerability_id}"),
+        Some(&token),
+        Some(json!({
+            "status": "confirmed",
+            "severity": "critical",
+            "recommendation": "use parameterized queries"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["status"], "confirmed");
+    assert_eq!(updated["severity"], "critical");
+
+    let (status, archived) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/vulnerabilities/{vulnerability_id}/archive"),
+        Some(&token),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+
+    let (status, active) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{active}");
+    assert_eq!(active["total"], 0);
+
+    let (status, archived_list) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?archived=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived_list}");
+    assert_eq!(archived_list["total"], 1);
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/vulnerabilities/{vulnerability_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+}
+
 #[test]
 fn parses_existing_yaml_config_shape() {
     let config: AppConfig = serde_yaml::from_str(

@@ -14,6 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::auth::{AuthError, AuthService, Session, hash_password};
+use crate::assets::{Asset, AssetBulkPatch, AssetFilter};
 use crate::config::AppConfig;
 use crate::db::{Conversation, Database, DatabaseError};
 use crate::projects::{ProjectFactUpdate, ProjectUpdate};
@@ -21,6 +22,9 @@ use crate::runtime::{
     ChatRequest, ChatResponse, RunCompletion, RuntimeService, RuntimeServiceError,
 };
 use crate::rbac::permission_catalog;
+use crate::vulnerabilities::{
+    Vulnerability, VulnerabilityFilter, VulnerabilityUpdate,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -202,6 +206,46 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/projects/{id}/fact-edges/{edge_id}",
             axum::routing::delete(delete_project_fact_edge),
+        )
+        .route("/api/assets", get(list_assets))
+        .route("/api/assets/selection", get(asset_selection))
+        .route("/api/assets/stats", get(asset_stats))
+        .route("/api/assets/import", post(import_assets))
+        .route("/api/assets/bulk", axum::routing::put(bulk_update_assets))
+        .route(
+            "/api/assets/project-binding",
+            axum::routing::put(update_assets_project_binding),
+        )
+        .route("/api/assets/batch-delete", post(batch_delete_assets))
+        .route(
+            "/api/assets/{id}",
+            axum::routing::put(update_asset).delete(delete_asset),
+        )
+        .route(
+            "/api/vulnerabilities",
+            get(list_vulnerabilities).post(create_vulnerability),
+        )
+        .route(
+            "/api/vulnerabilities/batch",
+            axum::routing::delete(batch_delete_vulnerabilities),
+        )
+        .route(
+            "/api/vulnerabilities/filter-options",
+            get(vulnerability_filter_options),
+        )
+        .route(
+            "/api/vulnerabilities/stats",
+            get(vulnerability_stats),
+        )
+        .route(
+            "/api/vulnerabilities/{id}",
+            get(get_vulnerability)
+                .put(update_vulnerability)
+                .delete(delete_vulnerability),
+        )
+        .route(
+            "/api/vulnerabilities/{id}/archive",
+            axum::routing::put(set_vulnerability_archived),
         )
         .route(
             "/api/conversations",
@@ -1015,6 +1059,597 @@ async fn delete_project_fact_edge(
     Ok(Json(json!({ "success": true })))
 }
 
+fn asset_filter_from_query(query: &AssetQuery) -> AssetFilter {
+    AssetFilter {
+        q: query.q.clone().unwrap_or_default().trim().to_owned(),
+        status: query.status.clone().unwrap_or_default().trim().to_ascii_lowercase(),
+        protocol: query
+            .protocol
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+        project_id: query.project_id.clone().unwrap_or_default().trim().to_owned(),
+        project_unassigned: query.project_unassigned.unwrap_or(false),
+        source: query.source.clone().unwrap_or_default().trim().to_owned(),
+        tag: query.tag.clone().unwrap_or_default().trim().to_owned(),
+        risk_level: query
+            .risk_level
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+        host: query.host.clone().unwrap_or_default().trim().to_owned(),
+        ip: query.ip.clone().unwrap_or_default().trim().to_owned(),
+        domain: query.domain.clone().unwrap_or_default().trim().to_owned(),
+        port: query.port,
+        sort_by: query.sort_by.clone().unwrap_or_default().trim().to_ascii_lowercase(),
+        sort_order: query
+            .sort_order
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+    }
+}
+
+async fn list_assets(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<AssetQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:read")?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let filter = asset_filter_from_query(&query);
+    if !filter.project_id.is_empty() {
+        ensure_project_access(&state, &authenticated.0, &filter.project_id).await?;
+    }
+    let (assets, total) = state
+        .db
+        .list_assets(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            page_size,
+            (page - 1) * page_size,
+            &filter,
+        )
+        .await?;
+    let total_pages = ((total + page_size - 1) / page_size).max(1);
+    Ok(Json(json!({
+        "assets": assets,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    })))
+}
+
+async fn asset_selection(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<AssetQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:read")?;
+    let filter = asset_filter_from_query(&query);
+    let (assets, total) = state
+        .db
+        .list_assets(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            10_000,
+            0,
+            &filter,
+        )
+        .await?;
+    Ok(Json(json!({ "assets": assets, "total": total })))
+}
+
+async fn import_assets(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<ImportAssetsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:write")?;
+    for asset in &payload.assets {
+        if !asset.project_id.trim().is_empty() {
+            ensure_project_access(&state, &authenticated.0, asset.project_id.trim()).await?;
+        }
+    }
+    let result = state
+        .db
+        .upsert_assets(
+            &authenticated.0.user.id,
+            payload.assets,
+            payload.source.as_deref().unwrap_or(""),
+            payload.source_query.as_deref().unwrap_or(""),
+        )
+        .await?;
+    Ok(Json(json!(result)))
+}
+
+async fn update_asset(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<Asset>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:write")?;
+    if !payload.project_id.trim().is_empty() {
+        ensure_project_access(&state, &authenticated.0, payload.project_id.trim()).await?;
+    }
+    let asset = state
+        .db
+        .update_asset(
+            &id,
+            payload,
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+        )
+        .await?
+        .ok_or_else(|| ApiError::NotFound("资产不存在或无权访问".into()))?;
+    Ok(Json(json!(asset)))
+}
+
+async fn delete_asset(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:delete")?;
+    if state
+        .db
+        .delete_assets(
+            std::slice::from_ref(&id),
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+        )
+        .await?
+        == 0
+    {
+        return Err(ApiError::NotFound("资产不存在或无权删除".into()));
+    }
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn batch_delete_assets(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<AssetIdsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:delete")?;
+    validate_bulk_ids(&payload.asset_ids)?;
+    let deleted = state
+        .db
+        .delete_assets(
+            &payload.asset_ids,
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+        )
+        .await?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn bulk_update_assets(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<BulkUpdateAssetsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:write")?;
+    validate_bulk_ids(&payload.asset_ids)?;
+    let updated = state
+        .db
+        .bulk_update_assets(
+            &payload.asset_ids,
+            &AssetBulkPatch {
+                status: payload.status,
+                responsible_person: payload.responsible_person,
+                department: payload.department,
+                business_system: payload.business_system,
+                environment: payload.environment,
+                criticality: payload.criticality,
+                add_tags: payload.add_tags,
+                remove_tags: payload.remove_tags,
+            },
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+        )
+        .await?;
+    Ok(Json(json!({ "updated": updated })))
+}
+
+async fn update_assets_project_binding(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<UpdateAssetsProjectRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:write")?;
+    validate_bulk_ids(&payload.asset_ids)?;
+    let project_id = payload.project_id.trim();
+    if !project_id.is_empty() {
+        if state.db.get_project(project_id).await?.is_none() {
+            return Err(ApiError::BadRequest("项目不存在".into()));
+        }
+        ensure_project_access(&state, &authenticated.0, project_id).await?;
+    }
+    let updated = state
+        .db
+        .set_assets_project(
+            &payload.asset_ids,
+            project_id,
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+        )
+        .await?;
+    Ok(Json(json!({ "updated": updated, "project_id": project_id })))
+}
+
+async fn asset_stats(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<AssetStatsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "asset:read")?;
+    let days = query.days.unwrap_or(30);
+    if !matches!(days, 7 | 30 | 90) {
+        return Err(ApiError::BadRequest(
+            "days 仅支持 7、30 或 90".into(),
+        ));
+    }
+    Ok(Json(
+        state
+            .db
+            .asset_stats(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                days,
+            )
+            .await?,
+    ))
+}
+
+fn validate_bulk_ids(ids: &[String]) -> Result<(), ApiError> {
+    if ids.is_empty() || ids.len() > 10_000 {
+        return Err(ApiError::BadRequest(
+            "asset_ids 数量必须在 1-10000 之间".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn vulnerability_filter_from_query(query: &VulnerabilityQuery) -> VulnerabilityFilter {
+    let archived = match query.archived.as_deref().map(str::trim) {
+        Some("all") => None,
+        Some("true") => Some(true),
+        _ => Some(false),
+    };
+    VulnerabilityFilter {
+        q: query
+            .q
+            .clone()
+            .or_else(|| query.search.clone())
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        project_id: query.project_id.clone().unwrap_or_default().trim().to_owned(),
+        conversation_id: query
+            .conversation_id
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        severity: query
+            .severity
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+        status: query
+            .status
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+        case_id: query.case_id.clone().unwrap_or_default().trim().to_owned(),
+        conversation_tag: query
+            .conversation_tag
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        task_tag: query
+            .task_tag
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        archived,
+        sort: query
+            .sort
+            .clone()
+            .unwrap_or_else(|| "latest".into())
+            .trim()
+            .to_ascii_lowercase(),
+    }
+}
+
+async fn list_vulnerabilities(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<VulnerabilityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:read")?;
+    let filter = vulnerability_filter_from_query(&query);
+    if !filter.project_id.is_empty() {
+        ensure_project_access(&state, &authenticated.0, &filter.project_id).await?;
+    }
+    if !filter.conversation_id.is_empty() {
+        ensure_conversation_access(&state, &authenticated.0, &filter.conversation_id).await?;
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = if query.page.is_some() {
+        (page - 1) * limit
+    } else {
+        query.offset.unwrap_or(0).max(0)
+    };
+    let actual_page = if query.page.is_some() {
+        page
+    } else {
+        offset / limit + 1
+    };
+    let (vulnerabilities, total) = state
+        .db
+        .list_vulnerabilities(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            limit,
+            offset,
+            &filter,
+        )
+        .await?;
+    let total_pages = ((total + limit - 1) / limit).max(1);
+    Ok(Json(json!({
+        "vulnerabilities": vulnerabilities,
+        "total": total,
+        "page": actual_page,
+        "page_size": limit,
+        "total_pages": total_pages,
+        "selection": "",
+    })))
+}
+
+async fn create_vulnerability(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<Vulnerability>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:write")?;
+    if !payload.project_id.trim().is_empty() {
+        if state.db.get_project(payload.project_id.trim()).await?.is_none() {
+            return Err(ApiError::BadRequest("项目不存在".into()));
+        }
+        ensure_project_access(&state, &authenticated.0, payload.project_id.trim()).await?;
+    }
+    if !payload.conversation_id.trim().is_empty() {
+        if state
+            .db
+            .get_conversation(payload.conversation_id.trim(), false)
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::BadRequest("会话不存在".into()));
+        }
+        ensure_conversation_access(
+            &state,
+            &authenticated.0,
+            payload.conversation_id.trim(),
+        )
+        .await?;
+    }
+    let vulnerability = state
+        .db
+        .create_vulnerability(&authenticated.0.user.id, payload)
+        .await?;
+    Ok(Json(json!(vulnerability)))
+}
+
+async fn get_vulnerability(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:read")?;
+    if !state
+        .db
+        .user_can_access_vulnerability(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            &id,
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound("漏洞不存在".into()));
+    }
+    let vulnerability = state
+        .db
+        .get_vulnerability(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("漏洞不存在".into()))?;
+    Ok(Json(json!(vulnerability)))
+}
+
+async fn update_vulnerability(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateVulnerabilityRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:write")?;
+    if !state
+        .db
+        .user_can_access_vulnerability(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            &id,
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound("漏洞不存在".into()));
+    }
+    if let Some(project_id) = payload.project_id.as_deref()
+        && !project_id.trim().is_empty()
+    {
+        ensure_project_access(&state, &authenticated.0, project_id.trim()).await?;
+    }
+    let vulnerability = state
+        .db
+        .update_vulnerability(
+            &id,
+            VulnerabilityUpdate {
+                project_id: payload.project_id,
+                conversation_tag: payload.conversation_tag,
+                task_tag: payload.task_tag,
+                title: payload.title,
+                description: payload.description,
+                severity: payload.severity,
+                status: payload.status,
+                r#type: payload.r#type,
+                target: payload.target,
+                preconditions: payload.preconditions,
+                reproduction_steps: payload.reproduction_steps,
+                evidence: payload.evidence,
+                impact: payload.impact,
+                recommendation: payload.recommendation,
+                retest_notes: payload.retest_notes,
+            },
+        )
+        .await?
+        .ok_or_else(|| ApiError::NotFound("漏洞不存在".into()))?;
+    Ok(Json(json!(vulnerability)))
+}
+
+async fn delete_vulnerability(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:delete")?;
+    if !state
+        .db
+        .user_can_access_vulnerability(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            &id,
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound("漏洞不存在".into()));
+    }
+    state.db.delete_vulnerability(&id).await?;
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn set_vulnerability_archived(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<ArchiveVulnerabilityRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:write")?;
+    if !state
+        .db
+        .user_can_access_vulnerability(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            &id,
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound("漏洞不存在".into()));
+    }
+    state
+        .db
+        .set_vulnerability_archived(&id, payload.archived)
+        .await?;
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn vulnerability_stats(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<VulnerabilityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:read")?;
+    let filter = vulnerability_filter_from_query(&query);
+    Ok(Json(
+        state
+            .db
+            .vulnerability_stats(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                &filter,
+            )
+            .await?,
+    ))
+}
+
+async fn vulnerability_filter_options(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<VulnerabilityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:read")?;
+    let archived = match query.archived.as_deref() {
+        Some("all") => None,
+        Some("true") => Some(true),
+        _ => Some(false),
+    };
+    Ok(Json(
+        state
+            .db
+            .vulnerability_filter_options(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                archived,
+            )
+            .await?,
+    ))
+}
+
+async fn batch_delete_vulnerabilities(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<VulnerabilityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:delete")?;
+    let filter = vulnerability_filter_from_query(&query);
+    let (items, _) = state
+        .db
+        .list_vulnerabilities(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            10_000,
+            0,
+            &filter,
+        )
+        .await?;
+    let mut deleted = 0_i64;
+    for item in items {
+        if state.db.delete_vulnerability(&item.id).await? {
+            deleted += 1;
+        }
+    }
+    Ok(Json(json!({
+        "message": if deleted == 0 {
+            "当前筛选条件下没有可删除的漏洞"
+        } else {
+            "批量删除成功"
+        },
+        "deleted": deleted,
+    })))
+}
+
 async fn list_conversations(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -1710,4 +2345,133 @@ struct CreateFactEdgeRequest {
     edge_type: String,
     #[serde(default)]
     confidence: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AssetQuery {
+    page: Option<i64>,
+    page_size: Option<i64>,
+    q: Option<String>,
+    status: Option<String>,
+    protocol: Option<String>,
+    project_id: Option<String>,
+    project_unassigned: Option<bool>,
+    source: Option<String>,
+    tag: Option<String>,
+    risk_level: Option<String>,
+    host: Option<String>,
+    ip: Option<String>,
+    domain: Option<String>,
+    port: Option<i64>,
+    sort_by: Option<String>,
+    sort_order: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AssetStatsQuery {
+    days: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportAssetsRequest {
+    #[serde(default)]
+    assets: Vec<Asset>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    source_query: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetIdsRequest {
+    #[serde(default)]
+    asset_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BulkUpdateAssetsRequest {
+    #[serde(default)]
+    asset_ids: Vec<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    responsible_person: Option<String>,
+    #[serde(default)]
+    department: Option<String>,
+    #[serde(default)]
+    business_system: Option<String>,
+    #[serde(default)]
+    environment: Option<String>,
+    #[serde(default)]
+    criticality: Option<String>,
+    #[serde(default)]
+    add_tags: Vec<String>,
+    #[serde(default)]
+    remove_tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateAssetsProjectRequest {
+    #[serde(default)]
+    asset_ids: Vec<String>,
+    #[serde(default)]
+    project_id: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct VulnerabilityQuery {
+    q: Option<String>,
+    search: Option<String>,
+    project_id: Option<String>,
+    conversation_id: Option<String>,
+    severity: Option<String>,
+    status: Option<String>,
+    case_id: Option<String>,
+    conversation_tag: Option<String>,
+    task_tag: Option<String>,
+    archived: Option<String>,
+    sort: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    page: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateVulnerabilityRequest {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    conversation_tag: Option<String>,
+    #[serde(default)]
+    task_tag: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    severity: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, rename = "type")]
+    r#type: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    preconditions: Option<String>,
+    #[serde(default)]
+    reproduction_steps: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
+    #[serde(default)]
+    impact: Option<String>,
+    #[serde(default)]
+    recommendation: Option<String>,
+    #[serde(default)]
+    retest_notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ArchiveVulnerabilityRequest {
+    #[serde(default)]
+    archived: bool,
 }
