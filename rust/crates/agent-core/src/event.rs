@@ -1,0 +1,62 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{Message, ToolCall, ToolResult, Usage};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    EndTurn,
+    ToolCalls,
+    MaxTurns,
+    Cancelled,
+    MaxTokens,
+    StopSequence,
+    Other(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunEvent {
+    RunStarted {
+        run_id: String,
+    },
+    TurnStarted {
+        turn: u32,
+    },
+    TextDelta {
+        turn: u32,
+        text: String,
+    },
+    ThinkingDelta {
+        turn: u32,
+        text: String,
+    },
+    ToolCallRequested {
+        call: ToolCall,
+    },
+    ToolExecutionStarted {
+        call_id: String,
+        execution_id: String,
+        name: String,
+    },
+    ToolExecutionFinished {
+        call_id: String,
+        result: ToolResult,
+    },
+    Usage {
+        usage: Usage,
+    },
+    TurnFinished {
+        turn: u32,
+        stop_reason: StopReason,
+    },
+    RunFinished {
+        response: String,
+        history: Vec<Message>,
+        usage: Usage,
+        stop_reason: StopReason,
+    },
+    RunFailed {
+        error: String,
+    },
+}

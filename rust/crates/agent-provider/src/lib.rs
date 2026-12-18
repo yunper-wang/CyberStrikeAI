@@ -1,0 +1,146 @@
+use agent_core::{Message, ModelSpec, StopReason, ToolSpec, Usage};
+use async_trait::async_trait;
+use futures_util::stream::{self, BoxStream};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("provider transport error: {0}")]
+    Transport(String),
+    #[error("provider protocol error: {0}")]
+    Protocol(String),
+    #[error("provider request cancelled")]
+    Cancelled,
+    #[error("provider does not support: {0}")]
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelRequest {
+    pub model: ModelSpec,
+    pub system_prompt: String,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments_delta: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModelStreamEvent {
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolCallDelta(ToolCallDelta),
+    Usage(Usage),
+    Finished {
+        stop_reason: StopReason,
+        usage: Option<Usage>,
+    },
+}
+
+pub type ModelStream = BoxStream<'static, Result<ModelStreamEvent, ProviderError>>;
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ProviderError>;
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct EchoProvider;
+
+#[async_trait]
+impl ModelProvider for EchoProvider {
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ProviderError> {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+
+        let text = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == agent_core::Role::User)
+            .map(Message::text)
+            .unwrap_or_default();
+
+        let events = vec![
+            Ok(ModelStreamEvent::TextDelta(text)),
+            Ok(ModelStreamEvent::Usage(Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                ..Usage::default()
+            })),
+            Ok(ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            }),
+        ];
+
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[cfg(feature = "testing")]
+pub mod testing {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    pub struct ScriptedProvider {
+        scripts: Arc<Mutex<VecDeque<Vec<ModelStreamEvent>>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedProvider {
+        pub fn new(scripts: Vec<Vec<ModelStreamEvent>>) -> Self {
+            Self {
+                scripts: Arc::new(Mutex::new(scripts.into())),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        pub fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedProvider {
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+            cancel: CancellationToken,
+        ) -> Result<ModelStream, ProviderError> {
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
+
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let events = self
+                .scripts
+                .lock()
+                .expect("scripted provider mutex poisoned")
+                .pop_front()
+                .ok_or_else(|| ProviderError::Protocol("scripted provider exhausted".into()))?;
+
+            let events = events.into_iter().map(Ok);
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+}

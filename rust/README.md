@@ -1,0 +1,44 @@
+# CyberStrikeAI Rust Agent Runtime
+
+这是 Rust 原生 Agent Runtime 的第一阶段骨架。Go 业务和现有 Pi Worker 暂不受影响。
+
+## 结构
+
+| crate | 职责 |
+| --- | --- |
+| `agent-core` | 消息、模型、工具、Run 请求、事件、错误 |
+| `agent-provider` | `ModelProvider` 抽象、统一流式事件、测试用协议脚本 Provider |
+| `agent-tools` | `ToolExecutor`、工具注册表和未知工具错误归一化 |
+| `agent-session` | `SessionStore` 抽象和内存实现 |
+| `agent-runtime` | 单次 Run 的状态机、工具循环、取消、steering 队列、会话串行化 |
+
+## 已实现
+
+- 统一 `RunRequest` / `RunEvent` / `RunOutcome`
+- `ModelProvider` 流式文本、推理、工具调用增量和 usage 事件
+- 工具调用参数增量拼接与 JSON 校验
+- 并发执行工具、按调用顺序回写结果
+- HITL 扩展点：`ToolExecutor` 由宿主实现，审批逻辑不进入 Runtime
+- 取消令牌、流式取消、工具取消、partial text 保留
+- 同一 `conversation_id` 串行，不同会话可并行
+- `SessionStore` 会话读写抽象
+- `run_id + call_id` 生成确定性 `execution_id`
+
+## 还没实现
+
+- 真实 DeepSeek / OpenAI / Anthropic Provider
+- 工具 HITL 审批协议和幂等执行回执
+- 上下文压缩、恢复点和会话事件日志
+- `tool_search`、`codemode`、图片输入
+- 多 Agent 委派和 Workflow
+- 与 Go 宿主的 HTTP / stdio 适配层
+
+## 验证
+
+```sh
+cd rust
+cargo test --workspace
+cargo run -p agent-runtime --example echo
+```
+
+当前默认使用 `EchoProvider` 和内存会话存储，不依赖网络和真实模型密钥。

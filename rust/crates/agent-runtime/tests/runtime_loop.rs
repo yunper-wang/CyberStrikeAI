@@ -1,0 +1,334 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_core::{
+    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext,
+    ToolResult, Usage,
+};
+use agent_provider::testing::ScriptedProvider;
+use agent_provider::{
+    ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError,
+    ToolCallDelta,
+};
+use agent_runtime::{AgentRuntime, RunHandle};
+use agent_session::{InMemorySessionStore, SessionStore};
+use agent_tools::{ToolError, ToolRegistry};
+use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+fn model() -> ModelSpec {
+    ModelSpec::new("scripted", "test")
+}
+
+async fn collect_events(mut events: mpsc::Receiver<RunEvent>) -> Vec<RunEvent> {
+    let mut collected = Vec::new();
+    while let Some(event) = events.recv().await {
+        let terminal = matches!(
+            event,
+            RunEvent::RunFinished { .. } | RunEvent::RunFailed { .. }
+        );
+        collected.push(event);
+        if terminal {
+            break;
+        }
+    }
+    collected
+}
+
+fn usage() -> Usage {
+    Usage {
+        input_tokens: 3,
+        output_tokens: 2,
+        ..Usage::default()
+    }
+}
+
+#[tokio::test]
+async fn direct_answer_finishes_without_tools() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ModelStreamEvent::TextDelta("hello".into()),
+        ModelStreamEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(usage()),
+        },
+    ]]));
+    let runtime = AgentRuntime::new(
+        provider.clone(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new("run-1", "conv-1", model(), "hi"));
+
+    let emitted = collect_events(events).await;
+    let outcome = join.await.expect("task panicked").expect("run failed");
+
+    assert_eq!(outcome.response, "hello");
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(outcome.usage.input_tokens, 3);
+    assert_eq!(outcome.usage.output_tokens, 2);
+    assert_eq!(outcome.turns, 1);
+    assert!(
+        emitted
+            .iter()
+            .any(|event| matches!(event, RunEvent::RunFinished { .. }))
+    );
+    assert_eq!(provider.calls(), 1);
+}
+
+#[tokio::test]
+async fn executes_tool_and_continues_to_final_answer() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("echo".into()),
+                arguments_delta: "{\"text\":".into(),
+            }),
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments_delta: "\"ping\"}".into(),
+            }),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::ToolCalls,
+                usage: None,
+            },
+        ],
+        vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+    ]));
+
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("echo", |call: ToolCall, _ctx: ToolContext| async move {
+        let text = call
+            .arguments
+            .get("text")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        Ok::<ToolResult, ToolError>(ToolResult::ok(text))
+    });
+
+    let runtime = AgentRuntime::new(
+        provider.clone(),
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    );
+
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new("run-2", "conv-2", model(), "use a tool"));
+
+    let emitted = collect_events(events).await;
+    let outcome = join.await.expect("task panicked").expect("run failed");
+
+    assert_eq!(outcome.response, "done");
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(outcome.turns, 2);
+    assert_eq!(provider.calls(), 2);
+    assert!(outcome.history.iter().any(|message| {
+        message.role == Role::Tool
+            && message.text() == "ping"
+            && message.is_error == Some(false)
+    }));
+    assert!(emitted.iter().any(|event| matches!(
+        event,
+        RunEvent::ToolExecutionFinished { result, .. } if result.content == "ping"
+    )));
+}
+
+#[tokio::test]
+async fn unknown_tool_becomes_model_visible_error() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call-missing".into()),
+                name: Some("missing".into()),
+                arguments_delta: "{}".into(),
+            }),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::ToolCalls,
+                usage: None,
+            },
+        ],
+        vec![
+            ModelStreamEvent::TextDelta("recovered".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+    ]));
+
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new("run-3", "conv-3", model(), "go"));
+
+    let _events = collect_events(events).await;
+    let outcome = join.await.expect("task panicked").expect("run failed");
+
+    assert_eq!(outcome.response, "recovered");
+    assert!(outcome.history.iter().any(|message| {
+        message.role == Role::Tool
+            && message.is_error == Some(true)
+            && message.text().contains("unknown tool: missing")
+    }));
+}
+
+#[tokio::test]
+async fn max_turns_stops_after_tool_batch() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+            index: 0,
+            id: Some("call-4".into()),
+            name: Some("echo".into()),
+            arguments_delta: "{}".into(),
+        }),
+        ModelStreamEvent::Finished {
+            stop_reason: StopReason::ToolCalls,
+            usage: None,
+        },
+    ]]));
+
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("echo", |_call: ToolCall, _ctx: ToolContext| async move {
+        Ok::<ToolResult, ToolError>(ToolResult::ok("tool result"))
+    });
+
+    let runtime = AgentRuntime::new(
+        provider.clone(),
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    );
+
+    let request = RunRequest::new("run-4", "conv-4", model(), "loop").with_max_turns(1);
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(request);
+
+    let _events = collect_events(events).await;
+    let outcome = join.await.expect("task panicked").expect("run failed");
+
+    assert_eq!(outcome.stop_reason, StopReason::MaxTurns);
+    assert_eq!(outcome.turns, 1);
+    assert_eq!(provider.calls(), 1);
+}
+
+#[tokio::test]
+async fn stream_without_finish_event_fails() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ModelStreamEvent::TextDelta("partial".into()),
+    ]]));
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new("run-5", "conv-5", model(), "hi"));
+
+    let emitted = collect_events(events).await;
+    let result = join.await.expect("task panicked");
+
+    assert!(result.is_err());
+    assert!(emitted.iter().any(|event| matches!(
+        event,
+        RunEvent::RunFailed { error } if error.contains("finish event")
+    )));
+}
+
+struct PendingProvider;
+
+#[async_trait]
+impl ModelProvider for PendingProvider {
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+        _cancel: CancellationToken,
+    ) -> Result<ModelStream, ProviderError> {
+        let head = stream::iter(vec![Ok(ModelStreamEvent::TextDelta("partial".into()))]);
+        let tail = stream::pending::<Result<ModelStreamEvent, ProviderError>>();
+        Ok(Box::pin(head.chain(tail)))
+    }
+}
+
+#[tokio::test]
+async fn cancellation_finishes_with_partial_response() {
+    let runtime = AgentRuntime::new(
+        Arc::new(PendingProvider),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+
+    let RunHandle {
+        mut events,
+        control,
+        join,
+    } = runtime.start(RunRequest::new("run-6", "conv-6", model(), "hi"));
+
+    let mut saw_text = false;
+    while let Some(event) = events.recv().await {
+        match event {
+            RunEvent::TextDelta { .. } => {
+                saw_text = true;
+                control.cancel();
+            }
+            RunEvent::RunFinished { .. } | RunEvent::RunFailed { .. } => break,
+            _ => {}
+        }
+    }
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), join)
+        .await
+        .expect("runtime did not stop after cancel")
+        .expect("task panicked")
+        .expect("run failed");
+
+    assert!(saw_text);
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    assert_eq!(outcome.response, "partial");
+}
+
+#[tokio::test]
+async fn memory_session_store_appends_history() {
+    let store = InMemorySessionStore::new();
+    let messages = vec![
+        agent_core::Message::user("one"),
+        agent_core::Message::user("two"),
+    ];
+    store.append("conv", &messages).await.expect("append");
+
+    let loaded = store.load("conv").await.expect("load");
+    assert_eq!(loaded, messages);
+}

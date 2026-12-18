@@ -1,0 +1,15 @@
+[package]
+name = "agent-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+agent-core = { path = "../agent-core" }
+async-trait.workspace = true
+futures-util.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true

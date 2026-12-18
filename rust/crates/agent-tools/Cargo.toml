@@ -1,0 +1,10 @@
+[package]
+name = "agent-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-core = { path = "../agent-core" }
+async-trait.workspace = true
+thiserror.workspace = true
