@@ -39,7 +39,7 @@ agent_runtime:
 
 Rust 模式下 Go 仍负责模型渠道配置、工具执行、HITL、沙箱和证据；Rust 进程只运行 Agent 循环，通过 stdio JSONL 把模型请求和工具回调转回 Go。模型凭据按每次 Run 传入 Rust，不写入 Rust 进程环境。`engine` 支持 `pi` 与 `rust`，默认 `pi`。
 
-Rust 引擎当前边界：只使用主模型渠道，尚未在 Rust 路径实现备用渠道切换与自动重试；`native_workflow` 的 Pi 会话文件恢复不适用，续跑依赖 Go 侧传入的对话历史；工具结果中的图片不会回传给模型。需要这些能力时请继续使用 `engine: pi`。
+Rust 引擎当前边界：模型协议支持 DeepSeek、OpenAI 兼容 Chat Completions 与 Anthropic Messages；只使用主模型渠道，尚未在 Rust 路径实现备用渠道切换与自动重试；`native_workflow` 的 Pi 会话文件恢复不适用，续跑依赖 Go 侧传入的对话历史；工具结果中的图片不会回传给模型。需要这些能力时请继续使用 `engine: pi`。
 
 源码安装拉取 Worker 修复后，请在该安装目录执行 `bash scripts/build-pi-runtime.sh` 再重启服务。如果设置了 `agent_runtime.worker_path`，请确认它指向新构建。保留原有会话文件：Worker 会在发送 OpenAI 兼容请求时整理被插话打断的工具批次。
 

@@ -37,7 +37,7 @@ agent_runtime:
 
 In Rust mode Go still owns model channel configuration, tool execution, HITL, sandboxing, and evidence; the Rust process only runs the agent loop and exchanges model requests and tool callbacks over stdio JSONL. Per-run model credentials are sent with the run request, not stored in the Rust process environment.
 
-Current Rust engine limits: only the primary model channel is used (fallback channels and automatic retries are not yet implemented in the Rust path); `native_workflow` Pi session-file resume does not apply, so continuation relies on the conversation history supplied by Go; images inside tool results are not forwarded back to the model. Keep `engine: pi` when those capabilities are required.
+Current Rust engine limits: model protocols cover DeepSeek, OpenAI-compatible Chat Completions, and Anthropic Messages; only the primary model channel is used (fallback channels and automatic retries are not yet implemented in the Rust path); `native_workflow` Pi session-file resume does not apply, so continuation relies on the conversation history supplied by Go; images inside tool results are not forwarded back to the model. Keep `engine: pi` when those capabilities are required.
 
 The model worker uses HTTP/1.1 and respects the service's `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment variables. Model redirects stay on the original origin to protect credentials.
 
