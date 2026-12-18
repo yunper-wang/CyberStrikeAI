@@ -15,14 +15,17 @@ struct TestApp {
 async fn test_app() -> TestApp {
     let temp = tempfile::tempdir().expect("tempdir");
     let database_path = temp.path().join("conversations.db").display().to_string();
+    let knowledge_path = temp.path().join("knowledge").display().to_string();
     let config_path = temp.path().join("config.yaml");
     let quoted_database = serde_json::to_string(&database_path).expect("quoted path");
+    let quoted_knowledge = serde_json::to_string(&knowledge_path).expect("quoted knowledge path");
     std::fs::write(
         &config_path,
         format!(
             "version: test\n\
              database:\n  path: {quoted_database}\n\
              ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"\"\n      base_url: \"\"\n      model: echo\n\
+             knowledge:\n  enabled: true\n  base_path: {quoted_knowledge}\n\
              unknown_legacy_module:\n  enabled: true\n"
         ),
     )
@@ -1685,4 +1688,206 @@ async fn batch_task_api_persists_queues_tasks_and_executes_runtime_jobs() {
         status == StatusCode::OK || status == StatusCode::CONFLICT,
         "{paused}"
     );
+}
+
+#[tokio::test]
+async fn knowledge_items_scan_search_update_and_delete() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/knowledge/items",
+        Some(&token),
+        Some(json!({
+            "category": "web",
+            "title": "SQL Injection Playbook",
+            "content": "SQL injection detection and exploitation notes for web applications."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let item_id = created["id"].as_str().expect("knowledge id").to_owned();
+    let file_path = std::path::PathBuf::from(created["filePath"].as_str().expect("file path"));
+    assert!(file_path.exists(), "{}", file_path.display());
+
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/knowledge/items/{item_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail["content"].as_str().unwrap().contains("exploitation"));
+
+    let (status, categories) = call(
+        &app,
+        Method::GET,
+        "/api/knowledge/categories",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{categories}");
+    assert_eq!(categories["categories"], json!(["web"]));
+
+    let (status, searched_items) = call(
+        &app,
+        Method::GET,
+        "/api/knowledge/items?search=injection&includeContent=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{searched_items}");
+    assert_eq!(searched_items["categories"][0]["items"][0]["id"], item_id);
+
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "Knowledge Search" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id").to_owned();
+
+    let (status, search) = call(
+        &app,
+        Method::POST,
+        "/api/knowledge/search",
+        Some(&token),
+        Some(json!({
+            "query": "SQL injection exploitation",
+            "riskType": "web",
+            "conversationId": conversation_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{search}");
+    assert!(!search["results"].as_array().unwrap().is_empty(), "{search}");
+
+    let (status, logs) = call(
+        &app,
+        Method::GET,
+        &format!("/api/knowledge/retrieval-logs?conversationId={conversation_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logs}");
+    assert_eq!(logs["logs"][0]["query"], "SQL injection exploitation");
+    let log_id = logs["logs"][0]["id"].as_str().expect("log id");
+    let (status, deleted_log) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/knowledge/retrieval-logs/{log_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted_log}");
+
+    let (status, indexed) = call(
+        &app,
+        Method::POST,
+        "/api/knowledge/index?mode=full",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{indexed}");
+    assert_eq!(indexed["indexed_items"], 1);
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/knowledge/stats",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["total_items"], 1);
+    assert_eq!(stats["enabled"], true);
+
+    let (status, status_body) = call(
+        &app,
+        Method::GET,
+        "/api/knowledge/index-status",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{status_body}");
+    assert_eq!(status_body["is_complete"], true);
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/knowledge/items/{item_id}"),
+        Some(&token),
+        Some(json!({
+            "category": "red-team",
+            "title": "SSRF Playbook",
+            "content": "Updated SSRF content."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["category"], "red-team");
+    assert!(!file_path.exists());
+    let updated_path = std::path::PathBuf::from(updated["filePath"].as_str().unwrap());
+    assert!(updated_path.exists());
+
+    let config = app
+        .state
+        .config_document
+        .read()
+        .expect("config lock")
+        .clone();
+    let base_path = csai_server::knowledge::knowledge_base_path(&config);
+    let external = base_path.join("misc").join("Triage Checklist.md");
+    std::fs::create_dir_all(external.parent().unwrap()).expect("knowledge category directory");
+    std::fs::write(&external, "Triage checklist for suspicious authentication alerts.")
+        .expect("external markdown");
+
+    let (status, scanned) = call(
+        &app,
+        Method::POST,
+        "/api/knowledge/scan",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{scanned}");
+    assert_eq!(scanned["items_to_index"], 1);
+    assert_eq!(scanned["indexed_items"], 1);
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/knowledge/stats",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["total_items"], 2);
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/knowledge/items/{item_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert!(!updated_path.exists());
+    assert!(external.exists());
 }

@@ -81,6 +81,31 @@ CREATE TABLE IF NOT EXISTS messages (
     updated_at DATETIME NOT NULL,
     reasoning_content TEXT
 );
+CREATE TABLE IF NOT EXISTS knowledge_base_items (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    content TEXT,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);
+CREATE TABLE IF NOT EXISTS knowledge_embeddings (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    chunk_text TEXT NOT NULL,
+    embedding TEXT NOT NULL,
+    sub_indexes TEXT NOT NULL DEFAULT '',
+    embedding_model TEXT NOT NULL DEFAULT '',
+    embedding_dim INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    FOREIGN KEY (item_id) REFERENCES knowledge_base_items(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_embeddings_item_id
+    ON knowledge_embeddings(item_id);
+CREATE INDEX IF NOT EXISTS idx_knowledge_items_category
+    ON knowledge_base_items(category);
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -173,11 +198,10 @@ impl Database {
             sqlx::raw_sql(APPLICATION_SCHEMA)
                 .execute(&self.pool)
                 .await?;
-        } else {
-            sqlx::raw_sql(CORE_COMPAT_SCHEMA)
-                .execute(&self.pool)
-                .await?;
         }
+        sqlx::raw_sql(CORE_COMPAT_SCHEMA)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

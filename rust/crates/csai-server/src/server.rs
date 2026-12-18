@@ -312,6 +312,36 @@ pub fn router(state: AppState) -> Router {
         .route("/api/audit/logs", get(list_audit_logs))
         .route("/api/audit/logs/export", get(export_audit_logs))
         .route("/api/audit/logs/{id}", get(get_audit_log))
+        .route(
+            "/api/knowledge/categories",
+            get(knowledge_categories),
+        )
+        .route(
+            "/api/knowledge/items",
+            get(knowledge_items).post(create_knowledge_item),
+        )
+        .route(
+            "/api/knowledge/items/{id}",
+            get(get_knowledge_item)
+                .put(update_knowledge_item)
+                .delete(delete_knowledge_item),
+        )
+        .route(
+            "/api/knowledge/index-status",
+            get(knowledge_index_status),
+        )
+        .route("/api/knowledge/index", post(start_knowledge_index))
+        .route("/api/knowledge/scan", post(scan_knowledge_base))
+        .route(
+            "/api/knowledge/retrieval-logs",
+            get(knowledge_retrieval_logs),
+        )
+        .route(
+            "/api/knowledge/retrieval-logs/{id}",
+            axum::routing::delete(delete_knowledge_retrieval_log),
+        )
+        .route("/api/knowledge/search", post(search_knowledge))
+        .route("/api/knowledge/stats", get(knowledge_stats))
         .route("/api/hitl/pending", get(list_hitl_pending))
         .route(
             "/api/hitl/logs",
@@ -2491,6 +2521,331 @@ async fn get_audit_log(
     Ok(Json(json!({ "log": log })))
 }
 
+fn knowledge_base_path(state: &AppState) -> Result<PathBuf, ApiError> {
+    let document = state
+        .config_document
+        .read()
+        .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
+    Ok(crate::knowledge::knowledge_base_path(&document))
+}
+
+async fn knowledge_categories(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:read")?;
+    let categories =
+        sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT category FROM knowledge_base_items ORDER BY category",
+        )
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
+    Ok(Json(json!({ "categories": categories, "enabled": true })))
+}
+
+async fn knowledge_items(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<KnowledgeItemsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:read")?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+    if let Some(search) = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        let items = crate::knowledge::search_knowledge_keyword(
+            &state.db,
+            search,
+            query.category.as_deref().unwrap_or("").trim(),
+        )
+        .await?;
+        let mut grouped: std::collections::BTreeMap<String, Vec<_>> =
+            std::collections::BTreeMap::new();
+        for item in items {
+            grouped
+                .entry(if item.category.is_empty() {
+                    "未分类".into()
+                } else {
+                    item.category.clone()
+                })
+                .or_default()
+                .push(item);
+        }
+        let categories = grouped
+            .into_iter()
+            .map(|(category, items)| {
+                json!({
+                    "category": category,
+                    "itemCount": items.len(),
+                    "items": items,
+                })
+            })
+            .collect::<Vec<_>>();
+        return Ok(Json(json!({
+            "categories": categories,
+            "total": categories.len(),
+            "search": search,
+            "is_search": true,
+            "enabled": true,
+        })));
+    }
+    let category = query.category.as_deref().unwrap_or("").trim();
+    let category_page = query.category_page.unwrap_or(true);
+    if category_page {
+        let (categories, total) = if category.is_empty() {
+            crate::knowledge::list_knowledge_categories(&state.db, limit, offset).await?
+        } else {
+            let items =
+                crate::knowledge::list_knowledge_items(&state.db, category, 0, 0, false).await?;
+            (
+                vec![json!({
+                    "category": category,
+                    "itemCount": items.len(),
+                    "items": items,
+                })],
+                1,
+            )
+        };
+        return Ok(Json(json!({
+            "categories": categories,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "enabled": true,
+        })));
+    }
+    let include_content = query.include_content.unwrap_or(false);
+    let items = crate::knowledge::list_knowledge_items(
+        &state.db,
+        category,
+        limit,
+        offset,
+        include_content,
+    )
+    .await?;
+    let total: i64 = if category.is_empty() {
+        sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_base_items")
+            .fetch_one(state.db.pool())
+            .await
+            .map_err(DatabaseError::from)?
+    } else {
+        sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_base_items WHERE category = ?")
+            .bind(category)
+            .fetch_one(state.db.pool())
+            .await
+            .map_err(DatabaseError::from)?
+    };
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "enabled": true,
+    })))
+}
+
+async fn get_knowledge_item(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:read")?;
+    let item = crate::knowledge::get_knowledge_item(&state.db, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("knowledge item not found".into()))?;
+    Ok(Json(json!(item)))
+}
+
+async fn create_knowledge_item(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<KnowledgeItemRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:write")?;
+    let base_path = knowledge_base_path(&state)?;
+    let item = crate::knowledge::create_knowledge_item(
+        &state.db,
+        &base_path,
+        &payload.category,
+        &payload.title,
+        &payload.content,
+    )
+    .await?;
+    crate::knowledge::index_knowledge_item(&state.db, &item.id).await?;
+    Ok(Json(json!(item)))
+}
+
+async fn update_knowledge_item(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<KnowledgeItemRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:write")?;
+    let base_path = knowledge_base_path(&state)?;
+    let item = crate::knowledge::update_knowledge_item(
+        &state.db,
+        &base_path,
+        &id,
+        &payload.category,
+        &payload.title,
+        &payload.content,
+    )
+    .await?;
+    crate::knowledge::index_knowledge_item(&state.db, &item.id).await?;
+    Ok(Json(json!(item)))
+}
+
+async fn delete_knowledge_item(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:delete")?;
+    let base_path = knowledge_base_path(&state)?;
+    if !crate::knowledge::delete_knowledge_item(&state.db, &base_path, &id).await? {
+        return Err(ApiError::NotFound("knowledge item not found".into()));
+    }
+    Ok(Json(json!({ "message": "删除成功" })))
+}
+
+async fn knowledge_index_status(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:read")?;
+    let mut status = crate::knowledge::knowledge_index_status(&state.db).await?;
+    status["enabled"] = json!(true);
+    Ok(Json(status))
+}
+
+async fn start_knowledge_index(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<KnowledgeIndexQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:write")?;
+    let mode = query.mode.unwrap_or_else(|| "missing".into());
+    let indexed = match mode.as_str() {
+        "missing" => crate::knowledge::index_missing_knowledge(&state.db).await?,
+        "full" => crate::knowledge::rebuild_knowledge_index(&state.db).await?,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "mode must be missing or full".into(),
+            ));
+        }
+    };
+    Ok(Json(json!({
+        "message": "知识库索引构建完成",
+        "mode": mode,
+        "indexed_items": indexed,
+    })))
+}
+
+async fn scan_knowledge_base(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:write")?;
+    let base_path = knowledge_base_path(&state)?;
+    let scanned = crate::knowledge::scan_knowledge_files(&state.db, &base_path).await?;
+    let indexed = crate::knowledge::index_missing_knowledge(&state.db).await?;
+    Ok(Json(json!({
+        "message": format!("扫描完成，更新 {scanned} 个知识项并补齐 {indexed} 个索引"),
+        "items_to_index": scanned,
+        "indexed_items": indexed,
+    })))
+}
+
+async fn knowledge_retrieval_logs(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<KnowledgeLogQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:read")?;
+    let logs = crate::knowledge::list_retrieval_logs(
+        &state.db,
+        query.conversation_id.as_deref().unwrap_or(""),
+        query.message_id.as_deref().unwrap_or(""),
+        query.limit.unwrap_or(50),
+    )
+    .await?;
+    Ok(Json(json!({ "logs": logs, "enabled": true })))
+}
+
+async fn delete_knowledge_retrieval_log(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:delete")?;
+    crate::knowledge::delete_retrieval_log(&state.db, &id).await?;
+    Ok(Json(json!({ "message": "删除成功" })))
+}
+
+async fn search_knowledge(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<KnowledgeSearchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:read")?;
+    if payload.query.trim().is_empty() {
+        return Err(ApiError::BadRequest("query is required".into()));
+    }
+    let mut results = crate::knowledge::search_knowledge_semantic(
+        &state.db,
+        payload.query.trim(),
+        payload.risk_type.as_deref().unwrap_or("").trim(),
+        payload.limit.unwrap_or(10),
+    )
+    .await?;
+    if results.is_empty() {
+        results = crate::knowledge::search_knowledge_keyword(
+            &state.db,
+            payload.query.trim(),
+            payload.risk_type.as_deref().unwrap_or("").trim(),
+        )
+        .await?
+        .into_iter()
+        .map(|item| json!({ "item": item, "similarity": 0.0, "score": 0.0 }))
+        .collect();
+    }
+    let item_ids = results
+        .iter()
+        .filter_map(|result| {
+            result
+                .get("itemId")
+                .or_else(|| result.get("item").and_then(|item| item.get("id")))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    crate::knowledge::record_retrieval_log(
+        &state.db,
+        payload.conversation_id.as_deref().unwrap_or(""),
+        payload.message_id.as_deref().unwrap_or(""),
+        payload.query.trim(),
+        payload.risk_type.as_deref().unwrap_or(""),
+        &item_ids,
+    )
+    .await?;
+    Ok(Json(json!({
+        "results": results,
+        "query": payload.query,
+        "enabled": true,
+    })))
+}
+
+async fn knowledge_stats(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "knowledge:read")?;
+    let mut stats = crate::knowledge::knowledge_stats(&state.db).await?;
+    stats["enabled"] = json!(true);
+    Ok(Json(stats))
+}
+
 fn hitl_filter_from_query(query: &HitlQuery) -> HitlFilter {
     HitlFilter {
         conversation_id: query.conversation_id.clone().unwrap_or_default(),
@@ -4648,4 +5003,49 @@ struct SetBatchScheduleEnabledRequest {
 struct BatchTaskMessageRequest {
     #[serde(default)]
     message: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct KnowledgeItemsQuery {
+    category: Option<String>,
+    search: Option<String>,
+    category_page: Option<bool>,
+    include_content: Option<bool>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct KnowledgeItemRequest {
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct KnowledgeIndexQuery {
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct KnowledgeLogQuery {
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct KnowledgeSearchRequest {
+    #[serde(default)]
+    query: String,
+    risk_type: Option<String>,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+    limit: Option<i64>,
 }

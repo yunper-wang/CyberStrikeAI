@@ -6,6 +6,7 @@ pub mod assets;
 pub mod config;
 pub mod db;
 pub mod hitl;
+pub mod knowledge;
 pub mod operations;
 pub mod projects;
 pub mod rbac;
