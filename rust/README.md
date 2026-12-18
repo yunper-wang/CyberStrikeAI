@@ -27,12 +27,12 @@
 - 工具审批超时：超时后自动拒绝且不执行工具，返回确定状态
 - 工具执行幂等：`ToolExecutionStore` 按 `execution_id` 复用完成结果，禁止自动重放未完成调用
 - `JsonlToolExecutionStore`：执行回执追加写入日志并 `fsync`，重启后恢复，自动修复截断尾行
-- 工具参数 JSON Schema 校验：执行前校验 `ToolSpec.parameters`，错误作为工具结果回给模型
-- 取消令牌、流式取消、工具取消、partial text 保留
+- 工具 JSON Schema 校验：执行前校验 `ToolSpec.parameters`，执行后校验 `ToolSpec.output_schema`，非法结果作为错误回执保存且不会重放
+- 取消令牌、流式取消、工具批次取消、partial text 保留；被中断的工具回执显式标记为 `uncertain`
 - 同一 `conversation_id` 串行，不同会话可并行
 - `SessionStore` 会话读写抽象
 - `JsonlSessionStore`：按会话落盘 JSONL，重启后可恢复历史
-- 上下文压缩：可插拔 `ContextCompactor`，内置 `SlidingWindowCompactor`，保留最近完整轮次并生成摘要
+- 上下文压缩：可插拔 `ContextCompactor`，提供模型驱动的 `ModelSummarizingCompactor` 和确定性 `SlidingWindowCompactor`，保留最近完整轮次并支持取消
 - `tool_search`：工具数量达到阈值后按关键词动态暴露工具，减少系统提示体积
 - `codemode`：一次调用顺序执行最多 20 个工具，并返回结构化结果数组
 - `SubagentTool`：隔离的子 Run、独立会话、递归深度限制与结果回传

@@ -11,7 +11,7 @@ use agent_provider::{
 };
 use agent_session::SessionStore;
 use agent_tools::{
-    validate_arguments, BeginExecution, NoApprovalPolicy, ToolApprovalPolicy,
+    validate_arguments, validate_output, BeginExecution, NoApprovalPolicy, ToolApprovalPolicy,
     ToolExecutionStore, ToolRegistry,
 };
 use futures_util::future::join_all;
@@ -220,7 +220,27 @@ impl AgentRuntime {
             self.emit(&events, RunEvent::TurnStarted { turn }).await?;
 
             let context_messages = if let Some(compactor) = &self.compactor {
-                let compacted = compactor.compact(&transcript).await?;
+                let compacted = {
+                    let future = compactor.compact(&transcript, cancel.clone());
+                    tokio::pin!(future);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        result = &mut future => Some(result?),
+                    }
+                };
+                let Some(compacted) = compacted else {
+                    return self
+                        .finish(
+                            &events,
+                            transcript,
+                            usage,
+                            StopReason::Cancelled,
+                            last_response,
+                            turn - 1,
+                        )
+                        .await;
+                };
                 if compacted.dropped_messages > 0 {
                     self.emit(
                         &events,
@@ -590,6 +610,14 @@ impl AgentRuntime {
                             if completed.execution_id.is_none() {
                                 completed.execution_id = Some(execution_id.clone());
                             }
+                            if matches!(&execution_kind, ExecutionKind::Direct)
+                                && let Some(spec) = request
+                                    .tools
+                                    .iter()
+                                    .find(|spec| spec.name == draft.call.name)
+                            {
+                                completed = validate_tool_output(spec, completed);
+                            }
                             reused[index] = true;
                             self.emit(
                                 &events,
@@ -636,12 +664,7 @@ impl AgentRuntime {
                         structured: None,
                         terminate: false,
                     });
-                    let message = Message::tool(
-                        draft.call.id.clone(),
-                        draft.call.name.clone(),
-                        result.content,
-                        result.is_error,
-                    );
+                    let message = tool_result_message(&draft.call, &result);
                     transcript.push(message.clone());
                     self.sessions
                         .append(
@@ -692,21 +715,55 @@ impl AgentRuntime {
                     }
                 }
             });
-            let executed_results = join_all(executions).await;
+            let executed_results = {
+                let batch = join_all(executions);
+                tokio::pin!(batch);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    results = &mut batch => Some(results),
+                }
+            };
 
-            for ((index, _, context, _), mut result) in
-                to_execute.into_iter().zip(executed_results)
-            {
-                if result.execution_id.is_none() {
-                    result.execution_id = Some(context.execution_id.clone());
+            if let Some(executed_results) = executed_results {
+                for ((index, call, context, kind), mut result) in
+                    to_execute.into_iter().zip(executed_results)
+                {
+                    if matches!(kind, ExecutionKind::Direct)
+                        && let Some(spec) = request.tools.iter().find(|spec| spec.name == call.name)
+                    {
+                        result = validate_tool_output(spec, result);
+                    }
+                    if result.execution_id.is_none() {
+                        result.execution_id = Some(context.execution_id.clone());
+                    }
+                    if let Some(store) = &self.execution_store {
+                        store
+                            .complete(&context.execution_id, &result)
+                            .await
+                            .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+                    }
+                    results[index] = Some(result);
                 }
-                if let Some(store) = &self.execution_store {
-                    store
-                        .complete(&context.execution_id, &result)
-                        .await
-                        .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+            } else {
+                for (index, _, context, _) in to_execute {
+                    if let Some(store) = &self.execution_store {
+                        store
+                            .mark_uncertain(&context.execution_id)
+                            .await
+                            .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+                    }
+                    results[index] = Some(ToolResult {
+                        content: format!(
+                            "tool execution outcome is uncertain for {}; verify before retrying",
+                            context.execution_id
+                        ),
+                        is_error: true,
+                        execution_id: Some(context.execution_id),
+                        structured: None,
+                        terminate: false,
+                    });
                 }
-                results[index] = Some(result);
             }
 
             if cancel.is_cancelled() {
@@ -718,12 +775,7 @@ impl AgentRuntime {
                         structured: None,
                         terminate: false,
                     });
-                    let message = Message::tool(
-                        draft.call.id.clone(),
-                        draft.call.name.clone(),
-                        result.content,
-                        result.is_error,
-                    );
+                    let message = tool_result_message(&draft.call, &result);
                     transcript.push(message.clone());
                     self.sessions
                         .append(
@@ -761,12 +813,7 @@ impl AgentRuntime {
                     .await?;
                 }
                 should_terminate |= result.terminate;
-                let message = Message::tool(
-                    draft.call.id.clone(),
-                    draft.call.name.clone(),
-                    result.content.clone(),
-                    result.is_error,
-                );
+                let message = tool_result_message(&draft.call, result);
                 transcript.push(message.clone());
                 self.sessions
                     .append(
@@ -986,6 +1033,49 @@ enum ExecutionKind {
     Codemode(Vec<CodemodeCall>),
 }
 
+fn tool_result_message(call: &ToolCall, result: &ToolResult) -> Message {
+    let content = if result.content.is_empty() {
+        result
+            .structured
+            .as_ref()
+            .map(serde_json::Value::to_string)
+            .unwrap_or_default()
+    } else {
+        result.content.clone()
+    };
+    Message::tool(
+        call.id.clone(),
+        call.name.clone(),
+        content,
+        result.is_error,
+    )
+}
+
+fn validate_tool_output(spec: &ToolSpec, mut result: ToolResult) -> ToolResult {
+    if result.is_error {
+        return result;
+    }
+    let Some(schema) = spec.output_schema.as_ref() else {
+        return result;
+    };
+    let output = result.structured.clone().or_else(|| {
+        serde_json::from_str::<serde_json::Value>(&result.content).ok()
+    });
+    let error = match output {
+        None => Some("expected structured output or JSON content".to_string()),
+        Some(output) => validate_output(schema, &output)
+            .err()
+            .map(|error| error.to_string()),
+    };
+    if let Some(error) = error {
+        result.content = format!("invalid tool output: {error}");
+        result.is_error = true;
+        result.structured = None;
+        result.terminate = false;
+    }
+    result
+}
+
 async fn execute_codemode(
     tools: Arc<ToolRegistry>,
     available_tools: Vec<ToolSpec>,
@@ -1033,6 +1123,7 @@ async fn execute_codemode(
                                 },
                             )
                             .await;
+                        let result = validate_tool_output(spec, result);
                         serde_json::json!({
                             "tool": call.tool,
                             "is_error": result.is_error,

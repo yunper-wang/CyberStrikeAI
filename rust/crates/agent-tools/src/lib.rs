@@ -160,6 +160,8 @@ pub enum ToolValidationError {
     InvalidSchema(String),
     #[error("tool arguments do not match schema: {0}")]
     InvalidArguments(String),
+    #[error("tool output does not match schema: {0}")]
+    InvalidOutput(String),
 }
 
 pub fn validate_arguments(
@@ -184,6 +186,29 @@ pub fn validate_arguments(
         messages.push("schema validation failed".to_string());
     }
     Err(ToolValidationError::InvalidArguments(messages.join("; ")))
+}
+
+pub fn validate_output(
+    schema: &serde_json::Value,
+    output: &serde_json::Value,
+) -> Result<(), ToolValidationError> {
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|error| ToolValidationError::InvalidSchema(error.to_string()))?;
+    if validator.is_valid(output) {
+        return Ok(());
+    }
+
+    let mut messages = Vec::new();
+    for error in validator.iter_errors(output).take(5) {
+        let message = format!("{} at {}", error, error.instance_path());
+        if !messages.contains(&message) {
+            messages.push(message);
+        }
+    }
+    if messages.is_empty() {
+        messages.push("schema validation failed".to_string());
+    }
+    Err(ToolValidationError::InvalidOutput(messages.join("; ")))
 }
 
 struct FnExecutor<F>(F);
@@ -295,5 +320,20 @@ mod tests {
         assert!(message.contains("string"));
         let lower = message.to_lowercase();
         assert!(lower.contains("additional") || lower.contains("extra"));
+    }
+
+    #[test]
+    fn validates_structured_tool_output_against_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "count": { "type": "integer", "minimum": 0 } },
+            "required": ["count"],
+            "additionalProperties": false
+        });
+        assert!(validate_output(&schema, &json!({ "count": 2 })).is_ok());
+        let error = validate_output(&schema, &json!({ "count": -1 }))
+            .expect_err("must reject invalid output");
+        assert!(error.to_string().contains("output"));
+        assert!(error.to_string().contains("minimum"));
     }
 }

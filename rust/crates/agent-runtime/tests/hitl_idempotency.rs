@@ -10,7 +10,8 @@ use agent_provider::{ModelStreamEvent, ToolCallDelta};
 use agent_runtime::{AgentRuntime, RunHandle};
 use agent_session::InMemorySessionStore;
 use agent_tools::{
-    InMemoryToolExecutionStore, RequireAllTools, ToolError, ToolExecutionStore, ToolRegistry,
+    BeginExecution, InMemoryToolExecutionStore, RequireAllTools, ToolError,
+    ToolExecutionStore, ToolRegistry,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -423,4 +424,61 @@ async fn approval_timeout_denies_tool_without_executing_it() {
             && message.is_error == Some(true)
             && message.text().contains("timed out")
     }));
+}
+
+#[tokio::test]
+async fn cancellation_stops_a_hung_tool_and_marks_its_receipt_uncertain() {
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("slow", |_call: ToolCall, _ctx: ToolContext| async move {
+        std::future::pending::<Result<ToolResult, ToolError>>().await
+    });
+    let store = Arc::new(InMemoryToolExecutionStore::new());
+    let provider = ScriptedProvider::new(vec![tool_call_script("call-slow", "slow", "{}")]);
+    let runtime = AgentRuntime::new(
+        Arc::new(provider),
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    )
+    .with_execution_store(store.clone());
+    let RunHandle {
+        mut events,
+        control,
+        join,
+    } = runtime.start(RunRequest::new(
+        "run-cancel-tool",
+        "conv-cancel-tool",
+        model(),
+        "go",
+    ));
+
+    timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            match event {
+                RunEvent::ToolExecutionStarted { .. } => control.cancel(),
+                RunEvent::RunFinished { .. } | RunEvent::RunFailed { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("runtime did not stop while tool was pending");
+
+    let outcome = timeout(Duration::from_secs(2), join)
+        .await
+        .expect("runtime task did not finish")
+        .expect("task panicked")
+        .expect("run failed");
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    assert!(outcome.history.iter().any(|message| {
+        message.role == Role::Tool
+            && message.is_error == Some(true)
+            && message.text().contains("uncertain")
+    }));
+    assert_eq!(
+        store
+            .begin("run-cancel-tool:call-slow")
+            .await
+            .expect("receipt lookup"),
+        BeginExecution::Uncertain
+    );
 }

@@ -182,3 +182,49 @@ async fn codemode_runs_calls_in_order_and_returns_structured_results() {
         .iter()
         .any(|tool| tool.name == "codemode"));
 }
+
+#[tokio::test]
+async fn codemode_applies_output_schema_to_inner_tool_results() {
+    let provider = Arc::new(RecordingScriptedProvider::new(vec![
+        tool_call(
+            "cm-output",
+            "codemode",
+            json!({ "calls": [{ "tool": "echo", "arguments": { "text": "bad" } }] }),
+        ),
+        final_answer("done"),
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("echo", |_call: ToolCall, _ctx: ToolContext| async move {
+        Ok::<ToolResult, ToolError>(ToolResult::ok("not an object"))
+    });
+    let mut spec = tool_spec("echo", "Echo text");
+    spec.output_schema = Some(json!({
+        "type": "object",
+        "properties": { "count": { "type": "integer" } },
+        "required": ["count"]
+    }));
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let request = RunRequest::new("run-cm-output", "conv-cm-output", model(), "go")
+        .with_tools(vec![spec])
+        .with_codemode(true);
+    let handle = runtime.start(request);
+    let _control = handle.control;
+    collect_events(handle.events).await;
+    let outcome = handle.join.await.expect("join").expect("run");
+
+    let tool_result = outcome
+        .history
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .expect("tool result");
+    let payload: Value = serde_json::from_str(&tool_result.text()).expect("JSON result");
+    assert_eq!(payload["results"][0]["is_error"], true);
+    assert!(payload["results"][0]["content"]
+        .as_str()
+        .expect("content")
+        .contains("invalid tool output"));
+}

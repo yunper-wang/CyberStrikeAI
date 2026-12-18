@@ -15,7 +15,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use runtime::AgentRuntime;
-pub use context::{CompactionResult, ContextCompactor, SlidingWindowCompactor};
+pub use context::{
+    CompactionResult, ContextCompactor, ModelSummarizingCompactor, SlidingWindowCompactor,
+};
 pub use subagent::{SUBAGENT_TOOL_NAME, SubagentTool, subagent_tool_spec};
 pub use virtual_tools::{
     CODEMODE_NAME, CodemodeCall, TOOL_SEARCH_NAME, codemode_spec, parse_codemode_calls,
