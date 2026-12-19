@@ -3226,3 +3226,138 @@ async fn fofa_parse_and_proxy_search_use_configured_provider() {
     assert_eq!(searched["results"][0]["port"], "443");
     server.abort();
 }
+
+#[tokio::test]
+async fn workflow_package_exports_inspects_and_imports_idempotently() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let workflow = json!({
+        "id": "package-roundtrip",
+        "name": "Package roundtrip",
+        "description": "Portable workflow",
+        "enabled": true,
+        "graph": {
+            "nodes": [
+                { "id": "start", "type": "start", "label": "Start" },
+                {
+                    "id": "output",
+                    "type": "output",
+                    "label": "Output",
+                    "config": { "output_key": "summary", "static_value": "done" }
+                }
+            ],
+            "edges": [
+                { "id": "edge-1", "source": "start", "target": "output" }
+            ]
+        }
+    });
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/workflows",
+        Some(&token),
+        Some(workflow),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/workflows/package-roundtrip/package")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+    assert!(response.headers().contains_key("x-workflow-package-sha256"));
+    let archive = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        "/api/workflows/package-roundtrip",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    let boundary = "----cyberstrike-workflow-package";
+    let mut multipart = Vec::new();
+    multipart.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"workflow.csapkg.zip\"\r\nContent-Type: application/zip\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart.extend_from_slice(&archive);
+    multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/workflow-package-inspections")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(multipart))
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let inspected: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inspected["inspection"]["workflow"]["source_id"], "package-roundtrip");
+    assert_eq!(inspected["inspection"]["conflict"]["state"], "none");
+    let inspection_id = inspected["inspection"]["id"]
+        .as_str()
+        .expect("inspection id");
+
+    let idempotency_key = uuid::Uuid::new_v4().to_string();
+    let (status, _, imported) = call_with_headers(
+        &app,
+        Method::POST,
+        "/api/workflow-package-imports",
+        &token,
+        Some(json!({
+            "inspection_id": inspection_id,
+            "resolution": { "action": "create" }
+        })),
+        &[("Idempotency-Key", idempotency_key.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    assert_eq!(imported["import"]["result"], "created");
+    assert_eq!(imported["import"]["target_workflow_id"], "package-roundtrip");
+
+    let (status, _, replayed) = call_with_headers(
+        &app,
+        Method::POST,
+        "/api/workflow-package-imports",
+        &token,
+        Some(json!({
+            "inspection_id": inspection_id,
+            "resolution": { "action": "create" }
+        })),
+        &[("Idempotency-Key", idempotency_key.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["import"]["id"], imported["import"]["id"]);
+
+    let (status, restored) = call(
+        &app,
+        Method::GET,
+        "/api/workflows/package-roundtrip",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["workflow"]["name"], "Package roundtrip");
+}

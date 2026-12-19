@@ -348,6 +348,27 @@ pub fn router(state: AppState) -> Router {
             post(crate::workflows::resume_workflow_run),
         )
         .route(
+            "/api/workflows/{id}/package",
+            get(crate::workflow_packages::export_package),
+        )
+        .route(
+            "/api/workflow-package-inspections",
+            post(crate::workflow_packages::inspect_package)
+                .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route(
+            "/api/workflow-package-inspections/{inspection_id}",
+            get(crate::workflow_packages::get_inspection),
+        )
+        .route(
+            "/api/workflow-package-imports",
+            post(crate::workflow_packages::apply_import),
+        )
+        .route(
+            "/api/workflow-package-imports/{import_id}",
+            get(crate::workflow_packages::get_import),
+        )
+        .route(
             "/api/workflows/{id}",
             get(crate::workflows::get_workflow)
                 .put(crate::workflows::update_workflow)

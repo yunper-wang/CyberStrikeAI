@@ -109,7 +109,7 @@ fn graph_parts(graph: &Value) -> Result<(Vec<Value>, Vec<Value>), ApiError> {
     Ok((nodes, edges))
 }
 
-fn validate_graph(graph: &Value) -> Result<(), ApiError> {
+pub(crate) fn validate_graph(graph: &Value) -> Result<(), ApiError> {
     if !graph.is_object() {
         return Err(ApiError::BadRequest("工作流图必须是 JSON 对象".into()));
     }
