@@ -13,6 +13,8 @@
 
 CyberStrikeAI 是基于 **Go + Pi** 构建的开源网络安全智能体工作台（Go 后端 + React / Semi Design 前端），统一承载交互式安全对话、目标驱动的**深度测评**与清单驱动的**批量任务**，由智能体编排调用安全工具并沉淀结构化执行证据。
 
+> 仓库同时在 [`rust/`](rust/README.md) 提供 Rust 原生 Agent Runtime 与 `csai-server` 后端迁移实现。Go 仍作为默认兼容路径；Rust 服务已覆盖主 HTTP API 与原生 Runtime，具体迁移边界见 Rust README。
+
 > 本仓库（[Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI)）Fork 自原开源仓库 [AIPentest/CyberStrikeAI](https://github.com/AIPentest/CyberStrikeAI)，完整保留原始提交历史、版权声明与 [Apache-2.0 许可证](LICENSE)。在原官方项目转向闭源后，本仓库由原官方核心维护者 **[Sycun](https://github.com/Sycun)** 作为独立开源分支继续维护与演进。
 
 [核心特性](#highlights) · [界面预览](#screenshots) · [快速上手](#quick-start) · [任务与测评模式](#delegation) · [主要能力](#capabilities) · [架构](#architecture) · [文档](#documentation) · [反馈与贡献](#contributing)

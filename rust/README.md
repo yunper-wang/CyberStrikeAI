@@ -1,6 +1,6 @@
 # CyberStrikeAI Rust Runtime 与后端迁移
 
-这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，正在替代 Go 服务中的核心 HTTP 能力；Go 实现继续作为未迁移业务模块和兼容回滚路径保留。
+这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，已覆盖 Go 主路由表中的全部 HTTP API，并提供 C2、WebShell、机器人、凭据加密、终端和系统更新等产品接口；Go 实现继续作为 Plugin Hub 运行时、静态前端和兼容回滚路径保留。
 
 ## 结构
 
@@ -102,12 +102,19 @@ cargo run -p csai-server -- --config config.yaml
 - HITL：会话级审批配置、全局默认模式/审批方/超时、免审批工具白名单、审计 Agent 提示词、待审批列表、决策/忽略与审计日志
 - 批量任务：队列与子任务持久化 CRUD、批量元数据/调度配置、按并发度调用 Rust Runtime 执行、暂停/重跑/单任务执行
 - 旧 Agent 入口兼容：`/api/agent`、`/api/eino-agent` 及 `runs` 提交/状态查询复用 Rust Runtime
+- 流式 Agent 接口：`/api/agent/stream`、`/api/eino-agent/stream`、`/api/multi-agent/stream` 返回真实 SSE，覆盖文本增量、工具调用、工具结果、HITL、最终响应、错误和完成事件
 - 资源隔离：非全局用户只能访问自己创建或通过 `rbac_resource_assignments` 获得授权的对话与项目
 - Rust Runtime 同步执行：`POST /api/runtime/chat`
 - Rust Runtime 异步执行：`POST /api/runtime/runs`，返回 `202` 与 `runId`
 - 事件重放与实时输出：`GET /api/runtime/runs/{run_id}/events`，返回 `application/x-ndjson`，先重放历史事件再持续推送，最终输出 `completed` / `failed` / `timed_out`
 - Run 控制：`POST /api/runtime/runs/{run_id}/control`，支持 `cancel`、`steer`、`approve`、`deny`
 - 工具发现：`GET /api/runtime/tools`
+- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon` 会在配置地址真实监听并支持 token 鉴权、任务领取、结果回传和优雅停止，token 仅以 SHA-256 摘要落库
+- WebShell：连接 CRUD、连接测试、执行历史、命令执行、文件读写，支持 UTF-8、GBK、GB18030 与 base64 输出解码
+- 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口
+- 项目凭据：AES-256-GCM 加密存储、随机 96-bit nonce、版本化密文格式、脱敏视图和撤销
+- 终端与 MCP：终端执行、SSE 输出、WebSocket 会话，以及 `/api/mcp` 兼容入口
+- 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、回滚、来源配置和任务记录
 - 健康检查：`GET /health`、`GET /healthz`
 
 Runtime 直接持有 Rust `agent-builtin-tools` 注册表，不再依赖 Go 工具回调。默认工具为 `read_file`、`write_file`、`list_files`、`grep`，全部限制在 `agent.workspace_root_dir` 内并阻止路径穿越与符号链接逃逸：
@@ -125,9 +132,18 @@ agent:
 
 模型渠道沿用现有配置：`ai.channels` + `ai.default_channel` 优先，其次是 `openai`，都没有配置时使用 `echo`。API Key 只在服务端读取，不接受浏览器在请求中传入。
 
-### 迁移边界
+### 迁移状态与边界
 
-当前 Rust 主服务覆盖认证、RBAC、资源隔离、对话数据层、项目/资产/漏洞、HITL、批量任务、知识库、文件工作区、配置目录、通知中心、外部 MCP、攻击链、系统配置、审计监控和原生 Agent 执行主链路。Go 中尚未迁移到 Rust 的能力包括 Workflow 真实执行、插件、深度测评、ASM、C2、WebShell、机器人、报告、备份恢复和更新系统；React 前端继续作为独立客户端。API、SSE/WS、SQLite 写入格式和长时故障恢复仍需按模块做兼容验收后切换，不能仅凭服务可启动就删除 Go 路径。
+`csai-server` 已覆盖认证、RBAC、资源隔离、对话、项目/资产/漏洞、工作流、深度测评、ASM、C2、WebShell、机器人、深度测评报告接口、知识库、文件工作区、配置目录、通知、MCP、攻击链、终端、系统更新、审计监控和原生 Agent 执行主链路。对 `internal/app/app.go` 主路由表做静态对比后，381 条 Go 路由均有对应 Rust 路由；`/api-docs` 是前端页面跳转，仍由前端托管。
+
+以下能力保留明确的产品边界，不与主路由表混淆：
+
+- Plugin Hub 通过独立的 `PluginHandler.Register` 挂载 `/api/plugins/*`，涉及插件仓库检查、制品安装、进程租约、Web proxy、模型网关和容器隔离，仍由 Go Plugin Hub 提供；Rust 主服务未声称兼容这组接口。
+- C2 监听器管理 API 和 HTTP Beacon 已落地；`tcp_reverse`、`https_beacon`、`websocket` 监听器当前会返回明确的不可启动错误，不能视为完整传输实现。
+- C2 payload build 当前生成 bootstrap 文本制品；二进制编译、上传下载和高级 beacon 协议仍属于后续独立安全能力。
+- 系统更新可执行 Git 检查、快进和回滚，但进程重启交由部署侧 supervisor；静态前端仍由现有 Go/前端资源层提供。
+
+因此，当前适合以 Rust 服务承担 API 与 Agent 主链路，同时保留 Go 作为 Plugin Hub 和回滚路径；在上述边界闭合前，不应删除 Go 实现。
 
 ## 宿主协议
 
