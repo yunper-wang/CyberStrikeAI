@@ -81,6 +81,14 @@ pub struct RunRequest {
     #[serde(default)]
     pub codemode: bool,
     #[serde(default)]
+    pub step_wrapup: bool,
+    #[serde(default)]
+    pub approval_all_tools: bool,
+    #[serde(default)]
+    pub approval_required_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout_ms: Option<u64>,
+    #[serde(default)]
     pub generate_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<String>,
@@ -123,6 +131,10 @@ impl RunRequest {
             tool_search_min_tools: default_tool_search_min_tools(),
             always_visible_tools: Vec::new(),
             codemode: false,
+            step_wrapup: false,
+            approval_all_tools: false,
+            approval_required_tools: Vec::new(),
+            approval_timeout_ms: None,
             generate_only: false,
             session_dir: None,
             native_workflow: None,
@@ -161,6 +173,26 @@ impl RunRequest {
 
     pub fn with_codemode(mut self, enabled: bool) -> Self {
         self.codemode = enabled;
+        self
+    }
+
+    pub fn with_step_wrapup(mut self, enabled: bool) -> Self {
+        self.step_wrapup = enabled;
+        self
+    }
+
+    pub fn with_approval_requirement(
+        mut self,
+        all_tools: bool,
+        required_tools: Vec<String>,
+    ) -> Self {
+        self.approval_all_tools = all_tools;
+        self.approval_required_tools = required_tools;
+        self
+    }
+
+    pub fn with_approval_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.approval_timeout_ms = timeout_ms;
         self
     }
 

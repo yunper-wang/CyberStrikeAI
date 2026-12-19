@@ -21,7 +21,7 @@ CyberStrikeAI is an open-source cybersecurity agent workbench with a **Rust-nati
 
 ## Key highlights
 
-- **Rust-native agent runtime**: Built-in session persistence, automatic context compaction, live mid-run steering (**Interrupt & continue**), configurable reasoning effort, YAML tool recipes, and Run-level persistence and recovery.
+- **Rust-native agent runtime**: Built-in session persistence, automatic context compaction, live mid-run steering (**Interrupt & continue**), configurable reasoning effort, YAML tool recipes, and Run-level persistence and recovery, plus persistent tool evidence, independent reviewer acceptance-gated missions, repair rounds, and checkpoints.
 - **Goal-driven Deep Assessments workbench**: Long-running autonomous assessments backed by a shared project **Attack-Surface Graph**, hot/cold archived **Exploration Graph**, prioritized **Intent Queue**, and receipt-backed **Facts & Acceptance Evidence Matrix**.
 - **React 19 + Semi Design workbench**: Modern single-page interface featuring unified detail drawers, project-grouped conversations, compact model/role pickers, domain/host/task vulnerability views, and **one-click vulnerability retesting**.
 - **Multi-gateway compatibility & adaptive context**: Supports custom per-channel auth headers (same-origin guarded for third-party gateways), automatic runtime context-window probing, `local_auto` profiles for local inference servers (oMLX, Ollama, etc.), DeepSeek economy profiles, and dedicated HITL review model testing.

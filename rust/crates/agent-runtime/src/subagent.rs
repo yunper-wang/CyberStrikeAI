@@ -7,7 +7,7 @@ use agent_tools::{ToolError, ToolExecutor};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::{AgentRuntime, RunHandle};
+use crate::{AgentRuntime, RunHandle, ScopedTaskSpec};
 
 pub const SUBAGENT_TOOL_NAME: &str = "subagent";
 
@@ -22,10 +22,42 @@ pub fn subagent_tool_spec() -> ToolSpec {
                 "prompt": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Complete, self-contained instructions for the child agent."
+                    "description": "Backward-compatible free-form instructions for the child agent."
+                },
+                "objective": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Focused outcome the child must achieve."
+                },
+                "scope": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "array", "items": { "type": "string" } }
+                    ],
+                    "description": "Targets, boundaries, and exclusions for the child."
+                },
+                "inputs": {
+                    "description": "Structured inputs required to complete the task."
+                },
+                "expected_outputs": {
+                    "type": "array",
+                    "description": "Concrete deliverables the child must return."
+                },
+                "parent_artifacts": {
+                    "type": "array",
+                    "description": "Artifact references the child may use as evidence."
+                },
+                "engagement_id": { "type": "string" },
+                "parent_agent": { "type": "string" },
+                "constraints": {
+                    "type": "array",
+                    "items": { "type": "string" }
                 }
             },
-            "required": ["prompt"],
+            "anyOf": [
+                { "required": ["prompt"] },
+                { "required": ["objective"] }
+            ],
             "additionalProperties": false
         }),
         output_schema: None,
@@ -81,12 +113,31 @@ impl ToolExecutor for SubagentTool {
         call: ToolCall,
         context: ToolContext,
     ) -> Result<ToolResult, ToolError> {
-        let prompt = call
+        let task_spec = ScopedTaskSpec::from_arguments(&call.arguments)
+            .map_err(ToolError::Execution)?;
+        let structured_objective = call
             .arguments
-            .get("prompt")
+            .get("objective")
             .and_then(Value::as_str)
-            .filter(|prompt| !prompt.trim().is_empty())
-            .ok_or_else(|| ToolError::Execution("prompt must be a non-empty string".into()))?;
+            .is_some_and(|objective| !objective.trim().is_empty());
+        let prompt = if structured_objective {
+            task_spec
+                .as_ref()
+                .expect("objective creates a scoped task spec")
+                .render()
+        } else {
+            call.arguments
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|prompt| !prompt.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ToolError::Execution(
+                        "subagent requires a non-empty prompt or objective".into(),
+                    )
+                })?
+        };
         let current_depth = context.run_id.matches(":sub:").count() + 1;
         if current_depth > self.max_depth {
             return Err(ToolError::Execution(format!(
@@ -103,7 +154,7 @@ impl ToolExecutor for SubagentTool {
             child_run_id.clone(),
             child_conversation_id,
             self.model.clone(),
-            prompt,
+            prompt.clone(),
         )
         .with_system_prompt(self.system_prompt.clone())
         .with_tools(self.tools.clone())
@@ -117,7 +168,8 @@ impl ToolExecutor for SubagentTool {
             "response": outcome.response,
             "turns": outcome.turns,
             "stop_reason": outcome.stop_reason,
-            "usage": outcome.usage
+            "usage": outcome.usage,
+            "task_spec": task_spec
         });
         Ok(ToolResult {
             content: outcome.response,

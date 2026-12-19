@@ -58,6 +58,13 @@ pub enum RunEvent {
         call_id: String,
         result: ToolResult,
     },
+    EvidenceRecorded {
+        evidence_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
+        tool_name: String,
+        is_error: bool,
+    },
     Usage {
         usage: Usage,
     },
@@ -84,6 +91,9 @@ pub enum RunEvent {
     },
     SegmentWrapupStart {
         max_turns: u32,
+    },
+    StepBudgetWarning {
+        remaining_turns: u32,
     },
     ContextCompacted {
         original_messages: usize,

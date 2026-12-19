@@ -6,13 +6,18 @@ use std::time::Duration;
 
 use agent_core::{
     ContentPart, Message as AgentMessage, ModelSpec, RunEvent, RunRequest, StopReason, ToolSpec,
-    Usage,
+    ToolCall, Usage,
 };
 use agent_builtin_tools::BuiltinToolset;
 use agent_provider::RoutingProvider;
-use agent_runtime::{RunControl, RunHandle};
+use agent_runtime::{
+    AcceptanceCriterion, EvidenceRecord, EvidenceStore, JsonlEvidenceStore, JsonlMissionStore,
+    Mission, MissionCheckpoint, MissionResult, MissionSpec, MissionStore, RunControl, RunHandle,
+    SlidingWindowCompactor, ToolOutputPolicy,
+};
 use agent_session::InMemorySessionStore;
 use agent_tool_recipes::{RecipeExecutor, load_recipes};
+use agent_tools::JsonlToolExecutionStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -29,6 +34,8 @@ pub struct RuntimeService {
     tools: Vec<ToolSpec>,
     timeout: Option<Duration>,
     max_turns: u32,
+    evidence_store: Arc<JsonlEvidenceStore>,
+    mission_store: Arc<JsonlMissionStore>,
     db: Database,
     runs: Arc<Mutex<RunRegistry>>,
     admission: Arc<tokio::sync::Mutex<()>>,
@@ -40,6 +47,32 @@ pub struct ChatRequest {
     pub conversation_id: Option<String>,
     pub message: String,
     pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    pub objective: String,
+    pub criteria: Vec<MissionCriterionInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_repair_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_review_attempts: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MissionCriterionInput {
+    Text(String),
+    Detailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        description: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,6 +247,8 @@ impl RunRegistry {
 pub enum RuntimeServiceError {
     #[error("message must not be empty")]
     EmptyMessage,
+    #[error("invalid runtime request: {0}")]
+    InvalidRequest(String),
     #[error("requested model channel was not found: {0}")]
     UnknownChannel(String),
     #[error("database error: {0}")]
@@ -231,7 +266,7 @@ pub enum RuntimeServiceError {
 }
 
 impl RuntimeService {
-    pub fn new(
+    pub async fn new(
         config: &AppConfig,
         db: Database,
         config_document: Arc<std::sync::RwLock<serde_yaml::Value>>,
@@ -245,6 +280,7 @@ impl RuntimeService {
         } else {
             config.agent.workspace_root_dir.trim()
         };
+        let workspace_root = PathBuf::from(workspace);
         let builtin = BuiltinToolset::new(
             workspace,
             config.agent.enable_shell,
@@ -297,7 +333,31 @@ impl RuntimeService {
             tool_registry.with_fallback(Arc::new(runtime_tools.clone()));
         let tools = Arc::new(tool_registry);
         let sessions = Arc::new(InMemorySessionStore::new());
-        let runtime = agent_runtime::runtime_with(provider, tools, sessions);
+        let execution_store = JsonlToolExecutionStore::open(
+            workspace_root
+                .join(".runtime")
+                .join("tool-executions.jsonl"),
+        )
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let evidence_store = Arc::new(
+            JsonlEvidenceStore::open(workspace_root.join(".runtime").join("evidence.jsonl"))
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?,
+        );
+        let mission_store = Arc::new(
+            JsonlMissionStore::open(workspace_root.join(".runtime").join("missions.jsonl"))
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?,
+        );
+        let runtime = agent_runtime::runtime_with(provider, tools, sessions)
+            .with_compactor(SlidingWindowCompactor::new(80, 160_000))
+            .with_tool_output_policy(
+                ToolOutputPolicy::new()
+                    .with_spill_dir(workspace_root.join(".tool-output")),
+            )
+            .with_execution_store(Arc::new(execution_store))
+            .with_evidence_store(evidence_store.clone());
         let model = configured_model(config);
         let timeout = config
             .agent
@@ -311,6 +371,8 @@ impl RuntimeService {
             tools: tool_specs,
             timeout,
             max_turns: config.agent.max_iterations.max(1),
+            evidence_store,
+            mission_store,
             db,
             runs: Arc::new(Mutex::new(RunRegistry::default())),
             admission: Arc::new(tokio::sync::Mutex::new(())),
@@ -328,6 +390,135 @@ impl RuntimeService {
             RunCompletion::Failed(error) => Err(RuntimeServiceError::Runtime(error)),
             RunCompletion::TimedOut => Err(RuntimeServiceError::Timeout),
         }
+    }
+
+    pub async fn run_mission(
+        &self,
+        owner_user_id: &str,
+        request: MissionRequest,
+    ) -> Result<MissionResult, RuntimeServiceError> {
+        let requested_id = request
+            .mission_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        if requested_id.len() > 200 {
+            return Err(RuntimeServiceError::InvalidRequest(
+                "missionId must contain at most 200 bytes".into(),
+            ));
+        }
+        let mission_id = format!("{owner_user_id}:{requested_id}");
+        let criteria = request
+            .criteria
+            .into_iter()
+            .enumerate()
+            .map(|(index, criterion)| match criterion {
+                MissionCriterionInput::Text(description) => {
+                    AcceptanceCriterion::new(format!("criterion-{}", index + 1), description)
+                }
+                MissionCriterionInput::Detailed { id, description } => AcceptanceCriterion::new(
+                    id.filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| format!("criterion-{}", index + 1)),
+                    description,
+                ),
+            })
+            .collect::<Vec<_>>();
+        let spec = MissionSpec::new(mission_id, request.objective, self.model.clone())
+            .with_criteria(criteria)
+            .with_tools(self.tools.clone())
+            .with_max_turns(request.max_turns.unwrap_or(self.max_turns))
+            .with_max_repair_rounds(request.max_repair_rounds.unwrap_or(2))
+            .with_max_review_attempts(request.max_review_attempts.unwrap_or(2));
+        let mission = Mission::new(spec);
+        let future = mission.run_with_store(&self.runtime, self.mission_store.as_ref());
+        let result = if let Some(timeout) = self.timeout {
+            tokio::time::timeout(timeout, future)
+                .await
+                .map_err(|_| RuntimeServiceError::Timeout)?
+        } else {
+            future.await
+        }
+        .map_err(|error| match error {
+            agent_core::RuntimeError::InvalidRequest(message) => {
+                RuntimeServiceError::InvalidRequest(message)
+            }
+            other => RuntimeServiceError::Runtime(other.to_string()),
+        })?;
+        Ok(result)
+    }
+
+    pub async fn mission_status(
+        &self,
+        owner_user_id: &str,
+        mission_id: &str,
+    ) -> Result<Option<MissionCheckpoint>, RuntimeServiceError> {
+        let prefix = format!("{owner_user_id}:");
+        let scoped_id = if mission_id.starts_with(&prefix) {
+            mission_id.to_owned()
+        } else {
+            format!("{owner_user_id}:{mission_id}")
+        };
+        self.mission_store
+            .load(&scoped_id)
+            .await
+            .map_err(|error| RuntimeServiceError::Runtime(error.to_string()))
+    }
+
+    pub async fn evidence(
+        &self,
+        run_id: Option<&str>,
+        conversation_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EvidenceRecord>, RuntimeServiceError> {
+        let mut records = self
+            .evidence_store
+            .list()
+            .await
+            .map_err(|error| RuntimeServiceError::Runtime(error.to_string()))?
+            .into_iter()
+            .filter(|record| {
+                run_id.is_none_or(|expected| record.run_id == expected)
+                    && conversation_id
+                        .is_none_or(|expected| record.conversation_id == expected)
+            })
+            .collect::<Vec<_>>();
+        let limit = limit.clamp(1, 500);
+        if records.len() > limit {
+            records.drain(0..records.len() - limit);
+        }
+        Ok(records)
+    }
+
+    pub async fn evidence_for_mission(
+        &self,
+        owner_user_id: &str,
+        mission_id: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<EvidenceRecord>>, RuntimeServiceError> {
+        let Some(checkpoint) = self.mission_status(owner_user_id, mission_id).await? else {
+            return Ok(None);
+        };
+        let prefix = format!("{}:worker:", checkpoint.contract.mission_id);
+        let mut records = self
+            .evidence_store
+            .list()
+            .await
+            .map_err(|error| RuntimeServiceError::Runtime(error.to_string()))?
+            .into_iter()
+            .filter(|record| record.run_id.starts_with(&prefix))
+            .collect::<Vec<_>>();
+        records.sort_by(|left, right| {
+            left.created_at_ms
+                .cmp(&right.created_at_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let limit = limit.clamp(1, 500);
+        if records.len() > limit {
+            records.drain(0..records.len() - limit);
+        }
+        Ok(Some(records))
     }
 
     pub async fn start_chat(
@@ -408,7 +599,11 @@ impl RuntimeService {
                 tools.push(spec);
             }
         }
-        let run_request = RunRequest::new(
+        let hitl_config = self
+            .db
+            .get_hitl_conversation_config(&conversation.id)
+            .await?;
+        let mut run_request = RunRequest::new(
             run_id.clone(),
             conversation.id.clone(),
             model,
@@ -416,7 +611,21 @@ impl RuntimeService {
         )
         .with_history(history)
         .with_tools(tools)
-        .with_max_turns(self.max_turns);
+        .with_max_turns(self.max_turns)
+        .with_step_wrapup(true);
+        if let Some(hitl) = hitl_config.filter(|config| {
+            config.enabled && !config.mode.eq_ignore_ascii_case("off")
+        }) {
+            run_request = run_request
+                .with_approval_requirement(
+                    hitl.sensitive_tools.is_empty(),
+                    hitl.sensitive_tools,
+                )
+                .with_approval_timeout_ms(
+                    (hitl.timeout_seconds > 0)
+                        .then_some(hitl.timeout_seconds.saturating_mul(1_000) as u64),
+                );
+        }
         self.db
             .create_agent_run(&AgentRunRecord {
                 run_id: run_id.clone(),
@@ -465,15 +674,27 @@ impl RuntimeService {
         let background_run_id = run_id.clone();
         let background_conversation_id = conversation.id.clone();
         let background_user_message = user_message.clone();
+        let background_owner_user_id = owner_user_id.to_owned();
         tokio::spawn(async move {
             let mut events = events;
             let mut join = join;
             let mut events_open = true;
             let mut sequence = 0_u64;
+            let mut tool_calls: HashMap<String, ToolCall> = HashMap::new();
+            let mut running_tool_executions = Vec::new();
             let run_result = loop {
                 tokio::select! {
                     event = events.recv(), if events_open => match event {
                         Some(event) => {
+                            persist_runtime_tool_event(
+                                &db,
+                                &background_owner_user_id,
+                                &background_conversation_id,
+                                &event,
+                                &mut tool_calls,
+                                &mut running_tool_executions,
+                            )
+                            .await;
                             sequence = sequence.saturating_add(1);
                             let stored = serde_json::to_value(&event).unwrap_or_default();
                             let _ = db
@@ -491,6 +712,15 @@ impl RuntimeService {
                 }
             };
             while let Ok(event) = events.try_recv() {
+                persist_runtime_tool_event(
+                    &db,
+                    &background_owner_user_id,
+                    &background_conversation_id,
+                    &event,
+                    &mut tool_calls,
+                    &mut running_tool_executions,
+                )
+                .await;
                 sequence = sequence.saturating_add(1);
                 let stored = serde_json::to_value(&event).unwrap_or_default();
                 let _ = db
@@ -498,6 +728,9 @@ impl RuntimeService {
                     .await;
                 background_entry.append_event(event);
             }
+            let _ = db
+                .mark_tool_executions_orphaned(&running_tool_executions)
+                .await;
             let completion = if timed_out.load(Ordering::SeqCst) {
                 let error = "runtime timed out";
                 let _ = db
@@ -641,6 +874,28 @@ impl RuntimeService {
             .unwrap_or_default()
     }
 
+    pub fn resolve_approval(
+        &self,
+        execution_id: &str,
+        approved: bool,
+        reason: Option<&str>,
+    ) -> bool {
+        let run_id = execution_id.split(':').next().unwrap_or(execution_id);
+        let Some(entry) = self.run(run_id) else {
+            return false;
+        };
+        if approved {
+            entry.approve(execution_id)
+        } else {
+            entry.deny(
+                execution_id,
+                reason
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or("denied"),
+            )
+        }
+    }
+
     pub fn tool_specs(&self) -> &[ToolSpec] {
         &self.tools
     }
@@ -688,6 +943,100 @@ impl RuntimeService {
                 },
             )
             .await)
+    }
+}
+
+async fn persist_runtime_tool_event(
+    db: &Database,
+    owner_user_id: &str,
+    conversation_id: &str,
+    event: &RunEvent,
+    tool_calls: &mut HashMap<String, ToolCall>,
+    running_executions: &mut Vec<String>,
+) {
+    match event {
+        RunEvent::ToolCallRequested { call } => {
+            tool_calls.insert(call.id.clone(), call.clone());
+        }
+        RunEvent::ToolApprovalRequested { execution_id, call } => {
+            let _ = db
+                .record_runtime_hitl_request(
+                    execution_id,
+                    conversation_id,
+                    &call.name,
+                    &call.id,
+                    &call.arguments,
+                )
+                .await;
+        }
+        RunEvent::ToolApprovalResolved {
+            execution_id,
+            approved,
+            reason,
+        } => {
+            let _ = db
+                .resolve_runtime_hitl_event(
+                    execution_id,
+                    *approved,
+                    reason.as_deref().unwrap_or_default(),
+                )
+                .await;
+        }
+        RunEvent::ToolExecutionStarted {
+            call_id,
+            execution_id,
+            name,
+        } => {
+            let call = tool_calls.get(call_id);
+            let arguments = call
+                .map(|call| call.arguments.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let _ = db
+                .start_tool_execution(
+                    execution_id,
+                    name,
+                    &arguments,
+                    owner_user_id,
+                    conversation_id,
+                )
+                .await;
+            if !running_executions.iter().any(|item| item == execution_id) {
+                running_executions.push(execution_id.clone());
+            }
+        }
+        RunEvent::ToolExecutionFinished { call_id, result }
+        | RunEvent::ToolExecutionReused { call_id, result } => {
+            let Some(execution_id) = result.execution_id.as_deref() else {
+                return;
+            };
+            let call = tool_calls.get(call_id);
+            let name = call
+                .map(|call| call.name.as_str())
+                .unwrap_or("unknown_tool");
+            let arguments = call
+                .map(|call| call.arguments.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let status = if result.is_error {
+                "failed"
+            } else {
+                "completed"
+            };
+            let error = result.is_error.then_some(result.content.as_str());
+            let _ = db
+                .finish_tool_execution(
+                    execution_id,
+                    name,
+                    &arguments,
+                    status,
+                    &result.content,
+                    error,
+                    owner_user_id,
+                    conversation_id,
+                )
+                .await;
+            running_executions.retain(|item| item != execution_id);
+        }
+        _ => {}
     }
 }
 
@@ -774,5 +1123,141 @@ fn non_empty(value: &str) -> Option<String> {
         None
     } else {
         Some(value.trim().to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use agent_core::{RunEvent, ToolCall, ToolResult};
+    use serde_json::json;
+
+    use super::persist_runtime_tool_event;
+    use crate::db::Database;
+
+    #[tokio::test]
+    async fn persists_runtime_tool_lifecycle_for_monitoring_and_query_tool() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let database = Database::connect(temp.path().join("runtime.db"))
+            .await
+            .expect("database");
+        let mut calls = HashMap::new();
+        let mut running = Vec::new();
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "recipe_echo".into(),
+            arguments: json!({ "text": "persisted-result" }),
+            provider_id: None,
+        };
+        let result = ToolResult {
+            content: "persisted-result".into(),
+            execution_id: Some("run-1:call-1".into()),
+            ..ToolResult::ok("")
+        };
+
+        persist_runtime_tool_event(
+            &database,
+            "owner-1",
+            "conversation-1",
+            &RunEvent::ToolCallRequested { call },
+            &mut calls,
+            &mut running,
+        )
+        .await;
+        persist_runtime_tool_event(
+            &database,
+            "owner-1",
+            "conversation-1",
+            &RunEvent::ToolExecutionStarted {
+                call_id: "call-1".into(),
+                execution_id: "run-1:call-1".into(),
+                name: "recipe_echo".into(),
+            },
+            &mut calls,
+            &mut running,
+        )
+        .await;
+        let started = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM tool_executions WHERE id = 'run-1:call-1'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("started row");
+        assert_eq!(started, "running");
+
+        persist_runtime_tool_event(
+            &database,
+            "owner-1",
+            "conversation-1",
+            &RunEvent::ToolExecutionFinished {
+                call_id: "call-1".into(),
+                result,
+            },
+            &mut calls,
+            &mut running,
+        )
+        .await;
+
+        let (executions, total) = database
+            .list_tool_executions("owner-1", "all", "", "", 10, 0)
+            .await
+            .expect("list tool executions");
+        assert_eq!(total, 1);
+        assert_eq!(executions[0].id, "run-1:call-1");
+        assert_eq!(executions[0].status, "completed");
+        assert_eq!(
+            executions[0].result,
+            Some(serde_json::Value::String("persisted-result".into()))
+        );
+        assert_eq!(executions[0].arguments, json!({ "text": "persisted-result" }));
+        assert!(running.is_empty());
+
+        let approval_call = ToolCall {
+            id: "call-2".into(),
+            name: "write_file".into(),
+            arguments: json!({ "path": "evidence.txt" }),
+            provider_id: None,
+        };
+        persist_runtime_tool_event(
+            &database,
+            "owner-1",
+            "conversation-1",
+            &RunEvent::ToolApprovalRequested {
+                execution_id: "run-1:call-2".into(),
+                call: approval_call,
+            },
+            &mut calls,
+            &mut running,
+        )
+        .await;
+        let pending = database
+            .get_hitl_interrupt("run-1:call-2")
+            .await
+            .expect("read interrupt")
+            .expect("pending interrupt");
+        assert_eq!(pending.status, "pending");
+        assert_eq!(pending.tool_name, "write_file");
+
+        persist_runtime_tool_event(
+            &database,
+            "owner-1",
+            "conversation-1",
+            &RunEvent::ToolApprovalResolved {
+                execution_id: "run-1:call-2".into(),
+                approved: true,
+                reason: Some("reviewed".into()),
+            },
+            &mut calls,
+            &mut running,
+        )
+        .await;
+        let resolved = database
+            .get_hitl_interrupt("run-1:call-2")
+            .await
+            .expect("read interrupt")
+            .expect("resolved interrupt");
+        assert_eq!(resolved.status, "decided");
+        assert_eq!(resolved.decision, "approve");
     }
 }

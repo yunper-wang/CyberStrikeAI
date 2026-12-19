@@ -30,7 +30,7 @@ use crate::hitl::{
 use crate::operations::AuditFilter;
 use crate::projects::{ProjectFactUpdate, ProjectUpdate};
 use crate::runtime::{
-    ChatRequest, ChatResponse, RunCompletion, RuntimeService, RuntimeServiceError,
+    ChatRequest, ChatResponse, MissionRequest, RunCompletion, RuntimeService, RuntimeServiceError,
     StartChatOutcome,
 };
 use crate::rbac::permission_catalog;
@@ -112,7 +112,8 @@ impl AppState {
             tool_guard.clone(),
             web_search.clone(),
             external_mcp.clone(),
-        )?;
+        )
+        .await?;
         Ok(Self {
             config,
             config_path,
@@ -210,6 +211,7 @@ impl From<RuntimeServiceError> for ApiError {
     fn from(error: RuntimeServiceError) -> Self {
         match error {
             RuntimeServiceError::EmptyMessage => Self::BadRequest(error.to_string()),
+            RuntimeServiceError::InvalidRequest(_) => Self::BadRequest(error.to_string()),
             RuntimeServiceError::UnknownChannel(_) => Self::BadRequest(error.to_string()),
             RuntimeServiceError::InvalidIdempotencyKey => Self::BadRequest(error.to_string()),
             RuntimeServiceError::IdempotencyConflict => Self::Conflict(error.to_string()),
@@ -1021,6 +1023,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/multi-agent", post(runtime_chat))
         .route("/api/multi-agent/stream", post(runtime_stream))
         .route("/api/runtime/tools", get(runtime_tools))
+        .route("/api/runtime/missions", post(runtime_mission_run))
+        .route(
+            "/api/runtime/missions/{mission_id}",
+            get(runtime_mission_status),
+        )
+        .route("/api/runtime/evidence", get(runtime_evidence_list))
         .route("/api/runtime/runs", post(start_runtime_run))
         .route("/api/runtime/runs/{run_id}/events", get(runtime_run_events))
         .route(
@@ -3627,6 +3635,15 @@ async fn decide_hitl_interrupt(
             "interrupt not found or already resolved".into(),
         ));
     }
+    let approved = matches!(
+        payload.decision.trim().to_ascii_lowercase().as_str(),
+        "approve" | "approved" | "allow"
+    );
+    state.runtime.resolve_approval(
+        interrupt_id,
+        approved,
+        (!payload.comment.trim().is_empty()).then_some(payload.comment.trim()),
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -3648,6 +3665,9 @@ async fn dismiss_hitl_interrupt(
             "interrupt not found or already resolved".into(),
         ));
     }
+    state
+        .runtime
+        .resolve_approval(interrupt_id, false, Some("dismissed by user"));
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -4795,6 +4815,114 @@ async fn set_conversation_project(
     Ok(Json(json!({ "success": true, "projectId": project_id })))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeEvidenceQuery {
+    mission_id: Option<String>,
+    run_id: Option<String>,
+    conversation_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn runtime_mission_run(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<MissionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    let result = state
+        .runtime
+        .run_mission(&authenticated.0.user.id, payload)
+        .await?;
+    Ok(Json(json!({ "mission": result })))
+}
+
+async fn runtime_mission_status(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(mission_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    let checkpoint = state
+        .runtime
+        .mission_status(&authenticated.0.user.id, &mission_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("mission not found".into()))?;
+    Ok(Json(json!({ "mission": checkpoint })))
+}
+
+async fn runtime_evidence_list(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<RuntimeEvidenceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let mission_id = query
+        .mission_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let run_id = query
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let conversation_id = query
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if mission_id.is_some() && (run_id.is_some() || conversation_id.is_some()) {
+        return Err(ApiError::BadRequest(
+            "missionId cannot be combined with runId or conversationId".into(),
+        ));
+    }
+    if let Some(mission_id) = mission_id {
+        let evidence = state
+            .runtime
+            .evidence_for_mission(
+                &authenticated.0.user.id,
+                mission_id,
+                query.limit.unwrap_or(100),
+            )
+            .await?
+            .ok_or_else(|| ApiError::NotFound("mission not found".into()))?;
+        return Ok(Json(json!({
+            "missionId": mission_id,
+            "count": evidence.len(),
+            "evidence": evidence,
+        })));
+    }
+    if run_id.is_none() && conversation_id.is_none() {
+        return Err(ApiError::BadRequest(
+            "missionId, runId, or conversationId is required".into(),
+        ));
+    }
+    let access_conversation_id = if let Some(conversation_id) = conversation_id {
+        conversation_id.to_owned()
+    } else if let Some(run_id) = run_id {
+        let record = state
+            .db
+            .get_agent_run(run_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+        record.conversation_id
+    } else {
+        unreachable!("validated above");
+    };
+    ensure_conversation_access(&state, &authenticated.0, &access_conversation_id).await?;
+    let evidence = state
+        .runtime
+        .evidence(run_id, conversation_id, query.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(json!({
+        "runId": run_id,
+        "conversationId": conversation_id.unwrap_or(&access_conversation_id),
+        "count": evidence.len(),
+        "evidence": evidence,
+    })))
+}
+
 async fn runtime_chat(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -4934,6 +5062,30 @@ fn run_event_to_stream_event(event: &agent_core::RunEvent, accumulated: &mut Str
             "data": {
                 "originalMessages": original_messages,
                 "compactedMessages": compacted_messages,
+            },
+        }),
+        agent_core::RunEvent::StepBudgetWarning { remaining_turns } => json!({
+            "type": "progress",
+            "message": if *remaining_turns == 0 {
+                "step budget exhausted; requesting final answer".to_owned()
+            } else {
+                format!("{remaining_turns} tool iteration(s) remaining")
+            },
+            "data": {"remainingTurns": remaining_turns},
+        }),
+        agent_core::RunEvent::EvidenceRecorded {
+            evidence_id,
+            execution_id,
+            tool_name,
+            is_error,
+        } => json!({
+            "type": "progress",
+            "message": format!("evidence recorded for {tool_name}"),
+            "data": {
+                "evidenceId": evidence_id,
+                "executionId": execution_id,
+                "toolName": tool_name,
+                "isError": is_error,
             },
         }),
         agent_core::RunEvent::Usage { usage } => json!({

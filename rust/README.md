@@ -10,7 +10,7 @@
 | `agent-provider` | `ModelProvider` 抽象、统一流式事件，以及 DeepSeek / OpenAI / Anthropic / Echo 与测试 Provider |
 | `agent-tools` | `ToolExecutor`、工具注册表、HITL 审批策略、JSON Schema 校验、幂等执行回执与 JSONL 持久化 |
 | `agent-session` | `SessionStore` 抽象、内存实现与 JSONL 会话持久化 |
-| `agent-runtime` | Run 状态机、工具循环、取消、steering、压缩、虚拟工具、子代理与 Workflow |
+| `agent-runtime` | Run 状态机、工具循环、取消、steering、压缩、工具证据账本、验收 Mission、虚拟工具、子代理与 Workflow |
 | `agent-host` | JSONL stdio 与 HTTP 宿主适配层 |
 | `agent-builtin-tools` | 受工作区约束的文件读写、目录枚举、正则检索，以及可选 shell / HTTP 工具 |
 | `agent-tool-recipes` | `tools/*.yaml` 本地安全工具配方加载、Schema 生成与原生进程执行 |
@@ -39,7 +39,7 @@ bash scripts/build-rust-runtime.sh
 - 原生工作流：`session_dir/native-session.json` 原子持久化，支持 `resume_required`、从宿主回执修复中断的工具调用、未确认调用保守占位、完成工具、收尾窗口与 `yielded` / `incomplete`
 - 工具调用参数增量拼接与 JSON 校验
 - 并发执行工具、按调用顺序回写结果
-- HITL：`ToolApprovalPolicy` 标记需要审批的调用，Runtime 发出审批事件并等待控制通道回执
+- HITL：`ToolApprovalPolicy` 与请求级审批工具列表标记需要审批的调用，Runtime 发出审批事件并等待控制通道回执；产品 Runtime 会同步写入 `hitl_interrupts`，HITL 页面批准/拒绝可反向驱动正在运行的 Run
 - 工具审批超时：超时后自动拒绝且不执行工具，返回确定状态
 - 工具执行幂等：`ToolExecutionStore` 按 `execution_id` 复用完成结果，禁止自动重放未完成调用
 - `JsonlToolExecutionStore`：执行回执追加写入日志并 `fsync`，重启后恢复，自动修复截断尾行
@@ -49,17 +49,23 @@ bash scripts/build-rust-runtime.sh
 - `SessionStore` 会话读写抽象
 - `JsonlSessionStore`：按会话落盘 JSONL，重启后可恢复历史
 - 上下文压缩：可插拔 `ContextCompactor`，提供模型驱动的 `ModelSummarizingCompactor` 和确定性 `SlidingWindowCompactor`，保留最近完整轮次并支持取消
+- 工具输出安全：`ToolOutputPolicy` 将不可信工具输出包入 `<UNTRUSTED_TOOL_OUTPUT>` 边界，检测并标记指令覆盖、角色伪造、聊天模板令牌和 Envelope 逃逸；大输出按字节与行数裁剪，完整内容可写到隔离的 spill 文件，模型仅接收带路径的首尾预览
+- 工具证据账本：每次真实工具执行按 `execution_id` 去重写入 `EvidenceStore`，提供内存与 JSONL 持久化实现；`JsonlEvidenceStore` 支持 `fsync`、截断尾行修复和重启恢复，并以 `EvidenceRecorded` 事件实时输出
+- 独立验收 Mission：Worker 只负责执行与收集证据，独立 Reviewer 不持有工具、逐条判定验收标准并引用真实证据 ID；宿主门禁拒绝伪造证据、未知字段、缺项、重复项以及用失败回执证明 `met`，未通过时自动带反馈返工
+- Mission checkpoint：每轮 Worker 结果与 Reviewer 结论追加保存到 JSONL；Worker 完成后、Reviewer 前中断可安全恢复且不会重跑 Worker，已完成 Mission 可直接返回持久化结果
+- 上下文鲁棒性：向模型发送前自动移除没有对应 assistant tool call 的孤立 Tool 消息；未知工具会返回最接近的可用工具建议；字符串化 JSON 参数会自动归一
+- 步数预算收尾：`step_wrapup` 在接近 `max_turns` 时发出 `StepBudgetWarning`，最后一轮移除工具并注入收尾指令，让模型基于已有证据输出最终结论而不是直接中止
 - `tool_search`：工具数量达到阈值后按关键词动态暴露工具，减少系统提示体积
 - `codemode`：一次调用顺序执行最多 20 个工具，并返回结构化结果数组
-- `SubagentTool`：隔离的子 Run、独立会话、递归深度限制与结果回传
-- `Workflow`：顺序步骤执行，支持 `{{input}}` 与 `{{previous}}` 模板变量
+- `SubagentTool`：隔离的子 Run、独立会话、递归深度限制与结果回传；支持结构化 `ScopedTaskSpec`（objective、scope、inputs、expected_outputs、parent_artifacts、engagement_id、constraints），向后兼容自由文本 `prompt`
+- `Workflow`：兼容顺序步骤，并支持显式 `depends_on` DAG、缺失依赖与循环检测、拓扑波次并行执行，以及 `{{input}}`、`{{previous}}`、`{{steps.<id>}}` 模板变量
 - `agent-host`：stdio JSONL、HTTP 运行控制、NDJSON 事件订阅、健康检查、可选 Bearer 鉴权与已完成 Run 的有界保留
 - TLS 与会话安全：PEM 证书或自动复用自签证书，同端口嗅探 HTTP→HTTPS `308` 分流，`server.tls_http_redirect` 可关闭重定向
 - 认证会话持久化：登录令牌仅以 SHA-256 摘要保存到 SQLite，服务重启和系统更新后保持有效；登出、改密、禁用用户与角色变更会立即撤销
 - 系统更新闭环：Git 检查/快进、构建 Rust release、原子替换当前二进制、保留 `.previous` 回滚副本，以及源码与二进制双向回滚
 - `run_id + call_id` 生成确定性 `execution_id`
 - 本地工具配方：`agent-tool-recipes` 读取 `security.tools_dir` 下的 YAML 与 `security.tools` 内联配方，支持位置参数、flag、template、additional_args、allowed exit codes、超时、取消与输出截断；`query_execution_result` 直接查询持久化工具执行记录
-- Run 持久化：异步 Run 写入 `agent_async_runs`，每个事件按序写入 `agent_run_events`；支持 `Idempotency-Key` 重放与请求指纹冲突检测，服务重启后将未完成 Run 标记为 `interrupted`，状态与事件接口可从 SQLite 回放
+- Run 持久化：异步 Run 写入 `agent_async_runs`，每个事件按序写入 `agent_run_events`；支持 `Idempotency-Key` 重放与请求指纹冲突检测，服务重启后将未完成 Run 标记为 `interrupted`，状态与事件接口可从 SQLite 回放；真实工具执行生命周期同步写入 `tool_executions`，异常结束的未完成调用标记为 `orphaned`
 
 ## Rust 主服务
 
@@ -111,6 +117,7 @@ cargo run -p csai-server -- --config config.yaml
 - 事件重放与实时输出：`GET /api/runtime/runs/{run_id}/events`，返回 `application/x-ndjson`，先重放历史事件再持续推送，最终输出 `completed` / `failed` / `timed_out`
 - Run 控制：`POST /api/runtime/runs/{run_id}/control`，支持 `cancel`、`steer`、`approve`、`deny`
 - 工具发现：`GET /api/runtime/tools`
+- 验收 Mission：`POST /api/runtime/missions` 提交目标、验收标准与返工预算；`GET /api/runtime/missions/{mission_id}` 读取持久化 checkpoint；`GET /api/runtime/evidence?missionId=...` 查询该 Mission 的真实工具证据，普通 Run 仍可按 `runId` 或 `conversationId` 查询
 - C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon`、`https_beacon`、`websocket`、`tcp_reverse` 均会真实监听并支持鉴权、任务领取、结果回传和优雅停止；HTTP/HTTPS 支持 AES-256-GCM 加密请求与响应、`X-Session-Token` 身份绑定、Profile 响应头、结果 blob 落盘以及 `/upload` / `/file` 文件任务，同时兼容 JSON/curl 明文客户端；HTTPS 支持自签或配置证书，监听器 implant token 以 AES-256-GCM 加密落库并兼容旧数据迁移；payload build 支持 `format: native`（原生 Rust，覆盖 HTTP/HTTPS、WebSocket、TCP）以及 Python/PowerShell bootstrap；原生版支持命令、目录、进程、上下行文件、截图、休眠、退出、端口转发、SOCKS5、内存加载与持久化任务，bash/Python/PowerShell/curl oneliner 仍可作为轻量部署方式
 - WebShell：连接 CRUD、连接测试、执行历史、命令执行、文件读写，支持 UTF-8、GBK、GB18030 与 base64 输出解码
 - 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口；后台运行时覆盖 Telegram、微信 iLink、Slack Socket Mode、Discord Gateway、钉钉 Stream、飞书 Long Connection 与 QQ 官方机器人 Gateway，并持久化漏洞主动告警队列、指数退避和最多 5 次重试
@@ -122,6 +129,8 @@ cargo run -p csai-server -- --config config.yaml
 - 健康检查：`GET /health`、`GET /healthz`
 
 Runtime 直接持有 Rust `agent-builtin-tools` 注册表及 `agent-tool-recipes` 配方工具。默认内置工具为 `read_file`、`write_file`、`list_files`、`grep`，全部限制在 `agent.workspace_root_dir` 内并阻止路径穿越与符号链接逃逸：
+
+产品 Runtime 默认启用 80 条消息 / 160,000 字符的滑动窗口压缩、工具输出隔离与 `.tool-output` 落盘、`.runtime/tool-executions.jsonl` 持久化回执、`.runtime/evidence.jsonl` 证据账本、`.runtime/missions.jsonl` Mission checkpoint 以及步数收尾。`query_execution_result` 会读取 `tool_executions` 中的真实执行结果，并支持按行过滤和分页。
 
 ```yaml
 agent:

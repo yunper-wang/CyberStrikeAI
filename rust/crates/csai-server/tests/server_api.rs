@@ -30,6 +30,10 @@ impl Drop for ChildGuard {
 }
 
 async fn test_app() -> TestApp {
+    test_app_with_channel("echo", "echo", "http://127.0.0.1:9/v1").await
+}
+
+async fn test_app_with_channel(provider: &str, model: &str, base_url: &str) -> TestApp {
     let temp = tempfile::tempdir().expect("tempdir");
     let database_path = temp.path().join("conversations.db").display().to_string();
     let knowledge_path = temp.path().join("knowledge").display().to_string();
@@ -78,7 +82,7 @@ parameters:
             "version: test\n\
              server:\n  static_dir: {quoted_static}\n\
              database:\n  path: {quoted_database}\n\
-             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"stored-secret\"\n      base_url: \"http://127.0.0.1:9/v1\"\n      model: echo\n\
+             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: {provider}\n      api_key: \"stored-secret\"\n      base_url: \"{base_url}\"\n      model: {model}\n\
              plugins:\n  directory: {quoted_plugins}\n\
              agent:\n  workspace_root_dir: {quoted_workspace}\n\
              security:\n  tools_dir: {quoted_tools}\n  tool_description_mode: full\n\
@@ -1001,6 +1005,211 @@ async fn rbac_admin_manages_users_roles_and_resource_assignments() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn runtime_mission_api_verifies_with_real_evidence_and_persists_checkpoint() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mission mock listener");
+    let address = listener.local_addr().expect("mission mock address");
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(mock_mission_llm_handler),
+        )
+        .with_state(recorded.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("mission mock server");
+    });
+
+    let app = test_app_with_channel("openai", "mock-model", &format!("http://{address}/v1")).await;
+    let token = login(&app, "admin", "admin-password").await;
+    let request = json!({
+        "missionId": "api-mission",
+        "objective": "Verify the target behavior with direct tool evidence",
+        "criteria": ["The tool observation directly proves the required condition"],
+        "maxTurns": 4,
+        "maxRepairRounds": 0,
+        "maxReviewAttempts": 1
+    });
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/missions",
+        None,
+        Some(request.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/missions",
+        Some(&token),
+        Some(json!({
+            "objective": "missing criteria",
+            "criteria": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/missions",
+        Some(&token),
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mission"]["status"], "verified");
+    assert_eq!(body["mission"]["response"], "worker completed");
+    assert_eq!(body["mission"]["iterations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["mission"]["verdicts"][0]["status"], "met");
+    let evidence_id = body["mission"]["evidenceIds"][0]
+        .as_str()
+        .expect("mission evidence id")
+        .to_owned();
+    assert!(evidence_id.contains(":call-recipe"));
+
+    let (status, checkpoint) = call(
+        &app,
+        Method::GET,
+        "/api/runtime/missions/api-mission",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{checkpoint}");
+    assert_eq!(checkpoint["mission"]["status"], "verified");
+    assert_eq!(
+        checkpoint["mission"]["finalReview"]["verdicts"][0]["evidenceIds"][0],
+        evidence_id
+    );
+
+    let (status, evidence) = call(
+        &app,
+        Method::GET,
+        "/api/runtime/evidence?missionId=api-mission",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{evidence}");
+    assert_eq!(evidence["missionId"], "api-mission");
+    assert_eq!(evidence["count"], 1);
+    assert_eq!(evidence["evidence"][0]["id"], evidence_id);
+    assert_eq!(evidence["evidence"][0]["tool_name"], "recipe_echo");
+    assert_eq!(evidence["evidence"][0]["content"], "observed-by-recipe");
+    assert_eq!(evidence["evidence"][0]["is_error"], false);
+
+    let (status, conflict) = call(
+        &app,
+        Method::GET,
+        "/api/runtime/evidence?missionId=api-mission&runId=anything",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{conflict}");
+
+    let (status, missing) = call(
+        &app,
+        Method::GET,
+        "/api/runtime/evidence?missionId=missing",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+
+    let recorded = recorded.lock().expect("mission mock lock");
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0]["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "recipe_echo")));
+}
+
+async fn mock_mission_llm_handler(
+    axum::extract::State(recorded): axum::extract::State<
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    >,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    let call_index = {
+        let mut requests = recorded.lock().expect("mission mock lock");
+        requests.push(body.clone());
+        requests.len() - 1
+    };
+    let sse = match call_index {
+        0 => {
+            let tool_chunk = json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call-recipe",
+                            "type": "function",
+                            "function": {
+                                "name": "recipe_echo",
+                                "arguments": "{\"text\":\"observed-by-recipe\"}"
+                            }
+                        }]
+                    }
+                }]
+            });
+            let finish_chunk = json!({
+                "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+            });
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&tool_chunk).expect("tool chunk"),
+                serde_json::to_string(&finish_chunk).expect("tool finish")
+            )
+        }
+        1 => sse_text_response("worker completed"),
+        _ => {
+            let serialized = body.to_string();
+            let marker = "## Evidence `";
+            let start = serialized.find(marker).expect("review evidence marker") + marker.len();
+            let end = serialized[start..]
+                .find('`')
+                .map(|offset| start + offset)
+                .expect("review evidence id terminator");
+            let evidence_id = &serialized[start..end];
+            let review = json!({
+                "verdicts": [{
+                    "criterion_id": "criterion-1",
+                    "verdict": "met",
+                    "evidence_ids": [evidence_id],
+                    "reason": "The recipe tool output directly supports the criterion."
+                }]
+            });
+            sse_text_response(&serde_json::to_string(&review).expect("review JSON"))
+        }
+    };
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(sse))
+        .expect("mission SSE response")
+}
+
+fn sse_text_response(content: &str) -> String {
+    let text_chunk = json!({"choices": [{"delta": {"content": content}}]});
+    let finish_chunk = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::to_string(&text_chunk).expect("text chunk"),
+        serde_json::to_string(&finish_chunk).expect("text finish")
+    )
 }
 
 #[tokio::test]

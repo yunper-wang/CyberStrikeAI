@@ -1,6 +1,11 @@
 mod context;
+mod evidence;
+mod mission;
+mod output_policy;
+mod robustness;
 mod runtime;
 mod subagent;
+mod task_spec;
 mod virtual_tools;
 mod workflow;
 
@@ -18,7 +23,19 @@ pub use runtime::AgentRuntime;
 pub use context::{
     CompactionResult, ContextCompactor, ModelSummarizingCompactor, SlidingWindowCompactor,
 };
+pub use evidence::{
+    EvidenceRecord, EvidenceSource, EvidenceStore, EvidenceStoreError, InMemoryEvidenceStore,
+    JsonlEvidenceStore,
+};
+pub use mission::{
+    AcceptanceCriterion, CriterionStatus, CriterionVerdict, InMemoryMissionStore,
+    JsonlMissionStore, Mission, MissionCheckpoint, MissionContract, MissionIteration,
+    MissionResult, MissionReview, MissionSpec, MissionStatus, MissionStore, MissionStoreError,
+    MissionWorkerResult,
+};
+pub use output_policy::ToolOutputPolicy;
 pub use subagent::{SUBAGENT_TOOL_NAME, SubagentTool, subagent_tool_spec};
+pub use task_spec::ScopedTaskSpec;
 pub use virtual_tools::{
     CODEMODE_NAME, CodemodeCall, TOOL_SEARCH_NAME, codemode_spec, parse_codemode_calls,
     search_enabled, search_tools, tool_search_spec, visible_tools,

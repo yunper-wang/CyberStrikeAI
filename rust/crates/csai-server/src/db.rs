@@ -368,6 +368,190 @@ impl Database {
         Ok(())
     }
 
+    pub async fn start_tool_execution(
+        &self,
+        execution_id: &str,
+        tool_name: &str,
+        arguments: &Value,
+        owner_user_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        sqlx::query(
+            r#"
+            INSERT INTO tool_executions(
+                id, tool_name, arguments, status, start_time,
+                owner_user_id, conversation_id, created_at
+            ) VALUES(?, ?, ?, 'running', ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                tool_name = excluded.tool_name,
+                arguments = excluded.arguments,
+                status = CASE
+                    WHEN tool_executions.status IN ('completed', 'failed')
+                    THEN tool_executions.status
+                    ELSE 'running'
+                END,
+                owner_user_id = excluded.owner_user_id,
+                conversation_id = excluded.conversation_id
+            "#,
+        )
+        .bind(execution_id)
+        .bind(tool_name)
+        .bind(arguments.to_string())
+        .bind(&now)
+        .bind(owner_user_id)
+        .bind(conversation_id)
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_tool_execution(
+        &self,
+        execution_id: &str,
+        tool_name: &str,
+        arguments: &Value,
+        status: &str,
+        result: &str,
+        error: Option<&str>,
+        owner_user_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let stored_result = serde_json::from_str::<Value>(result)
+            .unwrap_or_else(|_| Value::String(result.to_owned()))
+            .to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO tool_executions(
+                id, tool_name, arguments, status, result, error,
+                start_time, end_time, duration_ms,
+                owner_user_id, conversation_id, created_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                tool_name = excluded.tool_name,
+                arguments = excluded.arguments,
+                status = excluded.status,
+                result = excluded.result,
+                error = excluded.error,
+                end_time = excluded.end_time,
+                duration_ms = MAX(
+                    0,
+                    CAST(
+                        (julianday(excluded.end_time) - julianday(tool_executions.start_time))
+                        * 86400000.0
+                        AS INTEGER
+                    )
+                ),
+                owner_user_id = excluded.owner_user_id,
+                conversation_id = excluded.conversation_id
+            "#,
+        )
+        .bind(execution_id)
+        .bind(tool_name)
+        .bind(arguments.to_string())
+        .bind(status)
+        .bind(&stored_result)
+        .bind(error)
+        .bind(&now)
+        .bind(&now)
+        .bind(owner_user_id)
+        .bind(conversation_id)
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_tool_executions_orphaned(
+        &self,
+        execution_ids: &[String],
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        for execution_id in execution_ids {
+            sqlx::query(
+                r#"
+                UPDATE tool_executions
+                SET status = 'orphaned',
+                    error = COALESCE(error, 'execution ended before its result was committed'),
+                    end_time = ?,
+                    duration_ms = MAX(
+                        0,
+                        CAST((julianday(?) - julianday(start_time)) * 86400000.0 AS INTEGER)
+                    )
+                WHERE id = ? AND status = 'running'
+                "#,
+            )
+            .bind(&now)
+            .bind(&now)
+            .bind(execution_id)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn record_runtime_hitl_request(
+        &self,
+        execution_id: &str,
+        conversation_id: &str,
+        tool_name: &str,
+        tool_call_id: &str,
+        arguments: &Value,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let payload = serde_json::json!({
+            "source": "rust_runtime",
+            "executionId": execution_id,
+            "toolName": tool_name,
+            "toolCallId": tool_call_id,
+            "arguments": arguments,
+        });
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO hitl_interrupts(
+                id, conversation_id, mode, tool_name, tool_call_id,
+                payload, status, reviewer, created_at, decided_by
+            ) VALUES(?, ?, 'approval', ?, ?, ?, 'pending', 'human', ?, 'human')
+            "#,
+        )
+        .bind(execution_id)
+        .bind(conversation_id)
+        .bind(tool_name)
+        .bind(tool_call_id)
+        .bind(payload.to_string())
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn resolve_runtime_hitl_event(
+        &self,
+        execution_id: &str,
+        approved: bool,
+        comment: &str,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        sqlx::query(
+            r#"
+            UPDATE hitl_interrupts
+            SET status = 'decided', decision = ?, decision_comment = ?,
+                decided_at = ?, decided_by = 'human'
+            WHERE id = ? AND status = 'pending'
+            "#,
+        )
+        .bind(if approved { "approve" } else { "reject" })
+        .bind(comment)
+        .bind(&now)
+        .bind(execution_id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     pub async fn find_agent_run_by_key(
         &self,
         user_id: &str,

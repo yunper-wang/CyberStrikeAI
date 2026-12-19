@@ -45,7 +45,11 @@ impl RuntimeToolset {
     }
 
     pub fn base_specs() -> Vec<ToolSpec> {
-        vec![web_search_spec(), asset_search_spec()]
+        vec![
+            web_search_spec(),
+            asset_search_spec(),
+            query_execution_result_spec(),
+        ]
     }
 
     pub async fn external_specs(&self) -> Vec<ToolSpec> {
@@ -179,7 +183,11 @@ impl RuntimeToolset {
                 partial
             }
         } else {
-            result
+            match serde_json::from_str::<Value>(&result) {
+                Ok(Value::String(text)) => text,
+                Ok(value) => serde_json::to_string_pretty(&value).unwrap_or(result),
+                Err(_) => result,
+            }
         };
         let filter = arguments
             .get("filter")
@@ -274,6 +282,26 @@ fn asset_search_spec() -> ToolSpec {
     }
 }
 
+fn query_execution_result_spec() -> ToolSpec {
+    ToolSpec {
+        name: "query_execution_result".into(),
+        description: "Query the stored output of a previous tool execution. Supports line filtering and pagination for large outputs.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "execution_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+                "filter": { "type": "string", "maxLength": 512 },
+                "search": { "type": "string", "maxLength": 512 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                "page": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["execution_id"],
+            "additionalProperties": false
+        }),
+        output_schema: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +390,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(names.contains(&"web_search".to_owned()));
         assert!(names.contains(&"asset_search".to_owned()));
+        assert!(names.contains(&"query_execution_result".to_owned()));
     }
 }
