@@ -50,6 +50,7 @@ __pycache__/
 
 # Node caches & local build artifacts (rebuilt cleanly inside Docker)
 node_modules/
+rust/target/
 runtime/pi/node_modules/
 runtime/pi/.builds/
 runtime/pi/dist/

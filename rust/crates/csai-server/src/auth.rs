@@ -184,6 +184,32 @@ impl AuthService {
         Ok(created.then_some(generated))
     }
 
+    pub async fn reset_admin_password(
+        &self,
+        requested_password: Option<&str>,
+    ) -> Result<String, AuthError> {
+        let generated = requested_password
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
+        let password = generated.trim();
+        if password.len() < 8 {
+            return Err(AuthError::WeakPassword);
+        }
+        let hash = bcrypt::hash(password, 12)
+            .map_err(|error| AuthError::Hash(error.to_string()))?;
+        if !self
+            .db
+            .update_builtin_admin_password_hash(&hash)
+            .await?
+        {
+            self.db
+                .bootstrap_admin("admin", &hash, ALL_PERMISSIONS)
+                .await?;
+        }
+        self.revoke_all_sessions();
+        Ok(generated)
+    }
+
     pub async fn login(&self, username: &str, password: &str) -> Result<Session, AuthError> {
         let username = username.trim();
         let row = self

@@ -4,8 +4,8 @@
 # CyberStrikeAI Multi-Stage Dockerfile
 #
 # Targets:
-#   - slim (default): Lightweight Debian Bookworm runtime with Go server,
-#                     Node.js 22 (Pi 1.10.0 worker), Python venv & core net tools.
+#   - slim (default): Lightweight Debian Bookworm runtime with the Rust server,
+#                     Python venv & core net tools.
 #   - kali:           Full security assessment image based on Kali Linux with
 #                     pre-installed offensive CLI tools (nmap, sqlmap, nuclei,
 #                     ffuf, gobuster, subfinder, httpx-toolkit, hydra, etc.).
@@ -16,7 +16,7 @@
 # ==============================================================================
 
 ARG NODE_IMAGE=node:22-bookworm-slim
-ARG GO_IMAGE=golang:1.26-bookworm
+ARG RUST_IMAGE=rust:1.90-bookworm
 ARG SLIM_BASE_IMAGE=debian:bookworm-slim
 ARG KALI_BASE_IMAGE=kalilinux/kali-rolling
 
@@ -45,45 +45,13 @@ RUN if [ "${BUILD_FRONTEND}" = "true" ]; then \
     test -f web/static/app/index.html
 
 # ------------------------------------------------------------------------------
-# Stage 3: Go server (CGO + SQLite) & immutable Pi runtime bundle builder
+# Stage 3: Rust server
 # ------------------------------------------------------------------------------
-FROM ${GO_IMAGE} AS go-builder
-ARG GOPROXY=https://proxy.golang.org,direct
-ARG NPM_REGISTRY=https://registry.npmjs.org
-ARG VCS_REF=""
-
-COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
-RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
-    ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
-    node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=19)?0:1)'
-
+FROM ${RUST_IMAGE} AS rust-builder
 WORKDIR /src
-ENV GOPROXY=${GOPROXY} \
-    CGO_ENABLED=1
-
-COPY go.mod go.sum ./
-RUN go mod download
-
-COPY cmd ./cmd
-COPY internal ./internal
-COPY runtime/pi ./runtime/pi
-
-RUN if [ "${NPM_REGISTRY}" != "https://registry.npmjs.org" ]; then \
-        npm config set registry "${NPM_REGISTRY}"; \
-    fi && \
-    go run ./cmd/build-runtime -root runtime/pi && \
-    for bundle in runtime/pi/.builds/*; do \
-        if [ -d "${bundle}/node_modules" ]; then \
-            (cd "${bundle}" && npm prune --omit=dev --no-audit --no-fund); \
-        fi; \
-        if [ -d "${bundle}/dist" ] && [ ! -e runtime/pi/dist ]; then \
-            ln -s "${bundle#runtime/pi/}/dist" runtime/pi/dist; \
-        fi; \
-    done && \
-    go build -trimpath \
-        -ldflags="-s -w -X cyberstrike-ai/internal/handler.defaultBuildRevision=${VCS_REF}" \
-        -o /out/cyberstrike-ai ./cmd/server
+COPY rust/Cargo.toml rust/Cargo.lock ./rust/
+COPY rust/crates ./rust/crates
+RUN cargo build --release --locked --manifest-path rust/Cargo.toml -p csai-server
 
 # ------------------------------------------------------------------------------
 # Stage 4: Lightweight standard runtime target ("slim")
@@ -129,12 +97,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         whois \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
-RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
-    ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
-    node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=19)?0:1)'
-
 COPY requirements.txt /tmp/requirements.txt
 RUN python3 -m venv "${VIRTUAL_ENV}" && \
     "${VIRTUAL_ENV}/bin/pip" install --no-cache-dir --index-url "${PIP_INDEX_URL}" --upgrade pip && \
@@ -143,8 +105,7 @@ RUN python3 -m venv "${VIRTUAL_ENV}" && \
 
 WORKDIR /app
 
-COPY --from=go-builder /out/cyberstrike-ai /usr/local/bin/cyberstrike-ai
-COPY --from=go-builder /src/runtime/pi /app/runtime/pi
+COPY --from=rust-builder /src/rust/target/release/csai-server /usr/local/bin/cyberstrike-ai
 COPY --from=frontend-builder /src/web/static /app/web/static
 COPY config.example.yaml LICENSE SECURITY.md /app/
 COPY mcp-servers /app/mcp-servers
@@ -255,12 +216,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fi && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
-RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
-    ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
-    node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=19)?0:1)'
-
 COPY requirements.txt /tmp/requirements.txt
 RUN python3 -m venv "${VIRTUAL_ENV}" && \
     "${VIRTUAL_ENV}/bin/pip" install --no-cache-dir --index-url "${PIP_INDEX_URL}" --upgrade pip && \
@@ -269,8 +224,7 @@ RUN python3 -m venv "${VIRTUAL_ENV}" && \
 
 WORKDIR /app
 
-COPY --from=go-builder /out/cyberstrike-ai /usr/local/bin/cyberstrike-ai
-COPY --from=go-builder /src/runtime/pi /app/runtime/pi
+COPY --from=rust-builder /src/rust/target/release/csai-server /usr/local/bin/cyberstrike-ai
 COPY --from=frontend-builder /src/web/static /app/web/static
 COPY config.example.yaml LICENSE SECURITY.md /app/
 COPY mcp-servers /app/mcp-servers

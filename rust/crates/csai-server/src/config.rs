@@ -25,6 +25,11 @@ pub struct ServerConfig {
     pub port: u16,
     pub cors_allowed_origins: Vec<String>,
     pub static_dir: String,
+    pub tls_enabled: bool,
+    pub tls_cert_path: String,
+    pub tls_key_path: String,
+    pub tls_auto_self_sign: bool,
+    pub tls_http_redirect: bool,
 }
 
 impl Default for ServerConfig {
@@ -34,6 +39,11 @@ impl Default for ServerConfig {
             port: 8080,
             cors_allowed_origins: Vec::new(),
             static_dir: "web/static".into(),
+            tls_enabled: false,
+            tls_cert_path: String::new(),
+            tls_key_path: String::new(),
+            tls_auto_self_sign: false,
+            tls_http_redirect: true,
         }
     }
 }

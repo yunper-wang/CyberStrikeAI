@@ -189,9 +189,95 @@ impl Database {
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
-        self.get_vulnerability(&id).await?.ok_or_else(|| {
+        let created = self.get_vulnerability(&id).await?.ok_or_else(|| {
             DatabaseError::Invalid("failed to reload created vulnerability".into())
-        })
+        })?;
+        let _ = self.enqueue_vulnerability_alert_deliveries(&created).await;
+        Ok(created)
+    }
+
+    pub async fn enqueue_vulnerability_alert_deliveries(
+        &self,
+        vulnerability: &Vulnerability,
+    ) -> Result<(), DatabaseError> {
+        let severity_rank = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
+            "critical" => Some(4),
+            "high" => Some(3),
+            "medium" => Some(2),
+            "low" => Some(1),
+            "info" => Some(0),
+            _ => None,
+        };
+        let Some(rank) = severity_rank(&vulnerability.severity) else {
+            return Ok(());
+        };
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT s.user_id, s.min_severity, b.platform, b.external_user_id
+            FROM vulnerability_alert_subscriptions s
+            JOIN rbac_users u ON u.id = s.user_id AND u.enabled = 1
+            JOIN robot_user_bindings b ON b.rbac_user_id = s.user_id AND b.enabled = 1
+            WHERE s.enabled = 1
+              AND b.platform IN ('telegram', 'slack', 'discord', 'wecom', 'lark')
+              AND (
+                    EXISTS (SELECT 1 FROM vulnerabilities v
+                            WHERE v.id = ? AND COALESCE(v.owner_user_id, '') = s.user_id)
+                 OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra
+                            WHERE ra.user_id = s.user_id
+                              AND ra.resource_type = 'vulnerability'
+                              AND ra.resource_id = ?)
+                 OR (? <> '' AND (
+                        EXISTS (SELECT 1 FROM projects p
+                                WHERE p.id = ? AND p.owner_user_id = s.user_id)
+                     OR EXISTS (SELECT 1 FROM rbac_resource_assignments pra
+                                WHERE pra.user_id = s.user_id
+                                  AND pra.resource_type = 'project'
+                                  AND pra.resource_id = ?)))
+                 OR (? <> '' AND (
+                        EXISTS (SELECT 1 FROM conversations c
+                                WHERE c.id = ? AND c.owner_user_id = s.user_id)
+                     OR EXISTS (SELECT 1 FROM rbac_resource_assignments cra
+                                WHERE cra.user_id = s.user_id
+                                  AND cra.resource_type = 'conversation'
+                                  AND cra.resource_id = ?)))
+              )
+            "#,
+        )
+        .bind(&vulnerability.id)
+        .bind(&vulnerability.id)
+        .bind(&vulnerability.project_id)
+        .bind(&vulnerability.project_id)
+        .bind(&vulnerability.project_id)
+        .bind(&vulnerability.conversation_id)
+        .bind(&vulnerability.conversation_id)
+        .bind(&vulnerability.conversation_id)
+        .fetch_all(self.pool())
+        .await?;
+        let now = sqlite_time_now();
+        for row in rows {
+            let minimum: String = row.get("min_severity");
+            if severity_rank(&minimum).is_none_or(|minimum| rank < minimum) {
+                continue;
+            }
+            sqlx::query(
+                r#"
+                INSERT OR IGNORE INTO vulnerability_alert_deliveries
+                    (vulnerability_id, user_id, platform, external_user_id, status,
+                     attempts, next_attempt_at, last_error, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', 0, ?, '', ?, ?)
+                "#,
+            )
+            .bind(&vulnerability.id)
+            .bind(row.get::<String, _>("user_id"))
+            .bind(row.get::<String, _>("platform"))
+            .bind(row.get::<String, _>("external_user_id"))
+            .bind(&now)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn get_vulnerability(

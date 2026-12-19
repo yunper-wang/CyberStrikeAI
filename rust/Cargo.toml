@@ -46,6 +46,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
+tokio-rustls = "0.26"
 tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"

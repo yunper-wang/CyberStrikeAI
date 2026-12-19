@@ -19,6 +19,15 @@ struct TestApp {
     state: AppState,
 }
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 async fn test_app() -> TestApp {
     let temp = tempfile::tempdir().expect("tempdir");
     let database_path = temp.path().join("conversations.db").display().to_string();
@@ -4560,6 +4569,124 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     .await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     assert_eq!(stopped["stopped"], true);
+}
+
+#[tokio::test]
+#[ignore = "builds and runs a native Rust C2 beacon payload"]
+async fn native_rust_beacon_runs_real_encrypted_http_task() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let port = reserve_port().await;
+    let (status, listener) = call(
+        &app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(&token),
+        Some(json!({
+            "name": "Native HTTP beacon",
+            "type": "http_beacon",
+            "bind_host": "127.0.0.1",
+            "bind_port": port
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    let listener_id = listener["listener"]["id"].as_str().expect("listener id");
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        other => panic!("unsupported test architecture: {other}"),
+    };
+    let (status, artifact) = call(
+        &app,
+        Method::POST,
+        "/api/c2/payloads/build",
+        Some(&token),
+        Some(json!({
+            "listener_id": listener_id,
+            "os": std::env::consts::OS,
+            "arch": arch,
+            "host": "127.0.0.1",
+            "format": "native"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{artifact}");
+    assert_eq!(artifact["payload"]["format"], "rust-native");
+    let artifact_path = artifact["payload"]["output_path"]
+        .as_str()
+        .expect("artifact path");
+    let child = std::process::Command::new(artifact_path)
+        .spawn()
+        .expect("spawn native beacon");
+    let _guard = ChildGuard(child);
+    let mut session_id = String::new();
+    for _ in 0..120 {
+        if let Ok(Some(value)) = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM c2_sessions WHERE listener_id = ? ORDER BY last_check_in DESC LIMIT 1",
+        )
+        .bind(listener_id)
+        .fetch_optional(app.state.db.pool())
+        .await
+        {
+            session_id = value;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(!session_id.is_empty(), "native beacon did not check in");
+    let (status, task) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/sessions/{session_id}/tasks"),
+        Some(&token),
+        Some(json!({
+            "task_type": "shell",
+            "payload": {"command": "echo native-rust-beacon-ok"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    let task_id = task["task"]["id"].as_str().expect("task id");
+    let mut completed = false;
+    for _ in 0..120 {
+        let row = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT status, result_text FROM c2_tasks WHERE id = ?",
+        )
+        .bind(task_id)
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("task row");
+        if matches!(row.0.as_str(), "success" | "failed" | "cancelled") {
+            assert_eq!(row.0, "success", "{row:?}");
+            assert!(
+                row.1.unwrap_or_default().contains("native-rust-beacon-ok"),
+                "native beacon result was not captured"
+            );
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(completed, "native beacon task did not complete");
+    let (status, stopped) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
 }
 
 #[tokio::test]

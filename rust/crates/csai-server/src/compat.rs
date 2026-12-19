@@ -22,6 +22,11 @@ use uuid::Uuid;
 
 use crate::db::{DatabaseError, sqlite_time_now};
 use crate::server::{ApiError, AppState, Authenticated};
+use crate::system_update::{
+    build_release_binary, install_binary, install_metadata, previous_binary_path,
+    read_previous_metadata, remove_previous_metadata, restore_previous_binary,
+    update_binary_target, write_previous_metadata,
+};
 use crate::vulnerabilities::VulnerabilityFilter;
 
 fn require(authenticated: &Authenticated, permission: &str) -> Result<(), ApiError> {
@@ -3013,13 +3018,17 @@ async fn system_update_status(
         .lock()
         .ok()
         .and_then(|jobs| jobs.front().cloned());
+    let needs_restart = job.as_ref().is_some_and(|job| {
+        job.get("kind").and_then(Value::as_str) == Some("apply")
+            && job.get("status").and_then(Value::as_str) == Some("completed")
+    });
     Ok(Json(json!({
         "status": snapshot,
         "job": job,
         "containerMode": false,
-        "canRestart": false,
+        "canRestart": true,
         "autoRestart": false,
-        "needsRestart": false,
+        "needsRestart": needs_restart,
         "source": {
             "repo": config.get("repo").cloned().unwrap_or(Value::Null),
             "branch": config.get("branch").cloned().unwrap_or(Value::Null),
@@ -3157,6 +3166,11 @@ async fn system_update_apply(
             "cannot apply an update with uncommitted changes".into(),
         ));
     }
+    let previous_commit = snapshot
+        .get("full_commit")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let (fetch_ok, _, fetch_error) =
         git_output(&root, &["fetch", "--prune", "origin"]).await?;
     if !fetch_ok {
@@ -3180,16 +3194,71 @@ async fn system_update_apply(
             job.get("id").and_then(Value::as_str).unwrap_or_default()
         )));
     }
+    let (_, applied_commit, _) = git_output(&root, &["rev-parse", "HEAD"]).await?;
+    let (candidate, build_summary) = match build_release_binary(&root).await {
+        Ok(built) => built,
+        Err(error) => {
+            let _ = git_output(&root, &["reset", "--hard", &previous_commit]).await;
+            let _ = record_update_job(
+                "apply",
+                "failed",
+                "Rust release build failed",
+                json!({"error": error, "previousCommit": previous_commit}),
+            );
+            return Err(ApiError::Internal(format!(
+                "Rust release build failed; source was restored: {error}"
+            )));
+        }
+    };
+    let target = update_binary_target().map_err(ApiError::Internal)?;
+    let receipt = match install_binary(&candidate, &target) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let _ = git_output(&root, &["reset", "--hard", &previous_commit]).await;
+            let _ = record_update_job(
+                "apply",
+                "failed",
+                "binary replacement failed",
+                json!({"error": error, "previousCommit": previous_commit}),
+            );
+            return Err(ApiError::Internal(format!(
+                "failed to install the new binary; source was restored: {error}"
+            )));
+        }
+    };
+    let metadata = install_metadata(&previous_commit, &applied_commit, &candidate);
+    if let Err(error) = write_previous_metadata(&target, &metadata) {
+        let _ = restore_previous_binary(&target);
+        let _ = git_output(&root, &["reset", "--hard", &previous_commit]).await;
+        let _ = record_update_job(
+            "apply",
+            "failed",
+            "update metadata write failed",
+            json!({"error": error, "previousCommit": previous_commit}),
+        );
+        return Err(ApiError::Internal(format!(
+            "failed to record rollback metadata; update was reverted: {error}"
+        )));
+    }
     let job = record_update_job(
         "apply",
         "completed",
-        "update applied",
-        json!({"output": stdout}),
+        "Rust source updated and release binary installed",
+        json!({
+            "mergeOutput": stdout,
+            "buildOutput": build_summary,
+            "previousCommit": previous_commit,
+            "appliedCommit": applied_commit,
+            "binary": target.to_string_lossy(),
+            "previousBinary": receipt.previous.as_ref().map(|path| path.to_string_lossy()),
+            "candidate": receipt.candidate.to_string_lossy(),
+        }),
     );
     Ok(Json(json!({
         "status": "applied",
         "job": job,
         "restartRequired": true,
+        "binary": target.to_string_lossy(),
     })))
 }
 
@@ -3222,19 +3291,84 @@ async fn system_update_rollback(
             "cannot roll back with uncommitted changes".into(),
         ));
     }
-    let (ok, stdout, stderr) =
-        git_output(&root, &["revert", "--no-edit", "HEAD"]).await?;
+    let target = update_binary_target().map_err(ApiError::Internal)?;
+    let metadata = read_previous_metadata(&target);
+    if previous_binary_path(&target).is_file() {
+        restore_previous_binary(&target).map_err(ApiError::Internal)?;
+        let previous_commit = metadata
+            .as_ref()
+            .and_then(|value| value.get("previousCommit"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !previous_commit.is_empty() {
+            let (reset_ok, _, reset_error) =
+                git_output(&root, &["reset", "--hard", &previous_commit]).await?;
+            if !reset_ok {
+                let _ = record_update_job(
+                    "rollback",
+                    "failed",
+                    "binary restored but source reset failed",
+                    json!({"error": reset_error, "previousCommit": previous_commit}),
+                );
+                return Err(ApiError::Conflict(format!(
+                    "binary restored, but source rollback failed: {reset_error}"
+                )));
+            }
+        }
+        remove_previous_metadata(&target);
+        let job = record_update_job(
+            "rollback",
+            "completed",
+            "previous Rust binary and source commit restored",
+            json!({
+                "binary": target.to_string_lossy(),
+                "previousCommit": previous_commit,
+            }),
+        );
+        return Ok(Json(json!({
+            "status": "rolled_back",
+            "job": job,
+            "restartRequired": true,
+        })));
+    }
+
+    let applied_commit = snapshot
+        .get("full_commit")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let (ok, stdout, stderr) = git_output(&root, &["revert", "--no-edit", "HEAD"]).await?;
     if !ok {
         let _ = record_update_job("rollback", "failed", "rollback failed", json!({"error": stderr}));
-        return Err(ApiError::Conflict(format!(
-            "rollback failed: {stderr}"
-        )));
+        return Err(ApiError::Conflict(format!("rollback failed: {stderr}")));
     }
+    let (candidate, build_summary) = match build_release_binary(&root).await {
+        Ok(built) => built,
+        Err(error) => {
+            let _ = git_output(&root, &["reset", "--hard", &applied_commit]).await;
+            let _ = record_update_job(
+                "rollback",
+                "failed",
+                "rollback binary build failed",
+                json!({"error": error}),
+            );
+            return Err(ApiError::Internal(format!(
+                "rollback source reverted but binary build failed; source was restored: {error}"
+            )));
+        }
+    };
+    install_binary(&candidate, &target).map_err(ApiError::Internal)?;
+    remove_previous_metadata(&target);
     let job = record_update_job(
         "rollback",
         "completed",
-        "latest commit reverted",
-        json!({"output": stdout}),
+        "latest commit reverted and replacement Rust binary installed",
+        json!({
+            "output": stdout,
+            "buildOutput": build_summary,
+            "binary": target.to_string_lossy(),
+        }),
     );
     Ok(Json(json!({
         "status": "rolled_back",

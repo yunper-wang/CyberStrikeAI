@@ -66,6 +66,7 @@ print_banner() {
     echo ""
     echo "=========================================="
     echo "  CyberStrikeAI Deploy & Start Script"
+    echo "  (Rust server by default; legacy Go engine: $0 --engine go)"
     echo "  (HTTPS with self-signed cert by default; plain HTTP: $0 --http)"
     echo "=========================================="
     echo ""
@@ -380,27 +381,146 @@ need_rebuild() {
     return 1  # no rebuild needed
 }
 
+RUST_MANIFEST="$ROOT_DIR/rust/Cargo.toml"
+RUST_BINARY="$ROOT_DIR/rust/target/release/csai-server"
+
+check_rust() {
+    if ! command -v cargo >/dev/null 2>&1; then
+        error "cargo not found"
+        echo ""
+        info "Install the Rust toolchain first:"
+        echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        echo "  Or visit: https://rustup.rs/"
+        exit 1
+    fi
+    success "Rust check passed: $(cargo --version)"
+}
+
+need_rust_rebuild() {
+    if [ ! -f "$RUST_BINARY" ]; then
+        return 0
+    fi
+    if [ "$RUST_BINARY" -ot "$RUST_MANIFEST" ] || \
+       [ "$RUST_BINARY" -ot "$ROOT_DIR/rust/Cargo.lock" ] || \
+       find "$ROOT_DIR/rust/crates" -type f -newer "$RUST_BINARY" 2>/dev/null | grep -q .; then
+        return 0
+    fi
+    return 1
+}
+
+build_rust_project() {
+    echo ""
+    info "Building Rust server (csai-server release)..."
+    if ! cargo build --release --locked --manifest-path "$RUST_MANIFEST" -p csai-server; then
+        error "Rust build failed"
+        exit 1
+    fi
+    success "Rust build complete: $RUST_BINARY"
+    echo ""
+}
+
+prepare_config() {
+    if [ ! -f "$CONFIG_FILE" ] && [ ! -f "$EXAMPLE_CONFIG_FILE" ]; then
+        error "config.yaml not found, and config.example.yaml is missing"
+        exit 1
+    fi
+    if [ ! -f "$CONFIG_FILE" ]; then
+        info "Creating config.yaml from config.example.yaml..."
+        cp "$EXAMPLE_CONFIG_FILE" "$CONFIG_FILE"
+        chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+    fi
+}
+
+run_rust_server() {
+    prepare_config
+    print_banner 0
+    info "Checking Rust runtime environment..."
+    check_rust
+    if need_rust_rebuild; then
+        build_rust_project
+    else
+        success "Rust binary is up to date; skipping build"
+    fi
+
+    if [ "$RESET_ADMIN_PASSWORD" -eq 0 ]; then
+        echo ""
+        info "Setting up Python tool environment..."
+        check_python
+        setup_python_env
+    fi
+
+    local rust_args=(--config "$CONFIG_FILE")
+    if [ "$USE_HTTPS" -eq 1 ]; then
+        info "Starting CyberStrikeAI Rust server (HTTPS + HTTP/2, self-signed cert)..."
+        rust_args+=(--https)
+    else
+        info "Starting CyberStrikeAI Rust server (HTTP)..."
+        rust_args+=(--http)
+    fi
+    if [ "$RESET_ADMIN_PASSWORD" -eq 1 ]; then
+        rust_args+=(--reset-admin-password)
+    fi
+    if [ "${#FORWARD_ARGS[@]}" -gt 0 ]; then
+        rust_args+=("${FORWARD_ARGS[@]}")
+    fi
+    echo "=========================================="
+    echo ""
+    exec "$RUST_BINARY" "${rust_args[@]}"
+}
+
 # Main flow
 # Default: HTTPS (--https passed to binary); --http forces plain HTTP even if config.yaml enables TLS.
 main() {
     USE_HTTPS=1
     RESET_ADMIN_PASSWORD=0
+    ENGINE="rust"
     FORWARD_ARGS=()
-    for arg in "$@"; do
+    local raw_args=("$@")
+    local index=0
+    while [ "$index" -lt "${#raw_args[@]}" ]; do
+        arg="${raw_args[$index]}"
         if [ "$arg" = "--http" ]; then
             USE_HTTPS=0
+            index=$((index + 1))
             continue
         fi
         if [ "$arg" = "--https" ]; then
             USE_HTTPS=1
+            index=$((index + 1))
             continue
         fi
         if [ "$arg" = "--reset-admin-password" ]; then
             RESET_ADMIN_PASSWORD=1
+            index=$((index + 1))
+            continue
+        fi
+        if [ "$arg" = "--engine" ] || [ "$arg" = "--engine=rust" ] || [ "$arg" = "--engine=go" ]; then
+            if [ "$arg" = "--engine" ]; then
+                index=$((index + 1))
+                if [ "$index" -ge "${#raw_args[@]}" ]; then
+                    error "--engine requires rust or go"
+                    exit 1
+                fi
+                ENGINE="${raw_args[$index]}"
+            else
+                ENGINE="${arg#--engine=}"
+            fi
+            index=$((index + 1))
             continue
         fi
         FORWARD_ARGS+=("$arg")
+        index=$((index + 1))
     done
+
+    if [ "$ENGINE" != "rust" ] && [ "$ENGINE" != "go" ]; then
+        error "unsupported engine: $ENGINE (expected rust or go)"
+        exit 1
+    fi
+
+    if [ "$ENGINE" = "rust" ]; then
+        run_rust_server
+        return 0
+    fi
 
     if [ "$RESET_ADMIN_PASSWORD" -eq 1 ]; then
         if [ ! -f "$CONFIG_FILE" ] && [ ! -f "$EXAMPLE_CONFIG_FILE" ]; then

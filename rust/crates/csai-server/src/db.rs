@@ -7,8 +7,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
-const APPLICATION_SCHEMA: &str =
-    include_str!("../../../../internal/database/schemas/application.sql");
+const APPLICATION_SCHEMA: &str = include_str!("../assets/application.sql");
 
 const CORE_COMPAT_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS rbac_users (
@@ -861,6 +860,20 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn update_builtin_admin_password_hash(
+        &self,
+        password_hash: &str,
+    ) -> Result<bool, DatabaseError> {
+        let result = sqlx::query(
+            "UPDATE rbac_users SET password_hash = ?, updated_at = ? WHERE username = 'admin' AND is_builtin = 1",
+        )
+        .bind(password_hash)
+        .bind(sqlite_time_now())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 }
 

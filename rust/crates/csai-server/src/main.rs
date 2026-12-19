@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
 
+use axum_server::Handle;
 use csai_server::{AppConfig, AppState, router};
 use tokio::net::TcpListener;
 
@@ -9,6 +10,9 @@ struct Arguments {
     config: PathBuf,
     host: Option<String>,
     port: Option<u16>,
+    http: bool,
+    https: bool,
+    reset_admin_password: bool,
 }
 
 impl Default for Arguments {
@@ -17,6 +21,9 @@ impl Default for Arguments {
             config: PathBuf::from("config.yaml"),
             host: None,
             port: None,
+            http: false,
+            https: false,
+            reset_admin_password: false,
         }
     }
 }
@@ -30,7 +37,18 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
-    let arguments = parse_arguments()?;
+    let mut arguments = parse_arguments()?;
+    let restart_executable = std::env::current_exe()
+        .map_err(|error| format!("failed to resolve current executable: {error}"))?;
+    if !arguments.http && !arguments.https {
+        let environment_https = environment_flag("CYBERSTRIKE_HTTPS")?;
+        let environment_http = environment_flag("CYBERSTRIKE_HTTP")?;
+        if environment_https && environment_http {
+            return Err("CYBERSTRIKE_HTTP and CYBERSTRIKE_HTTPS cannot both be enabled".into());
+        }
+        arguments.https = environment_https;
+        arguments.http = environment_http;
+    }
     let mut config = AppConfig::load_or_default(&arguments.config)
         .map_err(|error| error.to_string())?;
     if let Some(host) = arguments.host {
@@ -43,6 +61,19 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let requested_password = std::env::var("CSAI_ADMIN_PASSWORD").ok();
+    if arguments.reset_admin_password {
+        let generated = state
+            .auth
+            .reset_admin_password(requested_password.as_deref())
+            .await
+            .map_err(|error| error.to_string())?;
+        println!("Admin password reset for account: admin");
+        if requested_password.is_none() {
+            println!("New admin password: {generated}");
+        }
+        return Ok(());
+    }
+    csai_server::robot_background::start_background_tasks(&state);
     if let Some(password) = state
         .auth
         .bootstrap_admin(requested_password.as_deref())
@@ -71,41 +102,75 @@ async fn run() -> Result<(), String> {
     let address: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|error| format!("invalid listen address {host}:{port}: {error}"))?;
-    let listener = TcpListener::bind(address)
-        .await
+    let tls = csai_server::tls::prepare_tls(&config.server, &arguments.config, arguments.https, arguments.http)
+        .await?;
+    let standard_listener = std::net::TcpListener::bind(address)
         .map_err(|error| format!("failed to listen on {address}: {error}"))?;
-    let local_address = listener
+    let local_address = standard_listener
         .local_addr()
         .map_err(|error| format!("failed to read listen address: {error}"))?;
-    eprintln!(
-        "CyberStrikeAI Rust server listening on http://{local_address} (database: {})",
-        config.database.path
-    );
-    let mut restart_rx = state.lifecycle.subscribe_restart();
-    axum::serve(listener, router(state.clone()))
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = shutdown_signal() => {}
-                _ = async {
-                    while !*restart_rx.borrow() {
-                        if restart_rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                } => {}
-            }
-        })
-        .await
-        .map_err(|error| format!("HTTP server failed: {error}"))?;
+    let restart_rx = state.lifecycle.subscribe_restart();
+    if let Some(rustls) = tls {
+        if config.server.tls_http_redirect {
+            eprintln!(
+                "CyberStrikeAI Rust server listening on https://{local_address} with same-port HTTP redirect (database: {})",
+                config.database.path
+            );
+            standard_listener
+                .set_nonblocking(true)
+                .map_err(|error| format!("failed to configure listener: {error}"))?;
+            let listener = TcpListener::from_std(standard_listener)
+                .map_err(|error| format!("failed to adopt listener: {error}"))?;
+            let listener = csai_server::tls::MultiplexListener::new(listener, rustls);
+            let app = csai_server::tls::https_redirect_router(router(state.clone()), port);
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<
+                    csai_server::tls::ConnectionSecurity,
+                >(),
+            )
+            .with_graceful_shutdown(wait_for_shutdown(restart_rx))
+            .await
+            .map_err(|error| format!("HTTPS redirect server failed: {error}"))?;
+        } else {
+            eprintln!(
+                "CyberStrikeAI Rust server listening on https://{local_address} (database: {})",
+                config.database.path
+            );
+            let handle = Handle::new();
+            let shutdown_handle = handle.clone();
+            tokio::spawn(async move {
+                wait_for_shutdown(restart_rx).await;
+                shutdown_handle.graceful_shutdown(Some(csai_server::tls::TLS_SHUTDOWN_GRACE));
+            });
+            axum_server::from_tcp_rustls(standard_listener, rustls)
+                .handle(handle)
+                .serve(router(state.clone()).into_make_service())
+                .await
+                .map_err(|error| format!("HTTPS server failed: {error}"))?;
+        }
+    } else {
+        standard_listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("failed to configure listener: {error}"))?;
+        let listener = TcpListener::from_std(standard_listener)
+            .map_err(|error| format!("failed to adopt listener: {error}"))?;
+        eprintln!(
+            "CyberStrikeAI Rust server listening on http://{local_address} (database: {})",
+            config.database.path
+        );
+        axum::serve(listener, router(state.clone()))
+            .with_graceful_shutdown(wait_for_shutdown(restart_rx))
+            .await
+            .map_err(|error| format!("HTTP server failed: {error}"))?;
+    }
     if state.lifecycle.restart_requested() {
-        restart_process()?;
+        restart_process(restart_executable)?;
     }
     Ok(())
 }
 
-fn restart_process() -> Result<(), String> {
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("failed to resolve current executable: {error}"))?;
+fn restart_process(executable: PathBuf) -> Result<(), String> {
     let mut command = Command::new(&executable);
     command.args(std::env::args_os().skip(1));
     #[cfg(unix)]
@@ -155,10 +220,13 @@ fn parse_arguments() -> Result<Arguments, String> {
                         .map_err(|_| format!("invalid port: {value}"))?,
                 );
             }
+            "--http" => parsed.http = true,
+            "--https" => parsed.https = true,
+            "--reset-admin-password" => parsed.reset_admin_password = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: csai-server [--config config.yaml] [--host HOST] [--port PORT]\n\
-                     Environment: CSAI_ADMIN_PASSWORD (initial admin password)"
+                    "Usage: csai-server [--config config.yaml] [--host HOST] [--port PORT] [--http|--https] [--reset-admin-password]\n\
+                     Environment: CSAI_ADMIN_PASSWORD (initial/reset admin password), CYBERSTRIKE_HTTP, CYBERSTRIKE_HTTPS"
                 );
                 std::process::exit(0);
             }
@@ -166,6 +234,31 @@ fn parse_arguments() -> Result<Arguments, String> {
         }
     }
     Ok(parsed)
+}
+
+fn environment_flag(name: &str) -> Result<bool, String> {
+    match std::env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "no" | "off" => Ok(false),
+            "1" | "true" | "yes" | "on" => Ok(true),
+            _ => Err(format!("{name} must be a boolean value")),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8")),
+    }
+}
+
+async fn wait_for_shutdown(mut restart_rx: tokio::sync::watch::Receiver<bool>) {
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = async {
+            while !*restart_rx.borrow() {
+                if restart_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
+    }
 }
 
 async fn shutdown_signal() {

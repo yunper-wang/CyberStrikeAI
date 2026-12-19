@@ -71,7 +71,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/robot/lark", post(lark_message))
 }
 
-fn robot_config(state: &AppState, platform: &str) -> Value {
+pub(crate) fn robot_config(state: &AppState, platform: &str) -> Value {
     state
         .config_document
         .read()
@@ -82,7 +82,7 @@ fn robot_config(state: &AppState, platform: &str) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn config_text(value: &Value, key: &str) -> String {
+pub(crate) fn config_text(value: &Value, key: &str) -> String {
     value
         .get(key)
         .and_then(Value::as_str)
@@ -90,7 +90,7 @@ fn config_text(value: &Value, key: &str) -> String {
         .to_owned()
 }
 
-fn config_enabled(value: &Value) -> bool {
+pub(crate) fn config_enabled(value: &Value) -> bool {
     value.get("enabled").and_then(Value::as_bool).unwrap_or(false)
 }
 
@@ -220,7 +220,7 @@ async fn test_robot(
     Ok(Json(json!({ "reply": reply })))
 }
 
-async fn robot_reply(
+pub(crate) async fn robot_reply(
     state: &AppState,
     platform: &str,
     external_user_id: &str,
