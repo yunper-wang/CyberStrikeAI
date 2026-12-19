@@ -1,13 +1,13 @@
 # CyberStrikeAI Rust Runtime 与后端迁移
 
-这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，已覆盖 Go 主路由表以及独立的 Plugin Hub 路由，并提供 C2、WebShell、机器人、凭据加密、终端、静态前端和系统更新等产品接口；Go 实现作为兼容启动路径与回滚参考保留。
+这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，已覆盖 Go 主路由表以及独立的 Plugin Hub 路由，并提供 C2、WebShell、机器人、凭据加密、终端、静态前端和系统更新等产品接口。`run.sh` 与 Docker 镜像默认启动 Rust 服务；Go/Pi 实现保留为 `--engine go` 的兼容启动路径与迁移回滚参考。
 
 ## 结构
 
 | crate | 职责 |
 | --- | --- |
 | `agent-core` | 消息、模型、工具、Run 请求、事件、错误 |
-| `agent-provider` | `ModelProvider` 抽象、统一流式事件、测试用协议脚本 Provider |
+| `agent-provider` | `ModelProvider` 抽象、统一流式事件，以及 DeepSeek / OpenAI / Anthropic / Echo 与测试 Provider |
 | `agent-tools` | `ToolExecutor`、工具注册表、HITL 审批策略、JSON Schema 校验、幂等执行回执与 JSONL 持久化 |
 | `agent-session` | `SessionStore` 抽象、内存实现与 JSONL 会话持久化 |
 | `agent-runtime` | Run 状态机、工具循环、取消、steering、压缩、虚拟工具、子代理与 Workflow |
@@ -61,6 +61,8 @@ bash scripts/build-rust-runtime.sh
 - `SubagentTool`：隔离的子 Run、独立会话、递归深度限制与结果回传
 - `Workflow`：顺序步骤执行，支持 `{{input}}` 与 `{{previous}}` 模板变量
 - `agent-host`：stdio JSONL、HTTP 运行控制、NDJSON 事件订阅、健康检查、可选 Bearer 鉴权与已完成 Run 的有界保留
+- TLS 与会话安全：PEM 证书或自动复用自签证书，同端口嗅探 HTTP→HTTPS `308` 分流，`server.tls_http_redirect` 可关闭重定向
+- 系统更新闭环：Git 检查/快进、构建 Rust release、原子替换当前二进制、保留 `.previous` 回滚副本，以及源码与二进制双向回滚
 - `run_id + call_id` 生成确定性 `execution_id`
 
 ## Rust 主服务
@@ -71,7 +73,7 @@ bash scripts/build-rust-runtime.sh
 cargo run -p csai-server -- --config config.yaml
 ```
 
-也可用 `--host`、`--port` 覆盖监听地址。首次创建空数据库时，可通过 `CSAI_ADMIN_PASSWORD` 指定初始管理员密码；未设置时会生成一次性密码并输出到 stderr。密码哈希兼容现有 bcrypt 与旧版 `sha256` 格式。
+也可用 `--host`、`--port` 覆盖监听地址。`run.sh` 默认执行 release 构建并传 `--https`；`./run.sh --http` 强制明文 HTTP，`./run.sh --engine go` 才启动旧 Go 实现。首次创建空数据库时，可通过 `CSAI_ADMIN_PASSWORD` 指定初始管理员密码；未设置时会生成一次性密码并输出到 stderr。忘记密码时可执行 `./run.sh --reset-admin-password`（或 `csai-server --reset-admin-password`）。密码哈希兼容现有 bcrypt 与旧版 `sha256` 格式。
 
 已迁移的核心能力：
 
@@ -109,13 +111,13 @@ cargo run -p csai-server -- --config config.yaml
 - 事件重放与实时输出：`GET /api/runtime/runs/{run_id}/events`，返回 `application/x-ndjson`，先重放历史事件再持续推送，最终输出 `completed` / `failed` / `timed_out`
 - Run 控制：`POST /api/runtime/runs/{run_id}/control`，支持 `cancel`、`steer`、`approve`、`deny`
 - 工具发现：`GET /api/runtime/tools`
-- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon`、`https_beacon`、`websocket`、`tcp_reverse` 均会真实监听并支持鉴权、任务领取、结果回传和优雅停止；HTTP/HTTPS 支持 AES-256-GCM 加密请求与响应、`X-Session-Token` 身份绑定、Profile 响应头、结果 blob 落盘以及 `/upload` / `/file` 文件任务，同时兼容 JSON/curl 明文客户端；HTTPS 支持自签或配置证书，监听器 implant token 以 AES-256-GCM 加密落库并兼容旧数据迁移；生成的 bash/Python/PowerShell/curl oneliner 与 bootstrap payload 可直接完成鉴权 check-in、下载/上传任务和结果回传
+- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon`、`https_beacon`、`websocket`、`tcp_reverse` 均会真实监听并支持鉴权、任务领取、结果回传和优雅停止；HTTP/HTTPS 支持 AES-256-GCM 加密请求与响应、`X-Session-Token` 身份绑定、Profile 响应头、结果 blob 落盘以及 `/upload` / `/file` 文件任务，同时兼容 JSON/curl 明文客户端；HTTPS 支持自签或配置证书，监听器 implant token 以 AES-256-GCM 加密落库并兼容旧数据迁移；payload build 支持 `format: native`（原生 Rust，覆盖 HTTP/HTTPS、WebSocket、TCP）以及 Python/PowerShell bootstrap；原生版支持命令、目录、进程、上下行文件、截图、休眠、退出、端口转发、SOCKS5、内存加载与持久化任务，bash/Python/PowerShell/curl oneliner 仍可作为轻量部署方式
 - WebShell：连接 CRUD、连接测试、执行历史、命令执行、文件读写，支持 UTF-8、GBK、GB18030 与 base64 输出解码
-- 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口
+- 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口；后台运行时覆盖 Telegram、微信 iLink、Slack Socket Mode、Discord Gateway、钉钉 Stream、飞书 Long Connection 与 QQ 官方机器人 Gateway，并持久化漏洞主动告警队列、指数退避和最多 5 次重试
 - 项目凭据：AES-256-GCM 加密存储、随机 96-bit nonce、版本化密文格式、脱敏视图和撤销
 - 终端与 MCP：终端执行、SSE 输出、WebSocket 会话，以及 `/api/mcp` 兼容入口
 - Plugin Hub：内置/自定义目录、Manifest 与安装计划 JSON Schema 校验、GitHub 来源检查、Release/Git/容器安装驱动、后台操作队列与幂等键、Native 进程和 Docker Compose 生命周期、健康检查与日志 JSON/SSE、一次性 Embed ticket 与持久化 Cookie 会话路径代理、LLM 网关协议转换及供应商鉴权替换、模型绑定与并发/RPM/Token 配额；交换后的 Embed 会话仅以 SHA-256 摘要保存到 SQLite，服务重启后仍可使用并在过期或 generation 变化时失效
-- 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、回滚、来源配置、任务记录和优雅重启
+- 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、Rust release 构建安装、二进制/源码回滚、来源配置、任务记录和优雅重启
 - 静态前端：从 `server.static_dir` 托管现有前端资源，支持 SPA fallback、`/api-docs` 跳转和 API 404 JSON 响应
 - 健康检查：`GET /health`、`GET /healthz`
 
@@ -143,10 +145,11 @@ agent:
 - Plugin 的 Release/Git 制品必须由插件仓库提供可验证的入口或资源；容器驱动要求本机可用 Docker 与 Docker Compose，服务不会代为安装或提供插件二进制。
 - Plugin Embed 的一次性 ticket 仍在进程内并 45 秒过期，服务重启后需要重新签发；交换后的 Cookie 会话已持久化到 SQLite，不因服务重启丢失，但在过期或插件 generation 变化后立即失效。
 - `http_beacon` 不提供 TLS 链路加密，生产环境应使用 `https_beacon` 或前置 TLS；需要协议帧加密时可使用 `https_beacon`、`websocket`、`tcp_reverse`，HTTP/HTTPS 也支持 AES-256-GCM 加密载荷。
-- C2 payload build 生成可审计、可直接运行的 Python/PowerShell bootstrap 制品和 oneliner，支持命令、目录、上下行文件与休眠/退出任务，不在服务内交叉编译各平台原生二进制；调用方可根据目标环境二次封装。
-- 系统更新可执行 Git 检查、快进、回滚并触发当前进程优雅重启；外部进程托管与主机级恢复仍由部署环境负责。
+- C2 原生 Rust payload 构建要求服务运行环境同时具备 `rustc`、`cargo` 与目标工具链（交叉编译还需对应目标链接器）；`slim` / `kali` Docker 镜像不内置 Rust 工具链，默认使用 Python/PowerShell bootstrap，或为部署环境挂载/安装工具链后再选择 `format: native`。未安装目标时会返回明确错误，不会伪造构建成功。
+- 系统更新要求服务从 Git worktree 运行且执行环境具备 Rust 工具链；更新只负责源码、release 二进制和进程内重启，容器编排、systemd/supervisor 等外部守护与主机级灾备仍由部署环境负责。
+- 机器人长连接依赖各平台外网、应用凭据与订阅配置；主动漏洞告警只会向已启用且已绑定接收方的机器人平台投递。
 
-因此，Rust 服务现在可以承担完整后端 API、Agent 主链路、Plugin Hub 与 C2 运行时；Go 实现仅作为默认兼容启动方式和迁移回滚参考保留。
+因此，Rust 服务现在可以承担完整后端 API、Agent 主链路、Plugin Hub 与 C2 运行时；`run.sh` 默认启动 Rust 服务，Go/Pi 实现仅作为 `--engine go` 的兼容路径和迁移回滚参考保留。
 
 ## 宿主协议
 

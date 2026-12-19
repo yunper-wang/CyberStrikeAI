@@ -11,9 +11,9 @@
   </p>
 </div>
 
-CyberStrikeAI is an open-source cybersecurity agent workbench built with **Go + Pi** (Go backend + React / Semi Design frontend). It unifies interactive security chat, goal-driven **Deep Assessments**, and list-driven **Batch Tasks**, enabling security agents to orchestrate tools and record structured execution evidence.
+CyberStrikeAI is an open-source cybersecurity agent workbench with a **Rust-native backend and Agent Runtime** (`csai-server`) plus a React / Semi Design frontend. It unifies interactive security chat, goal-driven **Deep Assessments**, and list-driven **Batch Tasks**, enabling security agents to orchestrate tools and record structured execution evidence. The legacy Go + Pi implementation remains available for compatibility and rollback.
 
-> A Rust-native agent runtime and `csai-server` backend migration are available under [`rust/`](rust/README.md). Go remains the default compatibility path, while the Rust service implements the Go HTTP API surface, Plugin Hub, C2 transports, and native runtime; see the Rust README for deployment boundaries.
+> [`run.sh`](run.sh) and the Docker image now start the Rust `csai-server` by default. Use `run.sh --engine go` to launch the legacy Go + Pi path. See [`rust/README.md`](rust/README.md) for architecture, protocols, and deployment boundaries.
 
 > This repository ([Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI)) is forked from the original open-source [AIPentest/CyberStrikeAI](https://github.com/AIPentest/CyberStrikeAI) repository with its full commit history, copyright notices, and [Apache-2.0 License](LICENSE) preserved. Following the upstream project's transition to closed source, this repository is independently maintained and developed as an open-source branch by **[Sycun](https://github.com/Sycun)**, former core maintainer of the official project.
 
@@ -53,12 +53,13 @@ CyberStrikeAI is an open-source cybersecurity agent workbench built with **Go + 
 
 | Dependency | Requirement | Purpose |
 | --- | --- | --- |
-| Go | 1.26.11+ ([go.mod](go.mod)) | Build the backend server and runtime builder |
-| Node.js and npm | Node.js 22.19+ | Build and run the Pi worker (and optional frontend rebuilds) |
-| Python | 3.10+, with `venv` support | Launcher and Python tool dependencies |
+| Rust | 1.90+ | Build and run the default Rust backend / Agent Runtime |
+| Go | 1.26.11+ ([go.mod](go.mod)) | Optional legacy `--engine go` backend |
+| Node.js and npm | Node.js 22.19+ | Optional frontend rebuilds and legacy Pi worker |
+| Python | 3.10+, with `venv` support | Python tool dependencies and legacy launcher support |
 | Git | Available on `PATH` | Clone source and run Web one-click updates |
 
-You also need a model channel that supports tool calling, plus the local security tools or external MCP servers required by your tasks. The repository includes tool recipes, **not preinstalled third-party security binaries**. By default, `run.sh` configures temporary Go and PyPI mirrors for faster setup; set `GOPROXY` and `PIP_INDEX_URL` in your environment to override them.
+You also need a model channel that supports tool calling, plus the local security tools or external MCP servers required by your tasks. The repository includes tool recipes, **not preinstalled third-party security binaries**. Set `PIP_INDEX_URL` (and `GOPROXY` for the legacy Go path) to override the temporary mirrors used by `run.sh`.
 
 ### 2. Clone and start
 
@@ -76,14 +77,14 @@ For local trials, set `server.host` in `config.yaml` to `127.0.0.1`, then start 
 bash run.sh --http
 ```
 
-The script builds the Pi worker, creates a Python virtual environment, installs dependencies, and compiles the Go server (prebuilt frontend assets are already included under `web/static/app/`). Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) by default, or check your terminal output for the active port.
+The script builds the Rust `csai-server` release binary, creates a Python virtual environment for tool dependencies, and starts the Rust backend (prebuilt frontend assets are already included under `web/static/app/`). Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) by default, or check your terminal output for the active port.
 
 Without `--http`, `run.sh` starts with HTTPS + HTTP/2 and generates a reusable local self-signed certificate when none is configured. For shared team deployments, see the [deployment guide](docs/en-US/deployment.md) for bind addresses, TLS certificates, and access controls.
 
 <details>
 <summary><strong>Deploy with Docker / Docker Compose (<code>slim</code> standard &amp; <code>kali</code> full-tooling flavors)</strong></summary>
 
-CyberStrikeAI ships a multi-stage `Dockerfile` and `docker-compose.yml` so you can deploy without installing Go, Node.js, or Python on the host:
+CyberStrikeAI ships a multi-stage `Dockerfile` and `docker-compose.yml` so you can deploy the Rust backend without installing Rust, Go, Node.js, or Python on the host:
 
 ```bash
 git clone --branch main https://github.com/Sycun/CyberStrikeAI.git
@@ -114,9 +115,16 @@ By default the container serves `https://localhost:8080/` (set `CYBERSTRIKE_HTTP
 Use [config.example.yaml](config.example.yaml) as the full reference. See [configuration](docs/en-US/configuration.md) and [configuration profiles](docs/en-US/configuration-profiles.md) for model channels, local models, and context sizing.
 
 <details>
-<summary><strong>Manual build and frontend customization</strong></summary>
+<summary><strong>Manual build (Rust default) and frontend customization</strong></summary>
 
-After preparing `config.yaml`, you can build the Pi worker and Go server step by step:
+After preparing `config.yaml`, build and run the Rust backend directly:
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml -p csai-server
+./rust/target/release/csai-server --config config.yaml --http
+```
+
+The legacy Go + Pi path remains available when needed:
 
 ```bash
 bash scripts/build-pi-runtime.sh
@@ -130,7 +138,7 @@ If you modify frontend source files under `web/frontend/`, rebuild the static bu
 cd web/frontend && npm ci && npm run build
 ```
 
-Deployments require the runtime directory, `web/static/`, and a matching Pi worker bundle (or a fresh build on the target host); copying the Go binary alone is not sufficient to run agents. Prepare Python tool dependencies separately. See the [Pi runtime guide](docs/en-US/pi-runtime.md).
+The Rust deployment needs the `csai-server` binary, `config.yaml`, matching data/configuration directories, and `web/static/`; prepare Python tool dependencies separately. The legacy Go path additionally needs the runtime directory and a matching Pi worker bundle. See the [Pi runtime guide](docs/en-US/pi-runtime.md) for the legacy implementation and [`rust/README.md`](rust/README.md) for the Rust runtime.
 
 </details>
 
@@ -168,10 +176,10 @@ Specialized operations also include [WebShell management](docs/en-US/webshell.md
 
 | Component | Responsibility |
 | --- | --- |
-| **Go server and schedulers** | HTTP/SSE APIs, deep-assessment and batch-queue scheduling, tool governance, storage cleanup, and evidence persistence |
-| **Pi runtime** | **Pi 1.10.0** model interaction, agent tool loops, native session persistence, compaction, steering, and tool discovery |
-| **Tool gateway** | Dispatches local tools and MCP calls under role boundaries, permissions, HITL approvals, and output/timeout guards |
-| **SQLite and Pi sessions** | Business state, graph nodes, and raw tool receipts in SQLite; model transcripts and compaction entries in Pi sessions |
+| **Rust backend and scheduler (`csai-server`)** | HTTP/SSE APIs, deep-assessment and batch-queue scheduling, tool governance, storage cleanup, TLS, updates, and evidence persistence |
+| **Rust Agent Runtime** | DeepSeek, OpenAI, Anthropic, and echo providers; tool loops, HITL, persistent execution receipts, compaction, steering, subagents, workflows, and context management |
+| **Rust tool runtime** | Workspace-bounded built-in tools, MCP integration, permissions, HITL approvals, JSON Schema validation, and timeout/output guards |
+| **SQLite and Rust sessions** | Business state, graph nodes, raw tool receipts, JSONL session transcripts, and persistent execution receipts |
 | **Web workbench** | React 19 + Semi Design + Cytoscape frontend unifying chat, assessment graphs, task traces, and project assets |
 
 <a id="integrations"></a>
@@ -192,13 +200,13 @@ update:
   repo: https://github.com/Sycun/CyberStrikeAI
 ```
 
-When migrating an older installation, ensure `update.repo` is set to `https://github.com/Sycun/CyberStrikeAI` in `config.yaml` or under **System settings → One-Click Update** (leaving `update.repo` empty still points to the historical upstream URL, which no longer publishes open-source updates). One-click update pulls the latest source, rebuilds a matching Pi worker and server binary, and preserves existing self-signed TLS certificates and active sessions; see [deployment](docs/en-US/deployment.md) for details.
+When migrating an older installation, ensure `update.repo` is set to `https://github.com/Sycun/CyberStrikeAI` in `config.yaml` or under **System settings → One-Click Update** (leaving `update.repo` empty still points to the historical upstream URL, which no longer publishes open-source updates). The Rust update path pulls the latest source, builds and atomically installs a release binary, preserves the previous binary for rollback, and keeps existing self-signed TLS certificates and active sessions; see [deployment](docs/en-US/deployment.md) and [`rust/README.md`](rust/README.md) for details.
 
 Before upgrading from an older Eino-based release, back up your configuration and database and finish or export active workflow runs: **legacy Eino binary workflow checkpoints cannot be resumed in this version**. Historical records, configuration keys, and compatibility routes remain readable, with no legacy-engine fallback switch. See the [Pi runtime and migration guide](docs/en-US/pi-runtime.md).
 
 ## Validation and scope
 
-Continuous integration covers Go backend tests, Pi runtime protocol checks, frontend builds, process isolation, HTTP proxy pool tests, and isolated regressions for deep assessments and batch queues; check [GitHub Actions](https://github.com/Sycun/CyberStrikeAI/actions) for current status. Automated checks do not replace live evaluation—model compatibility, token cost, and effectiveness on real targets depend on your configured model channel and environment.
+Continuous integration covers Rust workspace tests and Clippy, frontend builds, and legacy Go/Pi compatibility checks; check [GitHub Actions](https://github.com/Sycun/CyberStrikeAI/actions) for current status. Automated checks do not replace live evaluation—model compatibility, token cost, and effectiveness on real targets depend on your configured model channel and environment.
 
 <a id="documentation"></a>
 

@@ -11,9 +11,9 @@
   </p>
 </div>
 
-CyberStrikeAI 是基于 **Go + Pi** 构建的开源网络安全智能体工作台（Go 后端 + React / Semi Design 前端），统一承载交互式安全对话、目标驱动的**深度测评**与清单驱动的**批量任务**，由智能体编排调用安全工具并沉淀结构化执行证据。
+CyberStrikeAI 是基于 **Rust 原生后端与 Agent Runtime**（`csai-server`）以及 React / Semi Design 前端构建的开源网络安全智能体工作台，统一承载交互式安全对话、目标驱动的**深度测评**与清单驱动的**批量任务**，由智能体编排调用安全工具并沉淀结构化执行证据。旧 Go + Pi 实现保留用于兼容和回滚。
 
-> 仓库同时在 [`rust/`](rust/README.md) 提供 Rust 原生 Agent Runtime 与 `csai-server` 后端迁移实现。Go 仍作为默认兼容路径；Rust 服务已覆盖 Go HTTP API、Plugin Hub、C2 多传输与原生 Runtime，具体部署边界见 Rust README。
+> [`run.sh`](run.sh) 与 Docker 镜像现在默认启动 Rust `csai-server`。如需旧 Go + Pi 路径，请运行 `run.sh --engine go`。架构、协议与部署边界见 [`rust/README.md`](rust/README.md)。
 
 > 本仓库（[Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI)）Fork 自原开源仓库 [AIPentest/CyberStrikeAI](https://github.com/AIPentest/CyberStrikeAI)，完整保留原始提交历史、版权声明与 [Apache-2.0 许可证](LICENSE)。在原官方项目转向闭源后，本仓库由原官方核心维护者 **[Sycun](https://github.com/Sycun)** 作为独立开源分支继续维护与演进。
 
@@ -53,12 +53,13 @@ CyberStrikeAI 是基于 **Go + Pi** 构建的开源网络安全智能体工作�
 
 | 依赖 | 要求 | 用途 |
 | --- | --- | --- |
-| Go | 1.26.11+（[go.mod](go.mod)） | 编译后端服务与运行时构建器 |
-| Node.js 与 npm | Node.js 22.19+ | 构建与运行 Pi Worker（及可选前端二次构建） |
-| Python | 3.10+，支持 `venv` | 启动脚本及 Python 工具依赖 |
+| Rust | 1.90+ | 编译并运行默认 Rust 后端与 Agent Runtime |
+| Go | 1.26.11+（[go.mod](go.mod)） | 可选旧版 `--engine go` 后端 |
+| Node.js 与 npm | Node.js 22.19+ | 可选前端二次构建与旧 Pi Worker |
+| Python | 3.10+，支持 `venv` | Python 工具依赖与旧启动链兼容 |
 | Git | 已加入 `PATH` | 克隆源码与 Web 端一键更新 |
 
-运行前还需准备支持工具调用（Tool Calling）的模型渠道，以及任务实际所需的本地安全工具或外部 MCP 服务。仓库内置工具配方，但**不会自动安装所有第三方安全工具**。`run.sh` 默认使用国内临时镜像加速 Go 与 pip 依赖下载，也可通过环境变量 `GOPROXY`、`PIP_INDEX_URL` 自定义。
+运行前还需准备支持工具调用（Tool Calling）的模型渠道，以及任务实际所需的本地安全工具或外部 MCP 服务。仓库内置工具配方，但**不会自动安装所有第三方安全工具**。可通过环境变量 `PIP_INDEX_URL`（旧 Go 路径还需 `GOPROXY`）覆盖 `run.sh` 使用的临时镜像。
 
 ### 2. 获取源码并启动
 
@@ -76,14 +77,14 @@ cp config.example.yaml config.yaml
 bash run.sh --http
 ```
 
-脚本会自动构建 Pi Worker、创建 Python 虚拟环境、安装依赖并编译启动服务（前端静态产物已预构建在 `web/static/app/` 中，开箱即用）。默认监听 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)，实际端口以配置和终端输出为准。
+脚本会自动构建 Rust `csai-server` release 二进制、创建 Python 虚拟环境以安装工具依赖，并启动 Rust 后端（前端静态产物已预构建在 `web/static/app/` 中，开箱即用）。默认监听 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)，实际端口以配置和终端输出为准。
 
 不带 `--http` 时，`run.sh` 默认启用 HTTPS + HTTP/2（未配置证书时自动生成并复用本地自签证书）。团队共享部署的监听地址、TLS 证书与访问控制请参考[部署指南](docs/zh-CN/deployment.md)。
 
 <details>
 <summary><strong>使用 Docker / Docker Compose 部署（支持 slim 标准版与 kali 工具增强版）</strong></summary>
 
-仓库内置多阶段 `Dockerfile` 与 `docker-compose.yml`，无需在本机安装 Go、Node.js 或 Python：
+仓库内置多阶段 `Dockerfile` 与 `docker-compose.yml`，无需在本机安装 Rust、Go、Node.js 或 Python 即可部署 Rust 后端：
 
 ```bash
 git clone --branch main https://github.com/Sycun/CyberStrikeAI.git
@@ -114,9 +115,16 @@ docker compose logs -f cyberstrike-ai
 完整配置项以 [config.example.yaml](config.example.yaml) 为准；模型通道、本地模型与上下文策略详见[配置参考](docs/zh-CN/configuration.md)与[配置画像](docs/zh-CN/configuration-profiles.md)。
 
 <details>
-<summary><strong>手动构建与前端二次开发</strong></summary>
+<summary><strong>手动构建（默认 Rust）与前端二次开发</strong></summary>
 
-完成 `config.yaml` 配置后，可分步构建 Pi Worker 与 Go 服务：
+完成 `config.yaml` 配置后，可直接构建并启动 Rust 后端：
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml -p csai-server
+./rust/target/release/csai-server --config config.yaml --http
+```
+
+如确需旧 Go + Pi 路径，可继续使用：
 
 ```bash
 bash scripts/build-pi-runtime.sh
@@ -130,7 +138,7 @@ go build -o cyberstrike-ai ./cmd/server
 cd web/frontend && npm ci && npm run build
 ```
 
-部署时需同时保留运行时目录、`web/static/` 与匹配的 Pi Worker 构建产物（或在目标机器重新执行构建），仅复制单个 Go 二进制无法运行智能体；Python 工具依赖需另行准备。详见 [Pi 运行时说明](docs/zh-CN/pi-runtime.md)。
+Rust 部署需要 `csai-server` 二进制、`config.yaml`、匹配的配置/数据目录与 `web/static/`，Python 工具依赖需另行准备；旧 Go 路径还需要运行时目录与匹配的 Pi Worker 构建产物。旧实现详见 [Pi 运行时说明](docs/zh-CN/pi-runtime.md)，Rust Runtime 详见 [`rust/README.md`](rust/README.md)。
 
 </details>
 
@@ -168,10 +176,10 @@ cd web/frontend && npm ci && npm run build
 
 | 组件 | 核心职责 |
 | --- | --- |
-| **Go 服务与调度引擎** | 承载 HTTP/SSE 接口、深度测评与批量队列调度、工具执行管控、存储清理及证据落盘 |
-| **Pi 运行时** | 基于 **Pi 1.10.0** 处理模型交互、工具调用循环、原生会话持久化、上下文压缩与中途引导（Steering） |
-| **工具网关** | 统一分发本地工具与 MCP 调用，执行角色边界、权限校验、人工审批与超时/输出截断治理 |
-| **SQLite 与 Pi 会话存储** | SQLite 保存业务状态、图谱节点与执行回执；Pi 会话记录模型上下文与压缩摘要 |
+| **Rust 后端与调度引擎（`csai-server`）** | 承载 HTTP/SSE 接口、深度测评与批量队列调度、工具执行管控、存储清理、TLS、更新及证据落盘 |
+| **Rust Agent Runtime** | 支持 DeepSeek、OpenAI、Anthropic 与 Echo Provider，提供工具循环、HITL、持久化执行回执、上下文压缩、Steering、子代理与工作流 |
+| **Rust 工具运行时** | 工作区受限内置工具、MCP 集成、角色权限、人工审批、JSON Schema 校验以及超时/输出截断治理 |
+| **SQLite 与 Rust 会话存储** | SQLite 保存业务状态、图谱节点与执行回执；Rust 会话与执行回执使用 JSONL 持久化 |
 | **Web 工作台** | 基于 React 19 + Semi Design + Cytoscape 构建的前端界面，统一呈现对话、测评图谱、任务轨迹与项目资产 |
 
 <a id="integrations"></a>
@@ -192,13 +200,13 @@ update:
   repo: https://github.com/Sycun/CyberStrikeAI
 ```
 
-若从旧版安装迁移而来，请在 `config.yaml` 或 **系统设置 → 一键更新** 中确认更新源已设为 `https://github.com/Sycun/CyberStrikeAI`（`update.repo` 留空仍指向已停止开源更新的旧仓库地址）。一键更新会自动拉取源码、重新构建匹配的 Pi Worker 与服务二进制，并保留现有自签 TLS 证书与登录会话；详细步骤见[部署指南](docs/zh-CN/deployment.md)。
+若从旧版安装迁移而来，请在 `config.yaml` 或 **系统设置 → 一键更新** 中确认更新源已设为 `https://github.com/Sycun/CyberStrikeAI`（`update.repo` 留空仍指向已停止开源更新的旧仓库地址）。Rust 更新链路会拉取源码、构建并原子替换 release 二进制，保留上一版本用于回滚，同时保留现有自签 TLS 证书与登录会话；详细步骤见[部署指南](docs/zh-CN/deployment.md)与 [`rust/README.md`](rust/README.md)。
 
 若从早期 Eino 版本升级，请先备份运行配置与数据库，并结束或导出旧工作流任务：**旧版 Eino 二进制工作流检查点无法在当前版本直接续跑**。历史数据记录、常用配置键与兼容路由仍保持可读，但不提供旧引擎切换开关。详见 [Pi 运行时与迁移说明](docs/zh-CN/pi-runtime.md)。
 
 ## 验证与质量边界
 
-持续集成覆盖 Go 后端测试、Pi 运行时协议校验、前端构建、进程隔离、代理池以及深度测评与批量队列的隔离回归检查，最新状态见 [GitHub Actions](https://github.com/Sycun/CyberStrikeAI/actions)。自动化回归不替代真实环境验收；具体模型渠道的兼容性、Token 成本与真实目标测试效果需结合实际环境评估。
+持续集成覆盖 Rust workspace 测试与 Clippy、前端构建以及旧 Go/Pi 兼容路径检查，最新状态见 [GitHub Actions](https://github.com/Sycun/CyberStrikeAI/actions)。自动化回归不替代真实环境验收；具体模型渠道的兼容性、Token 成本与真实目标测试效果需结合实际环境评估。
 
 <a id="documentation"></a>
 
