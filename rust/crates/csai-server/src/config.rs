@@ -94,8 +94,34 @@ pub struct AiChannelConfig {
     pub base_url: String,
     pub model: String,
     pub context_window: Option<usize>,
+    pub max_total_tokens: Option<usize>,
     pub max_completion_tokens: Option<u32>,
     pub headers: BTreeMap<String, String>,
+    pub context_profile: String,
+    pub image_input: String,
+    pub reasoning: AiReasoningConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AiReasoningConfig {
+    pub mode: String,
+    pub effort: String,
+    pub allow_client_reasoning: bool,
+    pub profile: String,
+    pub extra_request_fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for AiReasoningConfig {
+    fn default() -> Self {
+        Self {
+            mode: "auto".into(),
+            effort: String::new(),
+            allow_client_reasoning: true,
+            profile: String::new(),
+            extra_request_fields: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

@@ -1468,6 +1468,7 @@ async fn execute_workflow_graph(
                                 .then_some(conversation_id.clone()),
                             message,
                             model: (!model.is_empty()).then_some(model),
+                            ..Default::default()
                         },
                     )
                     .await

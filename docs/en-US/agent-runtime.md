@@ -12,7 +12,9 @@ The only CyberStrikeAI runtime implementation lives in `rust/crates/agent-runtim
 - Persistent mission checkpoints save each worker and reviewer result so interruption before review does not rerun a completed worker.
 - Local security tool recipes under `tools/*.yaml` are loaded and executed by `agent-tool-recipes` without shell concatenation.
 - Asynchronous Runs persist to SQLite: status in `agent_async_runs` and events in `agent_run_events`, with `Idempotency-Key` replay and restart recovery.
-- Product APIs: `POST /api/runtime/missions`, `GET /api/runtime/missions/{mission_id}`, and `GET /api/runtime/evidence?missionId=...`.
+- Product APIs: `GET/POST /api/runtime/missions`, `GET /api/runtime/missions/{mission_id}`, and `GET /api/runtime/evidence?missionId=...`.
+- Product UI: **Agents → Mission acceptance** lists mission checkpoints, independent review verdicts, and real tool evidence, and submits new acceptance missions.
+- Production observability: `GET /readyz` checks SQLite and `GET /metrics` exposes Prometheus metrics; `CSAI_METRICS_TOKEN` optionally protects the metrics endpoint. Scrape and alert examples live under `ops/prometheus/`.
 - `agent-host` exposes stdio JSONL and HTTP host protocols.
 
 ## Run and verify
@@ -23,5 +25,16 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run -p csai-server -- --config ../config.yaml
 ```
+
+Full quality gates and deployed-instance acceptance:
+
+```sh
+bash scripts/run-production-acceptance.sh
+CSAI_ACCEPTANCE_PASSWORD='<admin-password>' \
+  bash scripts/run-production-acceptance.sh --live \
+  --base-url https://127.0.0.1:8080 --insecure --provider-smoke
+```
+
+The acceptance script covers concurrent load, stability, `CSAIBKP1` export/decryption verification, and an optional live Runtime exchange through the configured default model. The two native C2 release tests compile and run real payloads and must be executed with the `--ignored` commands documented in `rust/README.md`.
 
 See [`rust/README.md`](../../rust/README.md) for complete product capabilities, configuration, and runtime boundaries. See [Single and multi-agent runtime](multi-agent-runtime.md) for orchestration modes.

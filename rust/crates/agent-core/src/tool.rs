@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::ModelSpec;
+
 fn default_parameters() -> Value {
     serde_json::json!({
         "type": "object",
@@ -72,6 +74,10 @@ pub struct ToolContext {
     pub execution_id: String,
     pub cancel: CancellationToken,
     pub session_entry_id: Option<String>,
+    #[doc(hidden)]
+    pub model: Option<ModelSpec>,
+    #[doc(hidden)]
+    pub tools: Option<Vec<ToolSpec>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -13,6 +13,9 @@ struct Arguments {
     http: bool,
     https: bool,
     reset_admin_password: bool,
+    restore_backup: Option<PathBuf>,
+    restore_to: Option<PathBuf>,
+    restore_passphrase: Option<String>,
 }
 
 impl Default for Arguments {
@@ -24,6 +27,9 @@ impl Default for Arguments {
             http: false,
             https: false,
             reset_admin_password: false,
+            restore_backup: None,
+            restore_to: None,
+            restore_passphrase: None,
         }
     }
 }
@@ -38,6 +44,35 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let mut arguments = parse_arguments()?;
+    if let Some(backup_path) = arguments.restore_backup.as_deref() {
+        let destination = arguments
+            .restore_to
+            .as_deref()
+            .ok_or_else(|| "--restore-backup requires --restore-to <empty-directory>".to_owned())?;
+        let passphrase = arguments
+            .restore_passphrase
+            .clone()
+            .or_else(|| std::env::var("CSAI_BACKUP_PASSPHRASE").ok())
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                "--restore-backup requires --restore-passphrase or CSAI_BACKUP_PASSPHRASE".to_owned()
+            })?;
+        let report = csai_server::backup::restore_backup_file(
+            backup_path,
+            &passphrase,
+            destination,
+        )
+        .map_err(|error| error.to_string())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("failed to encode restore report: {error}"))?
+        );
+        return Ok(());
+    }
+    if arguments.restore_to.is_some() || arguments.restore_passphrase.is_some() {
+        return Err("--restore-to and --restore-passphrase require --restore-backup".into());
+    }
     let restart_executable = std::env::current_exe()
         .map_err(|error| format!("failed to resolve current executable: {error}"))?;
     if !arguments.http && !arguments.https {
@@ -223,10 +258,32 @@ fn parse_arguments() -> Result<Arguments, String> {
             "--http" => parsed.http = true,
             "--https" => parsed.https = true,
             "--reset-admin-password" => parsed.reset_admin_password = true,
+            "--restore-backup" => {
+                parsed.restore_backup = Some(PathBuf::from(
+                    arguments
+                        .next()
+                        .ok_or_else(|| "--restore-backup requires a path".to_owned())?,
+                ));
+            }
+            "--restore-to" => {
+                parsed.restore_to = Some(PathBuf::from(
+                    arguments
+                        .next()
+                        .ok_or_else(|| "--restore-to requires a path".to_owned())?,
+                ));
+            }
+            "--restore-passphrase" => {
+                parsed.restore_passphrase = Some(
+                    arguments
+                        .next()
+                        .ok_or_else(|| "--restore-passphrase requires a value".to_owned())?,
+                );
+            }
             "-h" | "--help" => {
                 println!(
                     "Usage: csai-server [--config config.yaml] [--host HOST] [--port PORT] [--http|--https] [--reset-admin-password]\n\
-                     Environment: CSAI_ADMIN_PASSWORD (initial/reset admin password), CYBERSTRIKE_HTTP, CYBERSTRIKE_HTTPS"
+                     Offline restore: csai-server --restore-backup FILE --restore-to EMPTY_DIR [--restore-passphrase PASS]\n\
+                     Environment: CSAI_ADMIN_PASSWORD, CYBERSTRIKE_HTTP, CYBERSTRIKE_HTTPS, CSAI_BACKUP_PASSPHRASE"
                 );
                 std::process::exit(0);
             }

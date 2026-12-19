@@ -18,6 +18,8 @@ pub mod fofa;
 pub mod hitl;
 pub mod knowledge;
 pub mod markdown_agents;
+pub mod metrics;
+pub mod modelmeta;
 pub mod notifications;
 pub mod openapi;
 pub mod operations;

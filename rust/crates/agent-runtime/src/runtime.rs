@@ -985,6 +985,8 @@ impl AgentRuntime {
                     execution_id: execution_id.clone(),
                     cancel: cancel.clone(),
                     session_entry_id: Some(draft.call.id.clone()),
+                    model: Some(models[active_model_index].clone()),
+                    tools: Some(request.tools.clone()),
                 };
                 to_execute.push((index, draft.call.clone(), context, execution_kind));
             }

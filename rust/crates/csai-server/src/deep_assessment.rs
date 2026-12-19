@@ -426,6 +426,7 @@ pub async fn question(
                     context
                 ),
                 model: None,
+                ..Default::default()
             },
         )
         .await

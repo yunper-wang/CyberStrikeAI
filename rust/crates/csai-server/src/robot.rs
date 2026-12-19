@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::db::{DatabaseError, sqlite_time_now};
+use crate::db::{DatabaseError, UserAuthRow, sqlite_time_now};
 use crate::runtime::ChatRequest;
 use crate::server::{ApiError, AppState, Authenticated};
 
@@ -80,6 +80,40 @@ pub(crate) fn robot_config(state: &AppState, platform: &str) -> Value {
         .and_then(|robots| robots.get(platform).cloned())
         .and_then(|value| serde_json::to_value(value).ok())
         .unwrap_or_else(|| json!({}))
+}
+
+fn robot_orchestration_from_document(
+    document: &serde_yaml::Value,
+) -> Result<Option<String>, String> {
+    let multi_agent = document.get("multi_agent");
+    if multi_agent
+        .and_then(|value| value.get("enabled"))
+        .and_then(serde_yaml::Value::as_bool)
+        == Some(false)
+    {
+        return Ok(None);
+    }
+    let mode = multi_agent
+        .and_then(|value| value.get("robot_default_agent_mode"))
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("single")
+        .trim()
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "" | "single" => Ok(None),
+        "deep" | "plan_execute" | "supervisor" => Ok(Some(mode)),
+        _ => Err(format!(
+            "unsupported multi_agent.robot_default_agent_mode: {mode}"
+        )),
+    }
+}
+
+fn robot_orchestration_mode(state: &AppState) -> Result<Option<String>, String> {
+    let document = state
+        .config_document
+        .read()
+        .map_err(|_| "configuration lock poisoned".to_owned())?;
+    robot_orchestration_from_document(&document)
 }
 
 pub(crate) fn config_text(value: &Value, key: &str) -> String {
@@ -230,20 +264,32 @@ pub(crate) async fn robot_reply(
     if text.is_empty() {
         return Ok("消息不能为空。".into());
     }
+    if text.len() > 256 * 1024 {
+        return Ok("消息过长，请压缩到 256 KiB 以内。".into());
+    }
+    let policy = match robot_auth_policy(state, platform) {
+        Ok(policy) => policy,
+        Err(_) => return Ok("机器人鉴权配置无效，请联系管理员。".into()),
+    };
     let binding_command = text
         .strip_prefix("绑定 ")
         .or_else(|| text.strip_prefix("bind "))
         .map(str::trim)
         .filter(|code| !code.is_empty());
     if let Some(code) = binding_command {
+        if policy.mode == RobotAuthMode::ServiceAccount {
+            return Ok("服务账号模式不接受绑定命令。".into());
+        }
         let row = sqlx::query(
             "SELECT rbac_user_id, alerts_only, expires_at, used_at FROM robot_binding_codes WHERE code_hash = ?",
         )
         .bind(hash_code(code))
         .fetch_optional(state.db.pool())
         .await
-        .map_err(DatabaseError::from)?
-        .ok_or_else(|| ApiError::NotFound("binding code not found".into()))?;
+        .map_err(DatabaseError::from)?;
+        let Some(row) = row else {
+            return Ok("绑定码无效、已使用或已过期。".into());
+        };
         let expires = row.get::<String, _>("expires_at");
         let expires = chrono::DateTime::parse_from_rfc3339(&expires)
             .map(|value| value.with_timezone(&Utc))
@@ -253,8 +299,30 @@ pub(crate) async fn robot_reply(
         {
             return Ok("绑定码已使用或已过期。".into());
         }
+        let target_user_id = row.get::<String, _>("rbac_user_id");
+        let target_user = state
+            .db
+            .find_user_for_auth_by_id(&target_user_id)
+            .await?
+            .filter(|user| user.enabled);
+        if target_user.is_none() {
+            return Ok("绑定目标用户不存在或已被禁用。".into());
+        }
         let id = Uuid::new_v4().to_string();
         let now = sqlite_time_now();
+        let mut transaction = state.db.pool().begin().await.map_err(DatabaseError::from)?;
+        let consumed = sqlx::query(
+            "UPDATE robot_binding_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL",
+        )
+        .bind(&now)
+        .bind(hash_code(code))
+        .execute(&mut *transaction)
+        .await
+        .map_err(DatabaseError::from)?
+        .rows_affected();
+        if consumed == 0 {
+            return Ok("绑定码已使用或已过期。".into());
+        }
         sqlx::query(
             "INSERT INTO robot_user_bindings (id, alerts_only, platform, external_user_id, rbac_user_id, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(platform, external_user_id) DO UPDATE SET rbac_user_id = excluded.rbac_user_id, alerts_only = excluded.alerts_only, enabled = 1, updated_at = excluded.updated_at",
         )
@@ -262,88 +330,705 @@ pub(crate) async fn robot_reply(
         .bind(row.get::<i64, _>("alerts_only"))
         .bind(platform)
         .bind(external_user_id)
-        .bind(row.get::<String, _>("rbac_user_id"))
+        .bind(&target_user_id)
         .bind(&now)
         .bind(&now)
-        .execute(state.db.pool())
+        .execute(&mut *transaction)
         .await
         .map_err(DatabaseError::from)?;
-        sqlx::query("UPDATE robot_binding_codes SET used_at = ? WHERE code_hash = ?")
-            .bind(&now)
-            .bind(hash_code(code))
-            .execute(state.db.pool())
-            .await
-            .map_err(DatabaseError::from)?;
+        transaction.commit().await.map_err(DatabaseError::from)?;
         return Ok("绑定成功，现在可以直接发送任务。".into());
     }
-    let binding = sqlx::query(
-        "SELECT rbac_user_id, alerts_only FROM robot_user_bindings WHERE platform = ? AND external_user_id = ? AND enabled = 1",
-    )
-    .bind(platform)
-    .bind(external_user_id)
-    .fetch_optional(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?;
-    let Some(binding) = binding else {
-        return Ok(format!(
-            "该账号尚未绑定。请在「设置 → 机器人绑定」生成绑定码，然后发送：绑定 {code}",
-            code = "<绑定码>"
-        ));
-    };
-    if binding.get::<i64, _>("alerts_only") != 0 {
-        return Ok("当前账号仅接收告警，不执行对话任务。".into());
-    }
-    if matches!(text, "帮助" | "help" | "?" | "？") {
-        return Ok("发送任意文本即可对话；发送「新对话」开始新会话。".into());
-    }
-    let owner_id = binding.get::<String, _>("rbac_user_id");
-    let session_key = format!("{platform}:{external_user_id}");
-    if matches!(text, "新对话" | "new" | "清空" | "clear") {
-        let conversation = state
-            .db
-            .create_conversation(&owner_id, "机器人对话", "")
-            .await
-            .map_err(ApiError::from)?;
-        sqlx::query(
-            "INSERT INTO robot_user_sessions (session_key, conversation_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_key) DO UPDATE SET conversation_id = excluded.conversation_id, updated_at = excluded.updated_at",
+    if matches!(text, "解绑" | "unbind") {
+        if policy.mode == RobotAuthMode::ServiceAccount {
+            return Ok("服务账号模式不接受解绑命令。".into());
+        }
+        let removed = sqlx::query(
+            "DELETE FROM robot_user_bindings WHERE platform = ? AND external_user_id = ?",
         )
-        .bind(&session_key)
-        .bind(&conversation.id)
-        .bind(sqlite_time_now())
+        .bind(platform)
+        .bind(external_user_id)
         .execute(state.db.pool())
         .await
-        .map_err(DatabaseError::from)?;
+        .map_err(DatabaseError::from)?
+        .rows_affected();
+        return Ok(if removed > 0 {
+            "已解除当前平台账号绑定。".into()
+        } else {
+            "当前平台账号尚未绑定。".into()
+        });
+    }
+    if matches!(text, "帮助" | "help" | "?" | "？") {
+        return Ok(robot_help());
+    }
+    let authorization =
+        resolve_robot_authorization(state, platform, external_user_id, &policy).await?;
+    if matches!(text, "身份" | "whoami") {
+        return Ok(match &authorization {
+            RobotAuthorization::Authorized {
+                mode,
+                user,
+                alerts_only,
+                binding_state,
+            } => robot_identity_text(
+                platform,
+                external_user_id,
+                *mode,
+                Some(*binding_state),
+                *alerts_only,
+                Some(user),
+            ),
+            RobotAuthorization::Unbound { mode } => robot_identity_text(
+                platform,
+                external_user_id,
+                *mode,
+                None,
+                false,
+                None,
+            ),
+            RobotAuthorization::Rejected { mode, .. } => robot_identity_text(
+                platform,
+                external_user_id,
+                *mode,
+                None,
+                false,
+                None,
+            ),
+        });
+    }
+    let (user, alerts_only) = match &authorization {
+        RobotAuthorization::Authorized {
+            user,
+            alerts_only,
+            ..
+        } => (user, *alerts_only),
+        RobotAuthorization::Unbound { mode } => {
+            return Ok(format!(
+                "该账号尚未绑定。请登录 Web 端「设置 → 机器人绑定」生成绑定码，然后发送：绑定 <绑定码>（当前模式：{}）",
+                mode.as_str()
+            ));
+        }
+        RobotAuthorization::Rejected { mode, reason } => {
+            return Ok(format!(
+                "鉴权失败：当前发送者未获授权使用该机器人（模式：{}，原因：{}）。",
+                mode.as_str(),
+                reason
+            ));
+        }
+    };
+
+    if matches!(text, "版本" | "version") {
+        return Ok(format!("CyberStrikeAI {}", state.auth.version()));
+    }
+    if alerts_only {
+        return Ok("当前账号仅接收告警，不执行对话任务。".into());
+    }
+    let session_key = format!("{platform}:{external_user_id}");
+
+    if matches!(text, "列表" | "对话列表" | "list") {
+        if let Some(denied) = permission_denied(user, &["chat:read"]) {
+            return Ok(denied);
+        }
+        let (conversations, total) = state
+            .db
+            .list_conversations(&user.id, &user.scope, 20, 0, "", "")
+            .await?;
+        if conversations.is_empty() {
+            return Ok("暂无对话。".into());
+        }
+        let lines = conversations
+            .iter()
+            .map(|conversation| {
+                format!(
+                    "- {} | {}",
+                    conversation.title.replace(['\r', '\n'], " "),
+                    conversation.id
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok(format!("对话列表（共 {total} 个，显示前 {} 个）：\n{lines}", conversations.len()));
+    }
+    if let Some(conversation_id) = text
+        .strip_prefix("切换 ")
+        .or_else(|| text.strip_prefix("继续 "))
+        .or_else(|| text.strip_prefix("switch "))
+        .or_else(|| text.strip_prefix("continue "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some(denied) = permission_denied(user, &["chat:read"]) {
+            return Ok(denied);
+        }
+        let Some(conversation) = state
+            .db
+            .get_conversation(conversation_id, false)
+            .await?
+        else {
+            return Ok("对话不存在或无权访问。".into());
+        };
+        if !state
+            .db
+            .user_can_access(
+                &user.id,
+                &user.scope,
+                "conversation",
+                &conversation.id,
+            )
+            .await?
+        {
+            return Ok("对话不存在或无权访问。".into());
+        }
+        write_robot_session(
+            state,
+            &session_key,
+            &conversation.id,
+            &conversation.role_name,
+            &conversation.agent_mode,
+        )
+        .await?;
+        return Ok(format!(
+            "已切换到对话：{}（{}）",
+            conversation.title.replace(['\r', '\n'], " "),
+            conversation.id
+        ));
+    }
+    if matches!(text, "当前" | "current") {
+        if let Some(denied) = permission_denied(user, &["chat:read"]) {
+            return Ok(denied);
+        }
+        let session = current_robot_session(state, &session_key).await?;
+        let Some(session) = session else {
+            return Ok("当前没有活动对话。发送「新对话」开始。".into());
+        };
+        let Some(conversation) = state
+            .db
+            .get_conversation(&session.conversation_id, false)
+            .await?
+        else {
+            return Ok("当前没有活动对话。发送「新对话」开始。".into());
+        };
+        return Ok(format!(
+            "当前对话：{}（{}），角色：{}",
+            conversation.title.replace(['\r', '\n'], " "),
+            conversation.id,
+            session.role_name
+        ));
+    }
+    if matches!(text, "停止" | "stop") {
+        if let Some(denied) = permission_denied(user, &["agent:execute", "chat:write"]) {
+            return Ok(denied);
+        }
+        let Some(session) = current_robot_session(state, &session_key).await? else {
+            return Ok("当前没有正在执行的对话。".into());
+        };
+        let cancelled = state
+            .runtime
+            .cancel_conversation_runs(&session.conversation_id);
+        return Ok(if cancelled > 0 {
+            format!("已中断 {cancelled} 个正在执行的任务。")
+        } else {
+            "当前没有正在执行的任务。".into()
+        });
+    }
+    if matches!(text, "角色" | "角色列表" | "roles") {
+        if let Some(denied) = permission_denied(user, &["roles:read"]) {
+            return Ok(denied);
+        }
+        let names = available_robot_roles(state)?;
+        return Ok(if names.is_empty() {
+            "暂无可用角色。".into()
+        } else {
+            format!("可用角色：\n{}", names.join("\n"))
+        });
+    }
+    if let Some(role_name) = text
+        .strip_prefix("切换角色 ")
+        .or_else(|| text.strip_prefix("角色 "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some(denied) = permission_denied(user, &["roles:read"]) {
+            return Ok(denied);
+        }
+        if !available_robot_roles(state)?.iter().any(|name| name == role_name) {
+            return Ok(format!("角色不存在或未启用：{role_name}"));
+        }
+        let mut session = current_robot_session(state, &session_key).await?;
+        if let Some(session) = session.as_mut() {
+            state
+                .db
+                .update_conversation_role(&session.conversation_id, role_name)
+                .await?;
+            session.role_name = role_name.to_owned();
+        } else {
+            if let Some(denied) = permission_denied(user, &["agent:execute", "chat:read", "chat:write"]) {
+                return Ok(denied);
+            }
+            let conversation = state
+                .db
+                .create_conversation(&user.id, "机器人对话", "")
+                .await?;
+            state
+                .db
+                .update_conversation_role(&conversation.id, role_name)
+                .await?;
+            session = Some(RobotSession {
+                conversation_id: conversation.id,
+                role_name: role_name.to_owned(),
+                agent_mode: "rust_native".into(),
+            });
+        }
+        let session = session.expect("session created above");
+        write_robot_session(
+            state,
+            &session_key,
+            &session.conversation_id,
+            &session.role_name,
+            &session.agent_mode,
+        )
+        .await?;
+        return Ok(format!("当前角色已切换为：{role_name}"));
+    }
+    if let Some(conversation_id) = text
+        .strip_prefix("删除 ")
+        .or_else(|| text.strip_prefix("delete "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some(denied) = permission_denied(user, &["chat:delete"]) {
+            return Ok(denied);
+        }
+        let Some(conversation) = state
+            .db
+            .get_conversation(conversation_id, false)
+            .await?
+        else {
+            return Ok("对话不存在或无权访问。".into());
+        };
+        if !state
+            .db
+            .user_can_access(
+                &user.id,
+                &user.scope,
+                "conversation",
+                &conversation.id,
+            )
+            .await?
+        {
+            return Ok("对话不存在或无权访问。".into());
+        }
+        state
+            .db
+            .delete_conversation(&conversation.id)
+            .await?;
+        return Ok(format!("已删除对话：{}", conversation.id));
+    }
+    if matches!(text, "新对话" | "new" | "清空" | "clear") {
+        if let Some(denied) = permission_denied(user, &["agent:execute", "chat:read", "chat:write"]) {
+            return Ok(denied);
+        }
+        let previous = current_robot_session(state, &session_key).await?;
+        let role_name = previous
+            .as_ref()
+            .map(|session| session.role_name.clone())
+            .unwrap_or_else(|| "默认".into());
+        let conversation = state
+            .db
+            .create_conversation(&user.id, "机器人对话", "")
+            .await?;
+        if role_name != "默认" {
+            state
+                .db
+                .update_conversation_role(&conversation.id, &role_name)
+                .await?;
+        }
+        write_robot_session(
+            state,
+            &session_key,
+            &conversation.id,
+            &role_name,
+            "rust_native",
+        )
+        .await?;
         return Ok(format!("已创建新对话：{}", conversation.id));
     }
-    let conversation_id = sqlx::query_scalar::<_, String>(
-        "SELECT conversation_id FROM robot_user_sessions WHERE session_key = ?",
-    )
-    .bind(&session_key)
-    .fetch_optional(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?;
+    if let Some(denied) = permission_denied(user, &["agent:execute", "chat:read", "chat:write"]) {
+        return Ok(denied);
+    }
+    let existing = current_robot_session(state, &session_key).await?;
+    let conversation_id = match existing.as_ref() {
+        Some(session) => {
+            if !state
+                .db
+                .user_can_access(
+                    &user.id,
+                    &user.scope,
+                    "conversation",
+                    &session.conversation_id,
+                )
+                .await?
+            {
+                sqlx::query("DELETE FROM robot_user_sessions WHERE session_key = ?")
+                    .bind(&session_key)
+                    .execute(state.db.pool())
+                    .await?;
+                None
+            } else {
+                Some(session.conversation_id.clone())
+            }
+        }
+        None => None,
+    };
+    let role_name = existing
+        .as_ref()
+        .map(|session| session.role_name.as_str())
+        .filter(|role| !role.is_empty() && *role != "默认");
+    let orchestration = match robot_orchestration_mode(state) {
+        Ok(mode) => mode,
+        Err(_) => return Ok("机器人多代理配置无效，请联系管理员。".into()),
+    };
     let response = state
         .runtime
         .chat(
-            &owner_id,
+            &user.id,
             ChatRequest {
                 conversation_id,
                 message: text.to_owned(),
-                model: None,
+                role: role_name.map(str::to_owned),
+                orchestration,
+                ..Default::default()
             },
         )
         .await
         .map_err(ApiError::from)?;
-    sqlx::query(
-        "INSERT INTO robot_user_sessions (session_key, conversation_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_key) DO UPDATE SET conversation_id = excluded.conversation_id, updated_at = excluded.updated_at",
+    write_robot_session(
+        state,
+        &session_key,
+        &response.conversation_id,
+        role_name.unwrap_or("默认"),
+        "rust_native",
     )
-    .bind(&session_key)
-    .bind(&response.conversation_id)
+    .await?;
+    Ok(response.assistant_message.content)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RobotAuthMode {
+    UserBinding,
+    ServiceAccount,
+}
+
+impl RobotAuthMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UserBinding => "user_binding",
+            Self::ServiceAccount => "service_account",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RobotAuthPolicy {
+    mode: RobotAuthMode,
+    service_user_id: String,
+    allowed_external_users: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RobotBindingState {
+    Bound,
+    Allowlisted,
+}
+
+#[derive(Debug)]
+enum RobotAuthorization {
+    Authorized {
+        mode: RobotAuthMode,
+        user: UserAuthRow,
+        alerts_only: bool,
+        binding_state: RobotBindingState,
+    },
+    Unbound {
+        mode: RobotAuthMode,
+    },
+    Rejected {
+        mode: RobotAuthMode,
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RobotSession {
+    conversation_id: String,
+    role_name: String,
+    agent_mode: String,
+}
+
+fn robot_auth_policy(state: &AppState, platform: &str) -> Result<RobotAuthPolicy, String> {
+    let config = robot_config(state, platform);
+    let auth = config.get("auth").cloned().unwrap_or_else(|| json!({}));
+    let mode = match auth
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("user_binding")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "user_binding" => RobotAuthMode::UserBinding,
+        "service_account" => RobotAuthMode::ServiceAccount,
+        _ => return Err("unsupported robot auth mode".into()),
+    };
+    let service_user_id = auth
+        .get("service_user_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let allowed_external_users = auth
+        .get("allowed_external_users")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if mode == RobotAuthMode::ServiceAccount
+        && (service_user_id.is_empty()
+            || allowed_external_users.is_empty()
+            || allowed_external_users
+                .iter()
+                .any(|value| value.contains('*')))
+    {
+        return Err("service-account policy is incomplete or contains a wildcard".into());
+    }
+    Ok(RobotAuthPolicy {
+        mode,
+        service_user_id,
+        allowed_external_users,
+    })
+}
+
+async fn resolve_robot_authorization(
+    state: &AppState,
+    platform: &str,
+    external_user_id: &str,
+    policy: &RobotAuthPolicy,
+) -> Result<RobotAuthorization, ApiError> {
+    match policy.mode {
+        RobotAuthMode::ServiceAccount => {
+            if !policy
+                .allowed_external_users
+                .iter()
+                .any(|allowed| allowed == external_user_id)
+            {
+                return Ok(RobotAuthorization::Rejected {
+                    mode: policy.mode,
+                    reason: "发送者不在服务账号白名单中",
+                });
+            }
+            let user = state
+                .db
+                .find_user_for_auth_by_id(&policy.service_user_id)
+                .await?;
+            match user.filter(|user| user.enabled) {
+                Some(user) => Ok(RobotAuthorization::Authorized {
+                    mode: policy.mode,
+                    user,
+                    alerts_only: false,
+                    binding_state: RobotBindingState::Allowlisted,
+                }),
+                None => Ok(RobotAuthorization::Rejected {
+                    mode: policy.mode,
+                    reason: "服务账号不存在或已被禁用",
+                }),
+            }
+        }
+        RobotAuthMode::UserBinding => {
+            let binding = sqlx::query(
+                "SELECT rbac_user_id, alerts_only FROM robot_user_bindings WHERE platform = ? AND external_user_id = ? AND enabled = 1",
+            )
+            .bind(platform)
+            .bind(external_user_id)
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(DatabaseError::from)?;
+            let Some(binding) = binding else {
+                return Ok(RobotAuthorization::Unbound { mode: policy.mode });
+            };
+            let user = state
+                .db
+                .find_user_for_auth_by_id(&binding.get::<String, _>("rbac_user_id"))
+                .await?;
+            match user.filter(|user| user.enabled) {
+                Some(user) => Ok(RobotAuthorization::Authorized {
+                    mode: policy.mode,
+                    user,
+                    alerts_only: binding.get::<i64, _>("alerts_only") != 0,
+                    binding_state: RobotBindingState::Bound,
+                }),
+                None => Ok(RobotAuthorization::Rejected {
+                    mode: policy.mode,
+                    reason: "绑定用户不存在或已被禁用",
+                }),
+            }
+        }
+    }
+}
+
+fn permission_denied(user: &UserAuthRow, permissions: &[&str]) -> Option<String> {
+    let missing = permissions
+        .iter()
+        .filter(|permission| {
+            !user
+                .permissions
+                .iter()
+                .any(|granted| granted == **permission)
+        })
+        .copied()
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "鉴权失败：RBAC 权限不足，缺少 {}。",
+            missing.join("、")
+        ))
+    }
+}
+
+fn robot_identity_text(
+    platform: &str,
+    external_user_id: &str,
+    mode: RobotAuthMode,
+    binding_state: Option<RobotBindingState>,
+    alerts_only: bool,
+    user: Option<&UserAuthRow>,
+) -> String {
+    let mut lines = vec![
+        format!("平台：{platform}"),
+        format!("发送者 ID：{external_user_id}"),
+        format!("鉴权模式：{}", mode.as_str()),
+        format!(
+            "绑定状态：{}",
+            match binding_state {
+                Some(RobotBindingState::Bound) => "已绑定",
+                Some(RobotBindingState::Allowlisted) => "服务账号白名单已授权",
+                None => match mode {
+                    RobotAuthMode::UserBinding => "未绑定",
+                    RobotAuthMode::ServiceAccount => "未获白名单授权",
+                },
+            }
+        ),
+        format!("告警专用：{}", if alerts_only { "是" } else { "否" }),
+    ];
+    if let Some(user) = user {
+        let display_name = if user.display_name.trim().is_empty() {
+            &user.username
+        } else {
+            &user.display_name
+        };
+        lines.extend([
+            "鉴权状态：已授权".into(),
+            format!("实际身份：{display_name}（{}）", user.username),
+            format!("RBAC User ID：{}", user.id),
+            format!("平台角色：{}", display_or_none(&user.roles)),
+            format!("资源范围：{}", user.scope),
+            format!("有效权限：{}", user.permissions.len()),
+        ]);
+    } else {
+        lines.push("鉴权状态：未授权".into());
+    }
+    lines.join("\n")
+}
+
+fn display_or_none(values: &[String]) -> String {
+    if values.is_empty() {
+        "无".into()
+    } else {
+        values.join("、")
+    }
+}
+
+fn robot_help() -> String {
+    [
+        "可用命令：",
+        "绑定 <绑定码> / bind <code>：绑定当前平台账号",
+        "解绑 / unbind：解除当前绑定",
+        "身份 / whoami：查看当前发送者与有效 RBAC 身份",
+        "帮助 / help：查看本帮助",
+        "列表 / 对话列表 / list：列出可访问对话",
+        "切换 <对话ID> / 继续 <对话ID>：切换当前对话",
+        "新对话 / 清空：创建新对话",
+        "当前 / current：查看当前对话",
+        "停止 / stop：中断当前对话的任务",
+        "角色 / 角色列表 / roles：列出可用角色",
+        "角色 <角色名> / 切换角色 <角色名>：切换当前角色",
+        "删除 <对话ID> / delete <对话ID>：删除可访问对话",
+        "版本 / version：查看服务版本",
+        "其他文本：直接发送给 AI 执行安全分析任务",
+    ]
+    .join("\n")
+}
+
+fn available_robot_roles(state: &AppState) -> Result<Vec<String>, ApiError> {
+    let document = state
+        .config_document
+        .read()
+        .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
+    Ok(crate::roles::load_roles(state, &document)
+        .into_iter()
+        .filter(|(_, role)| {
+            role.get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        })
+        .map(|(name, _)| name)
+        .collect())
+}
+
+async fn current_robot_session(
+    state: &AppState,
+    session_key: &str,
+) -> Result<Option<RobotSession>, ApiError> {
+    let row = sqlx::query(
+        "SELECT conversation_id, role_name, agent_mode FROM robot_user_sessions WHERE session_key = ?",
+    )
+    .bind(session_key)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    Ok(row.map(|row| RobotSession {
+        conversation_id: row.get("conversation_id"),
+        role_name: row.get("role_name"),
+        agent_mode: row.get("agent_mode"),
+    }))
+}
+
+async fn write_robot_session(
+    state: &AppState,
+    session_key: &str,
+    conversation_id: &str,
+    role_name: &str,
+    agent_mode: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO robot_user_sessions (session_key, conversation_id, role_name, agent_mode, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_key) DO UPDATE SET conversation_id = excluded.conversation_id, role_name = excluded.role_name, agent_mode = excluded.agent_mode, updated_at = excluded.updated_at",
+    )
+    .bind(session_key)
+    .bind(conversation_id)
+    .bind(role_name)
+    .bind(agent_mode)
     .bind(sqlite_time_now())
     .execute(state.db.pool())
     .await
     .map_err(DatabaseError::from)?;
-    Ok(response.assistant_message.content)
+    Ok(())
 }
 
 async fn wechat_qrcode(
@@ -884,5 +1569,27 @@ mod tests {
         );
         assert!(wecom_accept_fresh_request(&timestamp, &nonce, &signature));
         assert!(!wecom_accept_fresh_request(&timestamp, &nonce, &signature));
+    }
+
+    #[test]
+    fn robot_default_mode_honors_multi_agent_configuration() {
+        let deep: serde_yaml::Value = serde_yaml::from_str(
+            "multi_agent:\n  enabled: true\n  robot_default_agent_mode: plan_execute\n",
+        )
+        .unwrap();
+        assert_eq!(
+            robot_orchestration_from_document(&deep).unwrap().as_deref(),
+            Some("plan_execute")
+        );
+
+        let disabled: serde_yaml::Value = serde_yaml::from_str(
+            "multi_agent:\n  enabled: false\n  robot_default_agent_mode: supervisor\n",
+        )
+        .unwrap();
+        assert!(robot_orchestration_from_document(&disabled).unwrap().is_none());
+
+        let invalid: serde_yaml::Value =
+            serde_yaml::from_str("multi_agent:\n  robot_default_agent_mode: invalid\n").unwrap();
+        assert!(robot_orchestration_from_document(&invalid).is_err());
     }
 }

@@ -677,6 +677,8 @@ mod tests {
             execution_id: "run:call".into(),
             cancel,
             session_entry_id: None,
+            model: None,
+            tools: None,
         }
     }
 

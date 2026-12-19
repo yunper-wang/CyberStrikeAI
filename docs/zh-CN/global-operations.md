@@ -37,6 +37,15 @@
 
 归档使用独立口令加密，部署主密钥不进入备份，仅记录指纹供校验。恢复前需停止服务并在目标机器验证归档路径、类型、哈希、主密钥指纹与 SQLite 完整性。备份不包含外部 ASM 服务、远端 MCP 数据或第三方插件独立数据库和容器卷。
 
+实际操作时先离线解包到空目录：
+
+```bash
+CSAI_BACKUP_PASSPHRASE='<passphrase>' \
+  ./rust/target/release/csai-server --restore-backup backup.csai-backup --restore-to /tmp/csai-restore
+```
+
+命令会验证加密头、清单和逐文件哈希后提取 `data/`、`workspace/` 等逻辑根，并生成 `manifest.json`。确认清单中的 `roots` 映射和数据库完整性后，再停止服务并替换目标实例数据。
+
 ## 任务容器
 
 任务容器使用非 root 用户、只读根文件系统、独立临时目录、最小 capabilities 与内存/CPU/PID 限制。文件访问必须经过主机侧路径检查。

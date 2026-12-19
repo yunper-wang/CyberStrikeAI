@@ -1,0 +1,124 @@
+groups:
+  - name: cyberstrikeai-availability
+    rules:
+      - alert: CyberStrikeAIDown
+        expr: up{job="cyberstrikeai"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI target is unreachable
+          description: Prometheus has been unable to scrape CyberStrikeAI for more than 2 minutes.
+
+      - alert: CyberStrikeAIDatabaseUnavailable
+        expr: csai_db_up{job="cyberstrikeai"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI database is unavailable
+          description: The readiness query against SQLite is failing.
+
+  - name: cyberstrikeai-traffic
+    rules:
+      - alert: CyberStrikeAIHigh5xxRate
+        expr: |
+          (
+            sum(rate(csai_http_errors_total{job="cyberstrikeai"}[5m]))
+            /
+            clamp_min(sum(rate(csai_http_requests_total{job="cyberstrikeai"}[5m])), 1e-9)
+          ) > 0.05
+          and on()
+          sum(rate(csai_http_requests_total{job="cyberstrikeai"}[5m])) >= 0.1
+        for: 5m
+        labels:
+          severity: critical
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI 5xx error rate exceeded 5%
+          description: Server-side HTTP failures have stayed above 5% for 5 minutes.
+
+      - alert: CyberStrikeAIHighAverageLatency
+        expr: |
+          (
+            rate(csai_http_request_duration_seconds_sum{job="cyberstrikeai"}[5m])
+            /
+            clamp_min(rate(csai_http_request_duration_seconds_count{job="cyberstrikeai"}[5m]), 1e-9)
+          ) > 2
+          and on()
+          rate(csai_http_request_duration_seconds_count{job="cyberstrikeai"}[5m]) >= 0.1
+        for: 10m
+        labels:
+          severity: warning
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI average request latency exceeded 2 seconds
+          description: Average HTTP latency has remained above 2 seconds for 10 minutes.
+
+      - alert: CyberStrikeAIHighInFlightRequests
+        expr: csai_http_in_flight_requests{job="cyberstrikeai"} > 100
+        for: 10m
+        labels:
+          severity: warning
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI has a sustained high number of in-flight requests
+          description: More than 100 requests have remained in flight for 10 minutes.
+
+  - name: cyberstrikeai-runtime
+    rules:
+      - alert: CyberStrikeAIHighToolFailureRate
+        expr: |
+          (
+            sum(csai_tool_executions_failed_total{job="cyberstrikeai"})
+            /
+            clamp_min(sum(csai_tool_executions_total{job="cyberstrikeai"}), 1)
+          ) > 0.20
+          and on()
+          sum(csai_tool_executions_total{job="cyberstrikeai"}) >= 20
+        for: 10m
+        labels:
+          severity: warning
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI tool failure rate exceeded 20%
+          description: At least 20 persisted tool executions exist and more than 20% failed.
+
+      - alert: CyberStrikeAIToolExecutionsStuck
+        expr: csai_tool_executions_running{job="cyberstrikeai"} > 20
+        for: 15m
+        labels:
+          severity: warning
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI has many persisted running tool executions
+          description: More than 20 tool executions have remained in running state for 15 minutes.
+
+      - alert: CyberStrikeAIInterruptedRunsDetected
+        expr: csai_runtime_runs_interrupted_total{job="cyberstrikeai"} > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI detected interrupted runtime runs
+          description: Restart recovery marked one or more async runs as interrupted.
+
+      - alert: CyberStrikeAIHighRunFailureRate
+        expr: |
+          (
+            sum(csai_runtime_runs_failed_total{job="cyberstrikeai"})
+            /
+            clamp_min(sum(csai_runtime_runs_total{job="cyberstrikeai"}), 1)
+          ) > 0.20
+          and on()
+          sum(csai_runtime_runs_total{job="cyberstrikeai"}) >= 10
+        for: 10m
+        labels:
+          severity: warning
+          service: cyberstrikeai
+        annotations:
+          summary: CyberStrikeAI async run failure rate exceeded 20%
+          description: At least 10 persisted async runs exist and more than 20% failed.

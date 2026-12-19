@@ -12,7 +12,9 @@ CyberStrikeAI 的唯一运行时实现位于 `rust/crates/agent-runtime`，并�
 - Mission checkpoint 持久化：每轮保存 Worker 与 Reviewer 结果，中断恢复不会重跑已完成 Worker。
 - `tools/*.yaml` 本地安全工具配方通过 `agent-tool-recipes` 加载并直接执行，不经过 shell 拼接。
 - 异步 Run 持久化到 SQLite：状态写入 `agent_async_runs`，事件写入 `agent_run_events`；支持 `Idempotency-Key` 重放与重启恢复。
-- 产品 API：`POST /api/runtime/missions`、`GET /api/runtime/missions/{mission_id}`、`GET /api/runtime/evidence?missionId=...`。
+- 产品 API：`GET/POST /api/runtime/missions`、`GET /api/runtime/missions/{mission_id}`、`GET /api/runtime/evidence?missionId=...`。
+- 产品前端：`智能体 → 任务验收` 展示 Mission 列表、持久化 checkpoint、独立复核 verdict 和真实工具证据，并支持提交新的验收 Mission。
+- 生产观测：`GET /readyz` 检查 SQLite，`GET /metrics` 输出 Prometheus 指标；可选 `CSAI_METRICS_TOKEN` 保护指标端口。抓取与告警示例位于 `ops/prometheus/`。
 - stdio JSONL 与 HTTP 宿主协议由 `agent-host` 提供。
 
 ## 运行与验证
@@ -23,5 +25,16 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run -p csai-server -- --config ../config.yaml
 ```
+
+完整质量门禁与已部署实例验收：
+
+```sh
+bash scripts/run-production-acceptance.sh
+CSAI_ACCEPTANCE_PASSWORD='<admin-password>' \
+  bash scripts/run-production-acceptance.sh --live \
+  --base-url https://127.0.0.1:8080 --insecure --provider-smoke
+```
+
+验收脚本覆盖并发负载、稳定性、`CSAIBKP1` 导出/解密校验，以及可选的默认模型真实 Runtime 对话。两个原生 C2 重型测试会真实编译并运行 payload，发布前需执行 `rust/README.md` 中的 `--ignored` 命令。
 
 产品服务完整能力、配置项与已知运行边界见 [`rust/README.md`](../../rust/README.md)。多代理模式见 [单代理与多代理运行时](multi-agent-runtime.md)。

@@ -63,6 +63,11 @@ CREATE TABLE IF NOT EXISTS rbac_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_rbac_sessions_user ON rbac_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_rbac_sessions_expires ON rbac_sessions(expires_unix);
+CREATE TABLE IF NOT EXISTS chat_upload_owners (
+    relative_path TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    created_at DATETIME NOT NULL
+);
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -992,6 +997,22 @@ impl Database {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn update_conversation_role(
+        &self,
+        id: &str,
+        role_name: &str,
+    ) -> Result<bool, DatabaseError> {
+        let result = sqlx::query(
+            "UPDATE conversations SET role_name = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(role_name.trim())
+        .bind(sqlite_time_now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(result.rows_affected() > 0)
     }
 

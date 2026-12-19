@@ -298,6 +298,22 @@ async fn boots_complete_schema_and_serves_health_and_auth() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["backend"], "rust");
 
+    let (status, body) = call(&app, Method::GET, "/readyz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ready");
+    assert_eq!(body["database"], "ok");
+
+    let (status, headers, metrics) = call_text(&app, Method::GET, "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/plain")));
+    assert!(metrics.contains("csai_up 1"));
+    assert!(metrics.contains("csai_db_up 1"));
+    assert!(metrics.contains("csai_http_requests_total "));
+    assert!(metrics.contains("csai_tool_executions_total "));
+
     let table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
@@ -1007,6 +1023,321 @@ async fn rbac_admin_manages_users_roles_and_resource_assignments() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+async fn insert_robot_test_user(
+    app: &TestApp,
+    user_id: &str,
+    username: &str,
+    role_id: &str,
+    role_name: &str,
+) {
+    let now = csai_server::db::sqlite_time_now();
+    let password_hash = bcrypt::hash("robot-password", 4).expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 1, 0, ?, ?)
+        "#,
+    )
+    .bind(user_id)
+    .bind(username)
+    .bind(username)
+    .bind(password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert robot user");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_roles
+            (id, name, description, scope, is_system, created_at, updated_at)
+        VALUES (?, ?, '', 'assigned', 0, ?, ?)
+        "#,
+    )
+    .bind(role_id)
+    .bind(role_name)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert robot role");
+    sqlx::query(
+        "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(role_id)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("assign robot role");
+}
+
+#[tokio::test]
+async fn robot_service_account_and_user_binding_enforce_fresh_rbac() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let admin_id: String = sqlx::query_scalar("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin id");
+    insert_robot_test_user(
+        &app,
+        "robot-user",
+        "robot-user",
+        "robot-role",
+        "机器人用户",
+    )
+    .await;
+    let now = csai_server::db::sqlite_time_now();
+    sqlx::query(
+        r#"
+        INSERT INTO robot_user_bindings
+            (id, alerts_only, platform, external_user_id, rbac_user_id, enabled, created_at, updated_at)
+        VALUES ('binding-1', 0, 'wechat', 'bound-sender', 'robot-user', 1, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert binding");
+
+    {
+        let mut document = app
+            .state
+            .config_document
+            .write()
+            .expect("config lock");
+        let root = document.as_mapping_mut().expect("config mapping");
+        root.insert(
+            serde_yaml::Value::String("robots".into()),
+            serde_yaml::to_value(json!({
+                "telegram": {
+                    "enabled": true,
+                    "auth": {
+                        "mode": "service_account",
+                        "service_user_id": admin_id,
+                        "allowed_external_users": ["sender-exact"]
+                    }
+                },
+                "wechat": {
+                    "enabled": true,
+                    "auth": { "mode": "user_binding" }
+                }
+            }))
+            .expect("robot config YAML"),
+        );
+    }
+
+    let (status, allowed) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "telegram",
+            "user_id": "sender-exact",
+            "text": "whoami"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{allowed}");
+    let reply = allowed["reply"].as_str().expect("reply");
+    assert!(reply.contains("鉴权状态：已授权"));
+    assert!(reply.contains("service_account"));
+    assert!(reply.contains(&admin_id));
+
+    let (_, rejected) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "telegram",
+            "user_id": "SENDER-EXACT",
+            "text": "whoami"
+        })),
+    )
+    .await;
+    let rejected = rejected["reply"].as_str().expect("reply");
+    assert!(rejected.contains("鉴权状态：未授权"));
+    assert!(!rejected.contains(&admin_id));
+    assert!(!rejected.contains("实际身份"));
+
+    let (_, bind_rejected) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "telegram",
+            "user_id": "sender-exact",
+            "text": "绑定 ABCD-1234"
+        })),
+    )
+    .await;
+    assert!(bind_rejected["reply"]
+        .as_str()
+        .is_some_and(|reply| reply.contains("不接受绑定命令")));
+
+    let (_, identity) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "wechat",
+            "user_id": "bound-sender",
+            "text": "whoami"
+        })),
+    )
+    .await;
+    let identity = identity["reply"].as_str().expect("reply");
+    assert!(identity.contains("鉴权状态：已授权"));
+    assert!(identity.contains("有效权限：0"));
+
+    let (_, denied) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "wechat",
+            "user_id": "bound-sender",
+            "text": "hello"
+        })),
+    )
+    .await;
+    assert!(denied["reply"]
+        .as_str()
+        .is_some_and(|reply| reply.contains("RBAC 权限不足") && reply.contains("agent:execute")));
+
+    for permission in ["agent:execute", "chat:read", "chat:write"] {
+        sqlx::query(
+            "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('robot-role', ?, ?)",
+        )
+        .bind(permission)
+        .bind(csai_server::db::sqlite_time_now())
+        .execute(app.state.db.pool())
+        .await
+        .expect("grant robot permission");
+    }
+    let (_, echoed) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "wechat",
+            "user_id": "bound-sender",
+            "text": "hello after grant"
+        })),
+    )
+    .await;
+    assert_eq!(echoed["reply"], "hello after grant");
+
+    sqlx::query("UPDATE rbac_users SET enabled = 0 WHERE id = 'robot-user'")
+        .execute(app.state.db.pool())
+        .await
+        .expect("disable robot user");
+    let (_, disabled) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "wechat",
+            "user_id": "bound-sender",
+            "text": "whoami"
+        })),
+    )
+    .await;
+    let disabled = disabled["reply"].as_str().expect("reply");
+    assert!(disabled.contains("鉴权状态：未授权"));
+    assert!(!disabled.contains("robot-user"));
+}
+
+#[tokio::test]
+async fn robot_binding_code_is_single_use() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    {
+        let mut document = app
+            .state
+            .config_document
+            .write()
+            .expect("config lock");
+        let root = document.as_mapping_mut().expect("config mapping");
+        root.insert(
+            serde_yaml::Value::String("robots".into()),
+            serde_yaml::to_value(json!({
+                "wechat": {
+                    "enabled": true,
+                    "auth": { "mode": "user_binding" }
+                }
+            }))
+            .expect("robot config YAML"),
+        );
+    }
+    let (status, binding) = call(
+        &app,
+        Method::POST,
+        "/api/auth/robot-binding-code",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{binding}");
+    let code = binding["code"].as_str().expect("binding code");
+    let command = format!("绑定 {code}");
+    let (_, first) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "wechat",
+            "user_id": "new-sender",
+            "text": command
+        })),
+    )
+    .await;
+    assert!(first["reply"]
+        .as_str()
+        .is_some_and(|reply| reply.contains("绑定成功")));
+    let (_, second) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "wechat",
+            "user_id": "other-sender",
+            "text": command
+        })),
+    )
+    .await;
+    assert!(second["reply"]
+        .as_str()
+        .is_some_and(|reply| reply.contains("已使用或已过期")));
+    let (_, identity) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "wechat",
+            "user_id": "new-sender",
+            "text": "whoami"
+        })),
+    )
+    .await;
+    assert!(identity["reply"]
+        .as_str()
+        .is_some_and(|reply| reply.contains("鉴权状态：已授权")));
+}
+
 #[tokio::test]
 async fn runtime_mission_api_verifies_with_real_evidence_and_persists_checkpoint() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1069,6 +1400,7 @@ async fn runtime_mission_api_verifies_with_real_evidence_and_persists_checkpoint
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mission"]["missionId"], "api-mission");
     assert_eq!(body["mission"]["status"], "verified");
     assert_eq!(body["mission"]["response"], "worker completed");
     assert_eq!(body["mission"]["iterations"].as_array().map(Vec::len), Some(1));
@@ -1088,11 +1420,26 @@ async fn runtime_mission_api_verifies_with_real_evidence_and_persists_checkpoint
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{checkpoint}");
+    assert_eq!(checkpoint["mission"]["contract"]["missionId"], "api-mission");
     assert_eq!(checkpoint["mission"]["status"], "verified");
     assert_eq!(
         checkpoint["mission"]["finalReview"]["verdicts"][0]["evidenceIds"][0],
         evidence_id
     );
+
+    let (status, missions) = call(
+        &app,
+        Method::GET,
+        "/api/runtime/missions?limit=10",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{missions}");
+    assert_eq!(missions["count"], 1);
+    assert_eq!(missions["missions"][0]["contract"]["missionId"], "api-mission");
+    assert_eq!(missions["missions"][0]["status"], "verified");
+    assert!(missions["missions"][0]["updatedAtMs"].as_u64().is_some());
 
     let (status, evidence) = call(
         &app,
@@ -1578,6 +1925,283 @@ async fn config_api_masks_secrets_preserves_unknown_sections_and_writes_atomical
     assert!(stored.contains("http_proxy: http://127.0.0.1:8080"));
     assert!(stored.contains("unknown_legacy_module"));
     assert!(std::path::PathBuf::from(format!("{}.backup", config_path.display())).exists());
+}
+
+#[tokio::test]
+async fn config_ai_channel_create_edit_delete_persists_without_dropping_secrets() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, created) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai_channel": {
+                "create": true,
+                "channel_id": "backup",
+                "name": "备用通道",
+                "provider": "openai_compatible",
+                "base_url": "https://backup.example.test/v1",
+                "api_key": "fixture-backup-key",
+                "model": "backup-model",
+                "context_window": 32768
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["config"]["ai"]["default_channel"], "primary");
+    assert_eq!(
+        created["config"]["ai"]["channels"]["backup"]["model"],
+        "backup-model"
+    );
+    assert_eq!(
+        created["config"]["ai"]["channels"]["backup"]["api_key"],
+        "***"
+    );
+
+    let (status, config) = call(
+        &app,
+        Method::GET,
+        "/api/config",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert_eq!(
+        config["ai"]["channels"]["backup"]["context_window"],
+        32768
+    );
+    let config_path = app.state.config_path.as_ref().expect("config path");
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("backup-model"));
+    assert!(stored.contains("fixture-backup-key"));
+    assert!(stored.contains("stored-secret"));
+
+    let (status, edited) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai_channel": {
+                "channel_id": "backup",
+                "name": "手动模型",
+                "model": "manual-model",
+                "context_window": 65536,
+                "api_key": "********"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["config"]["ai"]["default_channel"], "primary");
+    assert_eq!(
+        edited["config"]["ai"]["channels"]["backup"]["model"],
+        "manual-model"
+    );
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("fixture-backup-key"));
+
+    for payload in [
+        json!({"ai_channel": {"channel_id": "backup", "max_total_tokens": -1}}),
+        json!({"ai_channel": {"channel_id": "missing", "model": "unused"}}),
+        json!({"ai_channel": {"create": true, "channel_id": "backup", "model": "duplicate"}}),
+        json!({"ai_channel": {"create": true, "channel_id": "Back_up", "model": "invalid-id"}}),
+        json!({"ai_channel": {"create": true, "channel_id": "empty-model", "model": "  "}}),
+        json!({"ai_channel": {"create": true, "channel_id": "masked", "model": "model", "api_key": "********"}}),
+    ] {
+        let (status, rejected) = call(
+            &app,
+            Method::PUT,
+            "/api/config",
+            Some(&token),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    }
+
+    let (status, promoted) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({"ai_channel": {"channel_id": "backup", "make_default": true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(
+        promoted["config"]["ai"]["default_channel"],
+        "backup"
+    );
+
+    let (status, rejected) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({"ai_channel": {"channel_id": "backup", "delete": true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+
+    let (status, rejected) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai_channel": {
+                "channel_id": "backup",
+                "delete": true,
+                "make_default": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+
+    let (status, deleted) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({"ai_channel": {"channel_id": "primary", "delete": true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert!(deleted["config"]["ai"]["channels"]["primary"].is_null());
+    assert_eq!(
+        deleted["config"]["ai"]["channels"]["backup"]["model"],
+        "manual-model"
+    );
+
+    let (status, rejected) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({"ai_channel": {"channel_id": "backup", "delete": true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("manual-model"));
+    assert!(stored.contains("fixture-backup-key"));
+}
+
+#[tokio::test]
+async fn config_probe_endpoints_use_live_channel_secret_and_upstream_metadata() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("probe mock listener");
+    let address = listener.local_addr().expect("probe mock address");
+    let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mock_app = Router::new().route(
+        "/v1/models",
+        axum::routing::get({
+            let seen_auth = seen_auth.clone();
+            move |headers: HeaderMap| {
+                let seen_auth = seen_auth.clone();
+                async move {
+                    if let Some(auth) = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        seen_auth.lock().expect("auth lock").push(auth.to_owned());
+                    }
+                    axum::Json(json!({
+                        "data": [
+                            {"id": "model-a", "context_window": 131072},
+                            {"id": "model-b"}
+                        ]
+                    }))
+                }
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("serve probe mock");
+    });
+
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let base_url = format!("http://{address}/v1");
+    let (status, created) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai_channel": {
+                "create": true,
+                "channel_id": "probe-channel",
+                "name": "探测通道",
+                "provider": "openai_compatible",
+                "base_url": base_url,
+                "api_key": "fixture-probe-key",
+                "model": "model-a"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    let (status, listed) = call(
+        &app,
+        Method::POST,
+        "/api/config/list-models",
+        Some(&token),
+        Some(json!({
+            "channel_id": "probe-channel",
+            "provider": "openai_compatible",
+            "base_url": base_url,
+            "api_key": "***"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["success"], true);
+    assert_eq!(listed["supported"], true);
+    assert_eq!(listed["models"], json!(["model-a", "model-b"]));
+    assert_eq!(listed["count"], 2);
+    assert_eq!(
+        listed["model_defaults"]["model-a"]["context_window"],
+        131072
+    );
+    assert!(
+        seen_auth
+            .lock()
+            .expect("auth lock")
+            .iter()
+            .any(|auth| auth == "Bearer fixture-probe-key")
+    );
+
+    let (status, detected) = call(
+        &app,
+        Method::POST,
+        "/api/config/detect-context",
+        Some(&token),
+        Some(json!({
+            "channel_id": "probe-channel",
+            "provider": "openai_compatible",
+            "base_url": base_url,
+            "api_key": "***",
+            "model": "model-a"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detected}");
+    assert_eq!(detected["success"], true);
+    assert_eq!(detected["context_window"], 131072);
+    assert_eq!(detected["context_source"], "openai_models_context_window");
+    assert_eq!(detected["context_backend"], "openai_compatible");
 }
 
 #[test]
@@ -2912,6 +3536,99 @@ async fn chat_uploads_manage_content_rename_export_and_delete() {
     .await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["total"], 0);
+}
+
+#[tokio::test]
+async fn chat_uploads_enforce_rbac_and_conversation_access() {
+    let app = test_app().await;
+    let admin_token = login(&app, "admin", "admin-password").await;
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&admin_token),
+        Some(json!({ "title": "Private upload target" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().unwrap();
+
+    let now = csai_server::db::sqlite_time_now();
+    let password_hash = bcrypt::hash("upload-password", 4).expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES ('upload-user', 'uploader', 'Uploader', ?, 1, 0, ?, ?)
+        "#,
+    )
+    .bind(password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert upload user");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_roles
+            (id, name, description, scope, is_system, created_at, updated_at)
+        VALUES ('upload-role', 'Uploader', '', 'assigned', 0, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert upload role");
+    sqlx::query(
+        "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('upload-user', 'upload-role', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("assign upload role");
+    sqlx::query(
+        "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('upload-role', 'chat:write', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("grant upload permission");
+    let uploader_token = login(&app, "uploader", "upload-password").await;
+
+    let boundary = "upload-access-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"conversationId\"\r\n\r\n{conversation_id}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"private.txt\"\r\nContent-Type: text/plain\r\n\r\nprivate\r\n\
+         --{boundary}--\r\n"
+    );
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/chat-uploads")
+        .header(header::AUTHORIZATION, format!("Bearer {uploader_token}"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let response = app
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("upload response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/chat-uploads",
+        Some(&uploader_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -6883,6 +7600,172 @@ async fn backup_api_exports_and_inspects_encrypted_archives_without_secret_keys(
         "/api/config/backup/export",
         &token,
         Some(json!({"passphrase": "short"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let backup_path = app._temp.path().join("offline-restore.csai-backup");
+    std::fs::write(&backup_path, &backup).expect("write backup for restore");
+    let restore_dir = app._temp.path().join("offline-restore");
+    let restored = csai_server::backup::restore_backup_file(
+        &backup_path,
+        passphrase,
+        &restore_dir,
+    )
+    .expect("offline restore");
+    assert_eq!(restored.manifest.format, 1);
+    assert!(restored.restored_entries >= 2);
+    assert!(restore_dir.join("data/conversations.db").is_file());
+    let restored_note = restored
+        .manifest
+        .entries
+        .iter()
+        .find(|entry| entry.name.ends_with("backup-note.txt"))
+        .expect("backup note entry");
+    assert!(restore_dir.join(&restored_note.name).is_file());
+    assert!(restore_dir.join("manifest.json").is_file());
+    assert!(restored
+        .manifest
+        .entries
+        .iter()
+        .all(|entry| !entry.name.ends_with("secrets.key")));
+    let second_restore = csai_server::backup::restore_backup_file(
+        &backup_path,
+        passphrase,
+        &restore_dir,
+    );
+    assert!(second_restore.is_err(), "restore must refuse a non-empty destination");
+}
+
+#[tokio::test]
+async fn runtime_chat_honors_frontend_camel_case_fields() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let admin_id: String = sqlx::query_scalar("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin id");
+
+    let roles_dir = app._temp.path().join("roles");
+    std::fs::create_dir_all(&roles_dir).expect("roles dir");
+    std::fs::write(
+        roles_dir.join("CTF.yaml"),
+        "name: CTF\nenabled: true\nuser_prompt: \"Solve with verified evidence.\"\n",
+    )
+    .expect("write role");
+
+    let uploads_dir = app._temp.path().join("chat_uploads");
+    std::fs::create_dir_all(&uploads_dir).expect("uploads dir");
+    let upload_path = uploads_dir.join("evidence.txt");
+    std::fs::write(&upload_path, "observed evidence").expect("write upload");
+    sqlx::query(
+        "INSERT INTO chat_upload_owners (relative_path, owner_user_id, created_at) VALUES (?, ?, ?)",
+    )
+    .bind("evidence.txt")
+    .bind(&admin_id)
+    .bind(csai_server::db::sqlite_time_now())
+    .execute(app.state.db.pool())
+    .await
+    .expect("record upload owner");
+
+    let payload = json!({
+        "message": "inspect the uploaded evidence",
+        "conversationId": "",
+        "aiChannelId": "primary",
+        "role": "CTF",
+        "reasoning": { "mode": "off", "effort": "high" },
+        "hitl": {
+            "enabled": true,
+            "mode": "review_edit",
+            "reviewer": "human",
+            "sensitiveTools": ["write_file", "shell"],
+            "timeoutSeconds": 120
+        },
+        "requireHumanApproval": true,
+        "orchestration": "plan_execute",
+        "attachments": [{
+            "fileName": "evidence.txt",
+            "mimeType": "text/plain",
+            "serverPath": upload_path.display().to_string()
+        }]
+    });
+    let (status, response) = call(&app, Method::POST, "/api/agent", Some(&token), Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let conversation_id = response["conversationId"]
+        .as_str()
+        .expect("conversation id")
+        .to_owned();
+    assert!(response["assistantMessage"]["content"]
+        .as_str()
+        .is_some_and(|content| content.contains("evidence.txt") && content.contains("serverPath")));
+
+    let conversation = app
+        .state
+        .db
+        .get_conversation(&conversation_id, false)
+        .await
+        .expect("conversation")
+        .expect("conversation exists");
+    assert_eq!(conversation.role_name, "CTF");
+    let hitl = app
+        .state
+        .db
+        .get_hitl_conversation_config(&conversation_id)
+        .await
+        .expect("hitl query")
+        .expect("hitl config");
+    assert!(hitl.enabled);
+    assert_eq!(hitl.mode, "approval");
+    assert_eq!(hitl.reviewer, "human");
+    assert_eq!(hitl.sensitive_tools, ["shell", "write_file"]);
+    assert_eq!(hitl.timeout_seconds, 120);
+
+    let (status, second) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(json!({
+            "message": "continue",
+            "conversationId": conversation_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["conversationId"], conversation_id);
+    assert_eq!(
+        app.state
+            .db
+            .get_messages(&conversation_id)
+            .await
+            .expect("messages")
+            .len(),
+        4
+    );
+
+    let (status, error) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(json!({
+            "message": "missing channel",
+            "aiChannelId": "does-not-exist"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error.to_string().contains("does-not-exist"));
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(json!({
+            "message": "invalid orchestration",
+            "orchestration": "not-a-mode"
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

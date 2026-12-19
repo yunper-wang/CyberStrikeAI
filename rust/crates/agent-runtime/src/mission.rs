@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_core::{
     ContentPart, Message, ModelSpec, RunRequest, RuntimeError, StopReason, ToolSpec, Usage,
@@ -281,6 +282,8 @@ pub struct MissionCheckpoint {
     pub version: u32,
     pub contract: MissionContract,
     pub status: MissionStatus,
+    #[serde(default)]
+    pub updated_at_ms: u64,
     pub iterations: Vec<MissionIteration>,
     pub pending_worker: Option<MissionWorkerResult>,
     pub final_review: Option<MissionReview>,
@@ -293,6 +296,7 @@ impl MissionCheckpoint {
             version: 1,
             contract: MissionContract::from_spec(&spec),
             status: MissionStatus::Running,
+            updated_at_ms: now_unix_ms(),
             iterations: Vec::new(),
             pending_worker: None,
             final_review: None,
@@ -359,6 +363,7 @@ pub enum MissionStoreError {
 pub trait MissionStore: Send + Sync {
     async fn save(&self, checkpoint: &MissionCheckpoint) -> Result<(), MissionStoreError>;
     async fn load(&self, mission_id: &str) -> Result<Option<MissionCheckpoint>, MissionStoreError>;
+    async fn list(&self) -> Result<Vec<MissionCheckpoint>, MissionStoreError>;
 }
 
 #[derive(Default)]
@@ -389,6 +394,14 @@ impl MissionStore for InMemoryMissionStore {
             .lock()
             .map_err(|error| MissionStoreError::Backend(error.to_string()))?;
         Ok(checkpoints.get(mission_id).cloned())
+    }
+
+    async fn list(&self) -> Result<Vec<MissionCheckpoint>, MissionStoreError> {
+        let checkpoints = self
+            .checkpoints
+            .lock()
+            .map_err(|error| MissionStoreError::Backend(error.to_string()))?;
+        Ok(checkpoints.values().cloned().collect())
     }
 }
 
@@ -565,6 +578,14 @@ impl MissionStore for JsonlMissionStore {
             .map_err(|error| MissionStoreError::Backend(error.to_string()))?;
         Ok(checkpoints.get(mission_id).cloned())
     }
+
+    async fn list(&self) -> Result<Vec<MissionCheckpoint>, MissionStoreError> {
+        let checkpoints = self
+            .checkpoints
+            .lock()
+            .map_err(|error| MissionStoreError::Backend(error.to_string()))?;
+        Ok(checkpoints.values().cloned().collect())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -632,6 +653,7 @@ impl Mission {
                 let worker = MissionWorkerResult::from_outcome(run_id, outcome);
                 checkpoint.total_usage.add(&worker.usage);
                 checkpoint.pending_worker = Some(worker);
+                checkpoint.updated_at_ms = now_unix_ms();
                 store
                     .save(&checkpoint)
                     .await
@@ -665,6 +687,7 @@ impl Mission {
             } else {
                 MissionStatus::Running
             };
+            checkpoint.updated_at_ms = now_unix_ms();
             store
                 .save(&checkpoint)
                 .await
@@ -906,6 +929,15 @@ fn truncate_chars(content: &str, max_chars: usize) -> String {
         result.push_str("\n...[truncated]");
     }
     result
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Deserialize)]

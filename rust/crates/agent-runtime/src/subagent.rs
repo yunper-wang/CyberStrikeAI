@@ -148,16 +148,18 @@ impl ToolExecutor for SubagentTool {
         let runtime = self.runtime.get().ok_or_else(|| {
             ToolError::Execution("subagent runtime has not been initialized".into())
         })?;
+        let model = context.model.clone().unwrap_or_else(|| self.model.clone());
+        let tools = context.tools.clone().unwrap_or_else(|| self.tools.clone());
         let child_run_id = format!("{}:sub:{}", context.run_id, context.call_id);
         let child_conversation_id = format!("{}:sub", context.conversation_id);
         let request = RunRequest::new(
             child_run_id.clone(),
             child_conversation_id,
-            self.model.clone(),
+            model,
             prompt.clone(),
         )
         .with_system_prompt(self.system_prompt.clone())
-        .with_tools(self.tools.clone())
+        .with_tools(tools)
         .with_max_turns(self.max_turns);
 
         let outcome = run_to_completion(runtime.start(request))

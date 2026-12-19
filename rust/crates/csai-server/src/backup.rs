@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -70,6 +70,13 @@ pub struct BackupManifest {
     pub external_secret_key: bool,
     pub secret_key_excluded: bool,
     pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupRestoreReport {
+    pub destination: String,
+    pub restored_entries: usize,
+    pub manifest: BackupManifest,
 }
 
 impl Default for BackupManifest {
@@ -1029,6 +1036,217 @@ fn inspect_backup_file(path: &Path, passphrase: &str) -> Result<BackupManifest, 
     inspect_archive(&archive)
 }
 
+pub fn restore_backup_file(
+    encrypted_path: &Path,
+    passphrase: &str,
+    destination: &Path,
+) -> Result<BackupRestoreReport, ApiError> {
+    let mut head = [0_u8; MAGIC.len()];
+    let mut file = File::open(encrypted_path)
+        .map_err(|error| ApiError::BadRequest(format!("无法打开备份文件: {error}")))?;
+    let read = file
+        .read(&mut head)
+        .map_err(|error| ApiError::BadRequest(format!("无法读取备份头: {error}")))?;
+    if read != head.len() || &head != MAGIC {
+        return Err(ApiError::BadRequest(
+            "恢复仅支持已加密的 .csai-backup 文件".into(),
+        ));
+    }
+
+    if destination.as_os_str().is_empty() {
+        return Err(ApiError::BadRequest("恢复目标不能为空".into()));
+    }
+    let destination_existed = validate_restore_destination(destination)?;
+    let temporary = tempfile::tempdir()
+        .map_err(|error| ApiError::Internal(format!("failed to create restore staging dir: {error}")))?;
+    let archive_path = temporary.path().join("archive.tar.gz");
+    decrypt_file(encrypted_path, &archive_path, passphrase)?;
+    let manifest = inspect_archive(&archive_path)?;
+    let expected = manifest
+        .entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry))
+        .collect::<BTreeMap<_, _>>();
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| ApiError::BadRequest(format!("无法创建恢复目录父级: {error}")))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".csai-restore-")
+        .tempdir_in(parent)
+        .map_err(|error| {
+            ApiError::Internal(format!("failed to create restore staging directory: {error}"))
+        })?;
+    let staging_path = staging.path().to_path_buf();
+
+    let archive_file = File::open(&archive_path)
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let decoder = GzDecoder::new(BufReader::new(archive_file));
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|error| ApiError::BadRequest(format!("备份归档无法读取: {error}")))?;
+    let mut restored_entries = 0_usize;
+    for entry in entries {
+        let mut entry = entry
+            .map_err(|error| ApiError::BadRequest(format!("备份归档损坏: {error}")))?;
+        if !entry.header().entry_type().is_file() {
+            return Err(ApiError::BadRequest(
+                "备份含不允许的路径或文件类型".into(),
+            ));
+        }
+        let raw_path = entry
+            .path()
+            .map_err(|_| ApiError::BadRequest("备份含不允许的路径或文件类型".into()))?
+            .to_path_buf();
+        let name = validate_archive_name(&raw_path)?;
+        if name == "manifest.json" {
+            continue;
+        }
+        let expected_entry = expected
+            .get(name.as_str())
+            .ok_or_else(|| ApiError::BadRequest("备份包含清单外条目".into()))?;
+        let target = staging_path.join(&name);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| ApiError::Internal(format!("failed to create {}: {error}", parent.display())))?;
+        }
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|error| {
+                ApiError::BadRequest(format!("无法写入恢复目标 {}: {error}", target.display()))
+            })?;
+        let (size, digest) = copy_entry_with_digest(&mut entry, &mut output, expected_entry.size)
+            .map_err(|error| {
+                ApiError::BadRequest(format!(
+                    "恢复条目 {} 校验失败: {error}",
+                    target.display()
+                ))
+            })?;
+        output
+            .sync_all()
+            .map_err(|error| ApiError::Internal(format!("failed to sync {}: {error}", target.display())))?;
+        if size != expected_entry.size || digest != expected_entry.sha256 {
+            return Err(ApiError::BadRequest(format!(
+                "恢复条目摘要不匹配: {name}"
+            )));
+        }
+        restored_entries += 1;
+    }
+    if restored_entries != manifest.entries.len() {
+        return Err(ApiError::BadRequest("恢复条目数量与清单不匹配".into()));
+    }
+    let manifest_path = staging_path.join("manifest.json");
+    let manifest_bytes =
+        serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let mut manifest_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&manifest_path)
+        .map_err(|error| {
+            ApiError::Internal(format!(
+                "failed to write {}: {error}",
+                manifest_path.display()
+            ))
+        })?;
+    manifest_file
+        .write_all(&manifest_bytes)
+        .and_then(|_| manifest_file.sync_all())
+        .map_err(|error| {
+            ApiError::Internal(format!(
+                "failed to write {}: {error}",
+                manifest_path.display()
+            ))
+        })?;
+
+    let staging_path = staging.keep();
+    if let Err(error) = publish_restore(&staging_path, destination, destination_existed) {
+        let _ = fs::remove_dir_all(&staging_path);
+        return Err(error);
+    }
+    Ok(BackupRestoreReport {
+        destination: destination.display().to_string(),
+        restored_entries,
+        manifest,
+    })
+}
+
+fn validate_restore_destination(destination: &Path) -> Result<bool, ApiError> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(ApiError::BadRequest(
+                    "恢复目标必须是空目录，且不能是符号链接".into(),
+                ));
+            }
+            let mut entries = fs::read_dir(destination)
+                .map_err(|error| ApiError::BadRequest(format!("无法读取恢复目标: {error}")))?;
+            if entries.next().is_some() {
+                return Err(ApiError::BadRequest(
+                    "恢复目标目录必须为空，避免覆盖现有数据".into(),
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(ApiError::BadRequest(format!("无法检查恢复目录: {error}")))
+        }
+    }
+}
+
+fn publish_restore(
+    staging: &Path,
+    destination: &Path,
+    destination_existed: bool,
+) -> Result<(), ApiError> {
+    if destination_existed {
+        fs::remove_dir(destination).map_err(|error| {
+            ApiError::Internal(format!("failed to replace empty restore destination: {error}"))
+        })?;
+    }
+    if let Err(error) = fs::rename(staging, destination) {
+        if destination_existed && !destination.exists() {
+            let _ = fs::create_dir(destination);
+        }
+        return Err(ApiError::Internal(format!(
+            "failed to publish restored directory: {error}"
+        )));
+    }
+    Ok(())
+}
+
+fn copy_entry_with_digest(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    expected_size: u64,
+) -> std::io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > expected_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "entry exceeds manifest size",
+            ));
+        }
+        hasher.update(&buffer[..read]);
+        writer.write_all(&buffer[..read])?;
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
 fn inspect_archive(path: &Path) -> Result<BackupManifest, ApiError> {
     let file = File::open(path).map_err(|error| ApiError::BadRequest(error.to_string()))?;
     let decoder = GzDecoder::new(BufReader::new(file));
@@ -1061,6 +1279,9 @@ fn inspect_archive(path: &Path) -> Result<BackupManifest, ApiError> {
             return Err(ApiError::BadRequest("备份解压后超过 50 GiB".into()));
         }
         if name == "manifest.json" {
+            if manifest.is_some() {
+                return Err(ApiError::BadRequest("备份包含重复 manifest.json".into()));
+            }
             if size > MAX_MANIFEST_BYTES {
                 return Err(ApiError::BadRequest("manifest too large".into()));
             }
@@ -1268,5 +1489,118 @@ mod tests {
         fs::write(&encrypted_path, encrypted).unwrap();
         let error = inspect_backup_file(&encrypted_path, "backup-passphrase").unwrap_err();
         assert!(error.to_string().contains("secret.key"));
+    }
+
+    fn write_test_archive(path: &Path, files: &[(&str, &[u8])]) {
+        let output = File::create(path).unwrap();
+        let encoder = GzEncoder::new(BufWriter::new(output), Compression::default());
+        let mut builder = Builder::new(encoder);
+        for (name, bytes) in files {
+            let mut header = Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder.append_data(&mut header, *name, *bytes).unwrap();
+        }
+        let encoder = builder.into_inner().unwrap();
+        let mut writer = encoder.finish().unwrap();
+        writer.flush().unwrap();
+    }
+
+    #[test]
+    fn duplicate_manifest_is_rejected() {
+        let temporary = tempfile::tempdir().unwrap();
+        let archive_path = temporary.path().join("archive.tar.gz");
+        let manifest = serde_json::to_vec(&BackupManifest {
+            format: 1,
+            version: "test".into(),
+            main_database: "data/conversations.db".into(),
+            roots: BTreeMap::from([("data".into(), "data".into())]),
+            ..Default::default()
+        })
+        .unwrap();
+        write_test_archive(
+            &archive_path,
+            &[("manifest.json", manifest.as_slice()), ("manifest.json", manifest.as_slice())],
+        );
+        let error = inspect_archive(&archive_path).unwrap_err();
+        assert!(error.to_string().contains("重复 manifest.json"));
+    }
+
+    #[test]
+    fn restore_rejects_mismatched_content_without_touching_an_empty_destination() {
+        let temporary = tempfile::tempdir().unwrap();
+        let archive_path = temporary.path().join("archive.tar.gz");
+        let data = b"database";
+        let manifest = BackupManifest {
+            format: 1,
+            version: "test".into(),
+            main_database: "data/conversations.db".into(),
+            roots: BTreeMap::from([("data".into(), "data".into())]),
+            entries: vec![BackupEntry {
+                name: "data/conversations.db".into(),
+                size: data.len() as u64,
+                sha256: "0".repeat(64),
+            }],
+            ..Default::default()
+        };
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        write_test_archive(
+            &archive_path,
+            &[
+                ("manifest.json", manifest.as_slice()),
+                ("data/conversations.db", data.as_slice()),
+            ],
+        );
+        let encrypted = encrypt_reader(File::open(&archive_path).unwrap(), "backup-passphrase")
+            .unwrap();
+        let backup_path = temporary.path().join("backup.csai-backup");
+        fs::write(&backup_path, encrypted).unwrap();
+        let destination = temporary.path().join("restore");
+        fs::create_dir(&destination).unwrap();
+        let error = restore_backup_file(&backup_path, "backup-passphrase", &destination)
+            .unwrap_err();
+        assert!(error.to_string().contains("校验失败"));
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restore_atomically_replaces_an_empty_destination() {
+        let temporary = tempfile::tempdir().unwrap();
+        let archive_path = temporary.path().join("archive.tar.gz");
+        let data = b"database";
+        let digest = hex::encode(Sha256::digest(data));
+        let manifest = BackupManifest {
+            format: 1,
+            version: "test".into(),
+            main_database: "data/conversations.db".into(),
+            roots: BTreeMap::from([("data".into(), "data".into())]),
+            entries: vec![BackupEntry {
+                name: "data/conversations.db".into(),
+                size: data.len() as u64,
+                sha256: digest,
+            }],
+            ..Default::default()
+        };
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        write_test_archive(
+            &archive_path,
+            &[
+                ("manifest.json", manifest.as_slice()),
+                ("data/conversations.db", data.as_slice()),
+            ],
+        );
+        let encrypted = encrypt_reader(File::open(&archive_path).unwrap(), "backup-passphrase")
+            .unwrap();
+        let backup_path = temporary.path().join("backup.csai-backup");
+        fs::write(&backup_path, encrypted).unwrap();
+        let destination = temporary.path().join("restore");
+        fs::create_dir(&destination).unwrap();
+
+        let report =
+            restore_backup_file(&backup_path, "backup-passphrase", &destination).unwrap();
+        assert_eq!(report.restored_entries, 1);
+        assert_eq!(fs::read(destination.join("data/conversations.db")).unwrap(), data);
+        assert!(destination.join("manifest.json").is_file());
     }
 }

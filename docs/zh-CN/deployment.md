@@ -191,6 +191,17 @@ sqlite3 "$backup_dir/conversations.db" 'PRAGMA integrity_check;'
 
 结果应为 `ok`。凭据加密依赖数据库旁的 `secret.key` 或外部 `CSAI_SECRET_KEY`，恢复时必须一并保留或提供原值。
 
+控制台导出的加密 `.csai-backup` 可先用同一个 `csai-server` 离线解包到空目录，再做人工确认与恢复：
+
+```bash
+CSAI_BACKUP_PASSPHRASE='<backup-passphrase>' \
+  ./rust/target/release/csai-server \
+  --restore-backup backup.csai-backup \
+  --restore-to /tmp/csai-restore
+```
+
+该命令不启动服务，不会覆盖已有目录；它会校验口令、归档清单、逐文件 SHA-256 与路径安全，并将 `data/`、`workspace/` 等逻辑根恢复到目标目录。恢复完成后先检查 `manifest.json` 中的 `roots` 映射与 `PRAGMA integrity_check`，再停止目标实例并替换相应目录。
+
 ## 升级与回滚
 
 Git 工作树：

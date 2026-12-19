@@ -371,6 +371,7 @@ async fn in_memory_mission_store_keeps_the_latest_checkpoint() {
             max_review_attempts: spec.max_review_attempts,
         },
         status: MissionStatus::Running,
+        updated_at_ms: 1,
         iterations: Vec::new(),
         pending_worker: None,
         final_review: None,

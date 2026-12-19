@@ -203,6 +203,30 @@ fn parse_agent(raw: &str) -> Result<ParsedAgent, ApiError> {
     })
 }
 
+pub(crate) fn read_agent_instruction(
+    directory: &Path,
+    filename: &str,
+) -> Result<Option<String>, ApiError> {
+    validate_filename(filename)?;
+    let path = directory.join(filename);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ApiError::BadRequest(format!(
+                "无法读取 Agent 提示词 {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if raw.len() > 512 * 1024 {
+        return Err(ApiError::BadRequest("Agent 提示词超过 512 KiB".into()));
+    }
+    let (_, instruction) = split_front_matter(&raw)?;
+    let instruction = instruction.trim();
+    Ok((!instruction.is_empty()).then(|| instruction.to_owned()))
+}
+
 fn is_orchestrator(filename: &str, kind: &str) -> bool {
     matches!(
         filename.to_ascii_lowercase().as_str(),

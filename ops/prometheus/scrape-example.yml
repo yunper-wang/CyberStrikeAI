@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: cyberstrikeai
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - 127.0.0.1:8080
+    # 当设置 CSAI_METRICS_TOKEN 时，把同一令牌写入受限文件，仅向 Prometheus 授予读取权限。
+    bearer_token_file: /etc/prometheus/csai-metrics-token

@@ -27,6 +27,8 @@ fn path_item(method: &str, summary: &str) -> Value {
 fn routes() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         ("get", "/healthz", "Health check"),
+        ("get", "/readyz", "Readiness check"),
+        ("get", "/metrics", "Prometheus metrics"),
         ("post", "/api/auth/login", "Login"),
         ("post", "/api/auth/logout", "Logout"),
         ("get", "/api/auth/validate", "Validate session"),
@@ -53,6 +55,7 @@ fn routes() -> Vec<(&'static str, &'static str, &'static str)> {
         ("post", "/api/runtime/runs/{run_id}/control", "Control agent run"),
         ("get", "/api/runtime/tools", "List runtime tools"),
         ("post", "/api/runtime/missions", "Run an acceptance-gated agent mission"),
+        ("get", "/api/runtime/missions", "List persisted agent missions"),
         ("get", "/api/runtime/missions/{mission_id}", "Get persisted mission checkpoint"),
         ("get", "/api/runtime/evidence", "List recorded tool evidence"),
         ("get", "/api/projects", "List projects"),

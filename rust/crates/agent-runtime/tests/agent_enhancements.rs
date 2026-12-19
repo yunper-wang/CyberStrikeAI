@@ -408,8 +408,10 @@ async fn structured_subagent_receives_scoped_task_spec_without_parent_history() 
         final_answer("child verdict"),
         final_answer("parent finished"),
     ]));
+    let child_default_model = ModelSpec::new("scripted", "child-default");
+    let parent_model = ModelSpec::new("scripted", "parent-selected");
     let slot = Arc::new(std::sync::OnceLock::<AgentRuntime>::new());
-    let subagent = SubagentTool::new(slot.clone(), model());
+    let subagent = SubagentTool::new(slot.clone(), child_default_model);
     let mut tools = ToolRegistry::new();
     tools.register("subagent", Arc::new(subagent));
     let runtime = AgentRuntime::new(
@@ -418,7 +420,7 @@ async fn structured_subagent_receives_scoped_task_spec_without_parent_history() 
         Arc::new(InMemorySessionStore::new()),
     );
     assert!(slot.set(runtime.clone()).is_ok());
-    let request = RunRequest::new("parent", "parent-conv", model(), "delegate")
+    let request = RunRequest::new("parent", "parent-conv", parent_model.clone(), "delegate")
         .with_history(vec![Message::user("secret parent history")])
         .with_tools(vec![agent_runtime::subagent_tool_spec()]);
 
@@ -435,5 +437,14 @@ async fn structured_subagent_receives_scoped_task_spec_without_parent_history() 
     assert!(child_prompt.contains("- Engagement: lab-2"));
     assert!(!child_prompt.contains("secret parent history"));
     assert_eq!(child_request.messages.len(), 1);
+    assert_eq!(child_request.model, parent_model);
+    assert_eq!(
+        child_request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["subagent"]
+    );
     assert_eq!(provider.requests().len(), 3);
 }

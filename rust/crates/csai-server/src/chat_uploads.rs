@@ -20,6 +20,16 @@ const WORKSPACE_PREFIX: &str = "__workspace__/";
 const ARTIFACT_PREFIX: &str = "__conversation_artifact__/";
 const MAX_EDIT_BYTES: usize = 2 * 1024 * 1024;
 
+fn require_permission(authenticated: &Authenticated, permission: &str) -> Result<(), ApiError> {
+    if authenticated.0.has_permission(permission) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(format!(
+            "missing permission: {permission}"
+        )))
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatUploadsQuery {
@@ -154,6 +164,16 @@ async fn can_access_path(
     let resolved = resolve_path(state, path)?;
     let relative = resolved.relative;
     if resolved.source == "upload" {
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT owner_user_id FROM chat_upload_owners WHERE relative_path = ?",
+        )
+        .bind(&relative)
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(crate::db::DatabaseError::from)?;
+        if owner.as_deref() == Some(session.user.id.as_str()) {
+            return Ok(true);
+        }
         let recorded: Option<(String, String)> = sqlx::query_as(
             "SELECT conversation_id, owner_user_id FROM chat_upload_artifacts WHERE relative_path = ?",
         )
@@ -206,6 +226,67 @@ async fn can_access_path(
             .await?),
         _ => Ok(false),
     }
+}
+
+pub(crate) async fn authorize_chat_attachment(
+    state: &AppState,
+    authenticated: &Authenticated,
+    supplied_path: &str,
+) -> Result<String, ApiError> {
+    let supplied_path = supplied_path.trim();
+    if supplied_path.is_empty() {
+        return Err(ApiError::BadRequest(
+            "attachment serverPath must not be empty".into(),
+        ));
+    }
+    let supplied = PathBuf::from(supplied_path);
+    let initial = if supplied.is_absolute() {
+        supplied
+    } else {
+        resolve_path(state, supplied_path)?.absolute
+    };
+    let canonical = std::fs::canonicalize(&initial)
+        .map_err(|_| ApiError::BadRequest("attachment file does not exist".into()))?;
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|_| ApiError::BadRequest("attachment file does not exist".into()))?;
+    if !metadata.is_file() {
+        return Err(ApiError::BadRequest(
+            "attachment serverPath must reference a regular file".into(),
+        ));
+    }
+    let roots = roots(state);
+    let candidates = [
+        (&roots.upload, ""),
+        (&roots.reduction, REDUCTION_PREFIX),
+        (&roots.workspace, WORKSPACE_PREFIX),
+        (&roots.artifacts, ARTIFACT_PREFIX),
+    ];
+    let mut resolved_virtual = None;
+    for (root, prefix) in candidates {
+        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        let Ok(relative) = canonical.strip_prefix(&canonical_root) else {
+            continue;
+        };
+        let relative = normalize_relative(&relative.to_string_lossy())?;
+        if relative.is_empty() {
+            continue;
+        }
+        resolved_virtual = Some(format!("{prefix}{relative}"));
+        break;
+    }
+    let Some(virtual_path) = resolved_virtual else {
+        return Err(ApiError::Forbidden(
+            "attachment is outside the authorized file roots".into(),
+        ));
+    };
+    if !can_access_path(state, authenticated, &virtual_path).await? {
+        return Err(ApiError::Forbidden(
+            "attachment is outside the authorized file roots".into(),
+        ));
+    }
+    Ok(canonical.to_string_lossy().into_owned())
 }
 
 fn modified_unix(path: &Path) -> i64 {
@@ -369,6 +450,7 @@ pub async fn list_chat_uploads(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    require_permission(&authenticated, "chat:read")?;
     let (mut files, folders) = collect_items(
         &state,
         &authenticated,
@@ -414,6 +496,7 @@ pub async fn download_chat_upload(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Response, ApiError> {
+    require_permission(&authenticated, "chat:read")?;
     let path = query.path.unwrap_or_default();
     if path.trim().is_empty() {
         return Err(ApiError::BadRequest("path is required".into()));
@@ -462,6 +545,7 @@ pub async fn resolve_chat_upload_path(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    require_permission(&authenticated, "chat:read")?;
     let path = query.path.unwrap_or_default();
     if !path.trim().is_empty() && !can_access_path(&state, &authenticated, &path).await? {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
@@ -487,6 +571,7 @@ pub async fn delete_chat_upload(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    require_permission(&authenticated, "chat:delete")?;
     let path = payload
         .get("path")
         .and_then(Value::as_str)
@@ -523,6 +608,7 @@ pub async fn mkdir_chat_upload(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    require_permission(&authenticated, "chat:write")?;
     let name = payload
         .get("name")
         .and_then(Value::as_str)
@@ -572,6 +658,7 @@ pub async fn rename_chat_upload(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    require_permission(&authenticated, "chat:write")?;
     let path = payload
         .get("path")
         .and_then(Value::as_str)
@@ -660,6 +747,7 @@ pub async fn get_chat_upload_content(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    require_permission(&authenticated, "chat:read")?;
     let path = query.path.unwrap_or_default();
     if !can_access_path(&state, &authenticated, &path).await? {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
@@ -691,6 +779,7 @@ pub async fn put_chat_upload_content(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    require_permission(&authenticated, "chat:write")?;
     let path = payload
         .get("path")
         .and_then(Value::as_str)
@@ -758,6 +847,7 @@ pub async fn upload_chat_upload(
     authenticated: Authenticated,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
+    require_permission(&authenticated, "chat:write")?;
     let mut file_name = None;
     let mut file_bytes = None;
     let mut conversation_id = String::new();
@@ -795,6 +885,20 @@ pub async fn upload_chat_upload(
     let Some(bytes) = file_bytes else {
         return Err(ApiError::BadRequest("missing file".into()));
     };
+    let conversation_id = conversation_id.trim().to_owned();
+    if !conversation_id.is_empty()
+        && !state
+            .db
+            .user_can_access(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                "conversation",
+                &conversation_id,
+            )
+            .await?
+    {
+        return Err(ApiError::Forbidden("无权向该对话上传文件".into()));
+    }
     let unique_name = unique_upload_name(file_name.as_deref().unwrap_or("file"));
     let relative_directory = if !relative_dir.trim().is_empty() {
         let normalized = normalize_relative(&relative_dir)?;
@@ -803,7 +907,7 @@ pub async fn upload_chat_upload(
         }
         normalized
     } else {
-        let conversation = if conversation_id.trim().is_empty() {
+        let conversation = if conversation_id.is_empty() {
             "_manual"
         } else {
             &conversation_id
@@ -860,6 +964,20 @@ pub async fn upload_chat_upload(
         .await
         .map_err(crate::db::DatabaseError::from)?;
     }
+    sqlx::query(
+        r#"
+        INSERT INTO chat_upload_owners (relative_path, owner_user_id, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(relative_path) DO UPDATE SET
+            owner_user_id = excluded.owner_user_id
+        "#,
+    )
+    .bind(&resolved.relative)
+    .bind(&authenticated.0.user.id)
+    .bind(crate::db::sqlite_time_now())
+    .execute(state.db.pool())
+    .await
+    .map_err(crate::db::DatabaseError::from)?;
     Ok(Json(json!({
         "ok": true,
         "relativePath": resolved.relative,
@@ -940,6 +1058,7 @@ pub async fn export_chat_uploads(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Response, ApiError> {
+    require_permission(&authenticated, "chat:read")?;
     let (files, _) = collect_items(
         &state,
         &authenticated,

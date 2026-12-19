@@ -50,6 +50,7 @@ pub struct AppState {
     pub tool_guard: crate::tool_guard::ToolGuardState,
     pub web_search: crate::web_search::WebSearchState,
     pub lifecycle: ServerLifecycle,
+    pub metrics: crate::metrics::RuntimeMetrics,
 }
 
 #[derive(Clone)]
@@ -125,6 +126,7 @@ impl AppState {
             tool_guard,
             web_search,
             lifecycle: ServerLifecycle::new(),
+            metrics: crate::metrics::RuntimeMetrics::new(),
         })
     }
 }
@@ -248,6 +250,7 @@ impl FromRequestParts<AppState> for Authenticated {
 
 pub fn router(state: AppState) -> Router {
     let cors = cors_layer(&state.config);
+    let metrics = state.metrics.clone();
     let static_dir = PathBuf::from(&state.config.server.static_dir);
     let c2 = crate::c2::router().route_layer(axum::middleware::from_fn_with_state(
         state.clone(),
@@ -266,6 +269,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/healthz", get(health))
+        .route("/readyz", get(readiness))
+        .route("/metrics", get(crate::metrics::prometheus))
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/validate", get(validate))
@@ -378,7 +383,6 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/config/tools", get(config_tools))
         .route("/api/config/tools/{name}/schema", get(config_tool_schema))
-        .route("/api/config/list-models", post(config_list_models))
         .route(
             "/api/roles",
             get(crate::roles::list_roles).post(crate::roles::create_role),
@@ -1023,7 +1027,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/multi-agent", post(runtime_chat))
         .route("/api/multi-agent/stream", post(runtime_stream))
         .route("/api/runtime/tools", get(runtime_tools))
-        .route("/api/runtime/missions", post(runtime_mission_run))
+        .route(
+            "/api/runtime/missions",
+            get(runtime_missions).post(runtime_mission_run),
+        )
         .route(
             "/api/runtime/missions/{mission_id}",
             get(runtime_mission_status),
@@ -1044,6 +1051,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api-docs", get(api_docs_redirect))
         .route("/api/{*path}", any(api_route_not_found))
         .fallback(spa_index)
+        .layer(axum::middleware::from_fn_with_state(
+            metrics,
+            crate::metrics::record_request,
+        ))
         .layer(cors)
         .with_state(state)
 }
@@ -1084,6 +1095,34 @@ async fn spa_index(State(state): State<AppState>, method: Method) -> Response {
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "backend": "rust" }))
+}
+
+async fn readiness(State(state): State<AppState>) -> Response {
+    let database_ready = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(state.db.pool())
+        .await
+        .is_ok();
+    if database_ready {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "backend": "rust",
+                "database": "ok"
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "backend": "rust",
+                "database": "unavailable"
+            })),
+        )
+            .into_response()
+    }
 }
 
 async fn login(
@@ -1571,6 +1610,445 @@ fn merge_config_value(
     }
 }
 
+fn slug_ai_channel_id(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+    let mut slug = String::with_capacity(normalized.len());
+    let mut last_dash = false;
+    for character in normalized.chars() {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            slug.push(character);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+fn normalize_ai_channel_id(raw: &str) -> String {
+    let slug = slug_ai_channel_id(raw);
+    if slug.is_empty() {
+        "default".into()
+    } else {
+        slug
+    }
+}
+
+fn is_valid_ai_channel_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && !id.ends_with('-')
+        && !id.contains("--")
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn ensure_ai_default_channel(
+    ai: &mut serde_yaml::Mapping,
+    openai: Option<&serde_yaml::Value>,
+) {
+    let default_id = normalize_ai_channel_id(
+        ai.get("default_channel")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or_default(),
+    );
+    ai.insert(
+        serde_yaml::Value::String("default_channel".into()),
+        serde_yaml::Value::String(default_id.clone()),
+    );
+    if !ai.get("channels").is_some_and(serde_yaml::Value::is_mapping) {
+        ai.insert(
+            serde_yaml::Value::String("channels".into()),
+            serde_yaml::Value::Mapping(Default::default()),
+        );
+    }
+    let channels = ai
+        .get_mut("channels")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .expect("channels mapping inserted above");
+    if channels.contains_key(default_id.as_str()) {
+        return;
+    }
+    let mut channel = serde_yaml::Mapping::new();
+    channel.insert(
+        serde_yaml::Value::String("name".into()),
+        serde_yaml::Value::String("Default".into()),
+    );
+    if let Some(openai) = openai.and_then(serde_yaml::Value::as_mapping) {
+        for key in [
+            "provider",
+            "api_key",
+            "base_url",
+            "model",
+            "context_window",
+            "max_completion_tokens",
+            "headers",
+        ] {
+            if let Some(value) = openai.get(key) {
+                channel.insert(serde_yaml::Value::String(key.into()), value.clone());
+            }
+        }
+    }
+    channels.insert(
+        serde_yaml::Value::String(default_id),
+        serde_yaml::Value::Mapping(channel),
+    );
+}
+
+fn yaml_channel_name(channel: &serde_yaml::Value) -> Option<&str> {
+    channel
+        .as_mapping()
+        .and_then(|mapping| mapping.get("name"))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn ai_channel_in_use(
+    channel_id: &str,
+    channels: &serde_yaml::Mapping,
+    references: &[String],
+) -> bool {
+    let normalized_id = normalize_ai_channel_id(channel_id);
+    let channel_name = channels
+        .get(channel_id)
+        .and_then(yaml_channel_name)
+        .map(str::to_ascii_lowercase);
+    references.iter().any(|reference| {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.eq_ignore_ascii_case(channel_id)
+            || normalize_ai_channel_id(trimmed) == normalized_id
+        {
+            return true;
+        }
+        channel_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(trimmed))
+    })
+}
+
+fn apply_ai_channel_fields(
+    channel: &mut serde_yaml::Mapping,
+    fields: &serde_json::Map<String, Value>,
+    creating: bool,
+) -> Result<(), ApiError> {
+    let previous = ["model", "base_url", "provider"].map(|key| {
+        channel
+            .get(key)
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    });
+    for key in [
+        "name",
+        "provider",
+        "base_url",
+        "api_key",
+        "model",
+        "context_profile",
+    ] {
+        let Some(raw) = fields.get(key) else {
+            continue;
+        };
+        let Some(value) = raw.as_str() else {
+            return Err(ApiError::BadRequest(format!("{key} 必须是字符串")));
+        };
+        let value = value.trim();
+        if key == "api_key" && is_masked_secret(value) {
+            if creating {
+                return Err(ApiError::BadRequest("新建通道不能使用掩码密钥".into()));
+            }
+            continue;
+        }
+        if key == "context_profile"
+            && !value.is_empty()
+            && !["auto", "local_auto", "local", "economy", "custom"]
+                .iter()
+                .any(|profile| value.eq_ignore_ascii_case(profile))
+        {
+            return Err(ApiError::BadRequest(
+                "context_profile 只支持 auto、economy、custom、local 或 local_auto".into(),
+            ));
+        }
+        channel.insert(
+            serde_yaml::Value::String(key.into()),
+            serde_yaml::Value::String(value.to_owned()),
+        );
+    }
+
+    if let Some(raw) = fields.get("image_input") {
+        let Some(value) = raw.as_str() else {
+            return Err(ApiError::BadRequest("image_input 必须是字符串".into()));
+        };
+        let normalized = match value.trim() {
+            "" | "auto" => "",
+            "enabled" | "disabled" => value.trim(),
+            _ => {
+                return Err(ApiError::BadRequest(
+                    "图片输入模式仅支持 auto、enabled 或 disabled".into(),
+                ));
+            }
+        };
+        channel.insert(
+            serde_yaml::Value::String("image_input".into()),
+            serde_yaml::Value::String(normalized.into()),
+        );
+    } else {
+        let changed = ["model", "base_url", "provider"]
+            .iter()
+            .zip(previous)
+            .any(|(key, old)| {
+                fields
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|new| new != old)
+            });
+        if changed {
+            channel.remove("image_input");
+        }
+    }
+
+    for key in [
+        "context_window",
+        "max_total_tokens",
+        "max_completion_tokens",
+    ] {
+        let Some(raw) = fields.get(key) else {
+            continue;
+        };
+        let Some(value) = raw
+            .as_i64()
+            .or_else(|| raw.as_u64().and_then(|value| i64::try_from(value).ok()))
+        else {
+            return Err(ApiError::BadRequest(format!("{key} 必须是非负整数")));
+        };
+        if value < 0 {
+            return Err(ApiError::BadRequest(format!("{key} 不能为负数")));
+        }
+        channel.insert(
+            serde_yaml::Value::String(key.into()),
+            serde_yaml::Value::Number(serde_yaml::Number::from(value)),
+        );
+    }
+    Ok(())
+}
+
+fn apply_ai_channel_update(
+    document: &mut serde_yaml::Value,
+    payload: &Value,
+) -> Result<(), ApiError> {
+    let object = payload
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("ai_channel 必须是 JSON 对象".into()))?;
+    let create = object
+        .get("create")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let delete = object
+        .get("delete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let make_default = object
+        .get("make_default")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let channel_id = object
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let openai = document.get("openai").cloned();
+    let failover_references = [
+        document
+            .get("multi_agent")
+            .and_then(|value| value.get("runtime"))
+            .and_then(|value| value.get("model_failover_channels")),
+        document
+            .get("multi_agent")
+            .and_then(|value| value.get("model_failover_channels")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_yaml::Value::as_sequence)
+    .flatten()
+    .filter_map(serde_yaml::Value::as_str)
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let vision_channel_id = document
+        .get("vision")
+        .and_then(|value| value.get("channel_id"))
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+
+    let root = document
+        .as_mapping_mut()
+        .ok_or_else(|| ApiError::Internal("configuration document is invalid".into()))?;
+    let ai_value = root
+        .entry(serde_yaml::Value::String("ai".into()))
+        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+    if !ai_value.is_mapping() {
+        *ai_value = serde_yaml::Value::Mapping(Default::default());
+    }
+    let ai = ai_value.as_mapping_mut().expect("ai mapping checked above");
+    if !ai.get("channels").is_some_and(serde_yaml::Value::is_mapping) {
+        ai.insert(
+            serde_yaml::Value::String("channels".into()),
+            serde_yaml::Value::Mapping(Default::default()),
+        );
+    }
+
+    if delete {
+        let has_edits = object
+            .keys()
+            .any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "channel_id" | "delete" | "create" | "make_default"
+                )
+            });
+        if create || make_default || has_edits {
+            return Err(ApiError::BadRequest(
+                "删除通道不能与新建、编辑或设为默认同时提交".into(),
+            ));
+        }
+        let channels = ai
+            .get("channels")
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("channels mapping ensured above");
+        if channel_id.is_empty() || !channels.contains_key(channel_id.as_str()) {
+            return Err(ApiError::BadRequest(
+                "通道已不存在，请刷新配置后重试".into(),
+            ));
+        }
+        if channels.len() <= 1 {
+            return Err(ApiError::BadRequest("至少需要保留一个模型通道".into()));
+        }
+        let default_id = ai
+            .get("default_channel")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or_default();
+        if normalize_ai_channel_id(&channel_id) == normalize_ai_channel_id(default_id) {
+            return Err(ApiError::BadRequest(
+                "请先将其他通道设为默认，再删除此通道".into(),
+            ));
+        }
+        if ai_channel_in_use(&channel_id, channels, &failover_references) {
+            return Err(ApiError::BadRequest(
+                "此通道已用于模型故障切换，请先将它从 model_failover_channels 中移除".into(),
+            ));
+        }
+        if !vision_channel_id.is_empty()
+            && normalize_ai_channel_id(&vision_channel_id)
+                == normalize_ai_channel_id(&channel_id)
+        {
+            return Err(ApiError::BadRequest(
+                "此通道已用于视觉分析，请先在视觉分析中切换其他通道".into(),
+            ));
+        }
+        let channels = ai
+            .get_mut("channels")
+            .and_then(serde_yaml::Value::as_mapping_mut)
+            .expect("channels mapping ensured above");
+        channels.remove(channel_id.as_str());
+        return Ok(());
+    }
+
+    if create {
+        if !is_valid_ai_channel_id(&channel_id) {
+            return Err(ApiError::BadRequest(
+                "通道 ID 仅支持小写字母、数字和分隔用的单个连字符".into(),
+            ));
+        }
+        if !object
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(|model| !model.trim().is_empty())
+        {
+            return Err(ApiError::BadRequest("请填写模型名称".into()));
+        }
+        ensure_ai_default_channel(ai, openai.as_ref());
+        let channels = ai
+            .get("channels")
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("channels mapping ensured above");
+        if channels.keys().any(|key| {
+            key.as_str()
+                .is_some_and(|existing| normalize_ai_channel_id(existing) == channel_id)
+        }) {
+            return Err(ApiError::BadRequest(format!("通道 ID {channel_id} 已存在")));
+        }
+        let mut channel = serde_yaml::Mapping::new();
+        apply_ai_channel_fields(&mut channel, object, true)?;
+        let channels = ai
+            .get_mut("channels")
+            .and_then(serde_yaml::Value::as_mapping_mut)
+            .expect("channels mapping ensured above");
+        channels.insert(
+            serde_yaml::Value::String(channel_id.clone()),
+            serde_yaml::Value::Mapping(channel),
+        );
+        if make_default {
+            ai.insert(
+                serde_yaml::Value::String("default_channel".into()),
+                serde_yaml::Value::String(channel_id),
+            );
+        }
+        return Ok(());
+    }
+
+    let target_id = if channel_id.is_empty() {
+        let channels = ai
+            .get("channels")
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("channels mapping ensured above");
+        if !channels.is_empty() {
+            return Err(ApiError::BadRequest(
+                "通道已不存在，请刷新配置后重试".into(),
+            ));
+        }
+        ensure_ai_default_channel(ai, openai.as_ref());
+        ai.get("default_channel")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or("default")
+            .to_owned()
+    } else {
+        channel_id
+    };
+    let channels = ai
+        .get("channels")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("channels mapping ensured above");
+    if !channels.contains_key(target_id.as_str()) {
+        return Err(ApiError::BadRequest(
+            "通道已不存在，请刷新配置后重试".into(),
+        ));
+    }
+    let channel = ai
+        .get_mut("channels")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .and_then(|channels| channels.get_mut(target_id.as_str()))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .ok_or_else(|| ApiError::BadRequest("通道配置格式无效，请刷新配置后重试".into()))?;
+    apply_ai_channel_fields(channel, object, false)?;
+    if make_default {
+        ai.insert(
+            serde_yaml::Value::String("default_channel".into()),
+            serde_yaml::Value::String(target_id),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn persist_config_document(
     state: &AppState,
     document: &serde_yaml::Value,
@@ -1626,37 +2104,53 @@ async fn update_config(
             "configuration must be a JSON object".into(),
         ));
     };
+    if object.contains_key("ai_channel")
+        && (object.contains_key("ai") || object.contains_key("openai"))
+    {
+        return Err(ApiError::BadRequest(
+            "ai_channel 不能与 ai 或 openai 同时更新".into(),
+        ));
+    }
     let mut document = state
         .config_document
         .write()
         .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
-    if !document.is_mapping() {
-        *document = serde_yaml::Value::Mapping(Default::default());
+    let mut updated = document.clone();
+    if !updated.is_mapping() {
+        updated = serde_yaml::Value::Mapping(Default::default());
     }
-    let target = document
-        .as_mapping_mut()
-        .ok_or_else(|| ApiError::Internal("configuration document is invalid".into()))?;
     for (key, value) in incoming_map {
         let Some(name) = key.as_str() else {
             continue;
         };
+        if name == "ai_channel" {
+            let payload = serde_json::to_value(value).map_err(|error| {
+                ApiError::BadRequest(format!("invalid ai_channel update: {error}"))
+            })?;
+            apply_ai_channel_update(&mut updated, &payload)?;
+            continue;
+        }
         if !CONFIG_UPDATE_ALLOWLIST.contains(&name) {
             continue;
         }
+        let target = updated
+            .as_mapping_mut()
+            .ok_or_else(|| ApiError::Internal("configuration document is invalid".into()))?;
         if let Some(existing) = target.get_mut(&key) {
             merge_config_value(existing, value, Some(name));
         } else {
             target.insert(key, value);
         }
     }
-    persist_config_document(&state, &document)?;
+    persist_config_document(&state, &updated)?;
+    *document = updated;
     let response = yaml_to_masked_json(&document);
     drop(document);
     Ok(Json(json!({
         "success": true,
         "restart_required": true,
         "config": response,
-        "updated_sections": object.keys().filter(|key| CONFIG_UPDATE_ALLOWLIST.contains(&key.as_str())).collect::<Vec<_>>(),
+        "updated_sections": object.keys().filter(|key| key.as_str() == "ai_channel" || CONFIG_UPDATE_ALLOWLIST.contains(&key.as_str())).collect::<Vec<_>>(),
     })))
 }
 
@@ -1706,38 +2200,6 @@ async fn config_tool_schema(
         "description": tool.description,
         "input_schema": tool.parameters,
     })))
-}
-
-async fn config_list_models(
-    State(state): State<AppState>,
-    authenticated: Authenticated,
-) -> Result<Json<Value>, ApiError> {
-    require(&authenticated.0, "config:read")?;
-    let mut models = state
-        .config
-        .ai
-        .channels
-        .iter()
-        .map(|(id, channel)| {
-            json!({
-                "id": channel.model,
-                "channel": id,
-                "provider": channel.provider,
-                "base_url": channel.base_url,
-                "context_window": channel.context_window,
-            })
-        })
-        .collect::<Vec<_>>();
-    if models.is_empty() && !state.config.openai.model.trim().is_empty() {
-        models.push(json!({
-            "id": state.config.openai.model,
-            "channel": "",
-            "provider": state.config.openai.provider,
-            "base_url": state.config.openai.base_url,
-            "context_window": state.config.openai.context_window,
-        }));
-    }
-    Ok(Json(json!({ "models": models })))
 }
 
 async fn project_dashboard_summary(
@@ -4169,6 +4631,7 @@ fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_user_id: St
                                 conversation_id: None,
                                 message: task.message.clone(),
                                 model: None,
+                                ..Default::default()
                             },
                         )
                         .await;
@@ -4647,6 +5110,7 @@ async fn run_single_batch_task(
                         conversation_id: None,
                         message: task.message.clone(),
                         model: None,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -4824,6 +5288,27 @@ struct RuntimeEvidenceQuery {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RuntimeMissionQuery {
+    limit: Option<usize>,
+}
+
+async fn runtime_missions(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<RuntimeMissionQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    let missions = state
+        .runtime
+        .list_missions(&authenticated.0.user.id, query.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(json!({
+        "count": missions.len(),
+        "missions": missions,
+    })))
+}
+
 async fn runtime_mission_run(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -4923,10 +5408,29 @@ async fn runtime_evidence_list(
     })))
 }
 
+async fn prepare_runtime_chat_request(
+    state: &AppState,
+    authenticated: &Authenticated,
+    payload: &mut ChatRequest,
+) -> Result<(), ApiError> {
+    if payload.hitl.is_some() || payload.require_human_approval.is_some() {
+        require(&authenticated.0, "hitl:write")?;
+    }
+    for attachment in &mut payload.attachments {
+        attachment.server_path = crate::chat_uploads::authorize_chat_attachment(
+            state,
+            authenticated,
+            &attachment.server_path,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn runtime_chat(
     State(state): State<AppState>,
     authenticated: Authenticated,
-    Json(payload): Json<ChatRequest>,
+    Json(mut payload): Json<ChatRequest>,
 ) -> Result<Json<ChatResponse>, ApiError> {
     require(&authenticated.0, "agent:execute")?;
     require(&authenticated.0, "chat:write")?;
@@ -4935,6 +5439,7 @@ async fn runtime_chat(
     {
         ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
     }
+    prepare_runtime_chat_request(&state, &authenticated, &mut payload).await?;
     let response = state
         .runtime
         .chat(&authenticated.0.user.id, payload)
@@ -5109,7 +5614,7 @@ fn run_event_to_stream_event(event: &agent_core::RunEvent, accumulated: &mut Str
 async fn runtime_stream(
     State(state): State<AppState>,
     authenticated: Authenticated,
-    Json(payload): Json<ChatRequest>,
+    Json(mut payload): Json<ChatRequest>,
 ) -> Result<Response, ApiError> {
     require(&authenticated.0, "agent:execute")?;
     require(&authenticated.0, "chat:write")?;
@@ -5118,6 +5623,7 @@ async fn runtime_stream(
     {
         ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
     }
+    prepare_runtime_chat_request(&state, &authenticated, &mut payload).await?;
     let started = state
         .runtime
         .start_chat(&authenticated.0.user.id, payload)
@@ -5252,7 +5758,7 @@ async fn start_runtime_run(
     State(state): State<AppState>,
     authenticated: Authenticated,
     headers: HeaderMap,
-    Json(payload): Json<ChatRequest>,
+    Json(mut payload): Json<ChatRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     require(&authenticated.0, "agent:execute")?;
     require(&authenticated.0, "chat:write")?;
@@ -5261,6 +5767,7 @@ async fn start_runtime_run(
     {
         ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
     }
+    prepare_runtime_chat_request(&state, &authenticated, &mut payload).await?;
     let idempotency_key = headers
         .get("idempotency-key")
         .map(|value| {

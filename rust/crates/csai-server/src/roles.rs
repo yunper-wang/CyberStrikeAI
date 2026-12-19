@@ -17,7 +17,7 @@ fn config_directory(state: &AppState) -> PathBuf {
         .to_path_buf()
 }
 
-fn roles_directory(state: &AppState, document: &serde_yaml::Value) -> PathBuf {
+fn roles_directory_at(config_directory: &Path, document: &serde_yaml::Value) -> PathBuf {
     let configured = document
         .get("roles_dir")
         .and_then(serde_yaml::Value::as_str)
@@ -28,8 +28,12 @@ fn roles_directory(state: &AppState, document: &serde_yaml::Value) -> PathBuf {
     if path.is_absolute() {
         path
     } else {
-        config_directory(state).join(path)
+        config_directory.join(path)
     }
+}
+
+fn roles_directory(state: &AppState, document: &serde_yaml::Value) -> PathBuf {
+    roles_directory_at(&config_directory(state), document)
 }
 
 fn validate_role_name(name: &str) -> Result<(), ApiError> {
@@ -103,8 +107,8 @@ fn role_files(directory: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub(crate) fn load_roles(
-    state: &AppState,
+pub(crate) fn load_roles_at(
+    config_directory: &Path,
     document: &serde_yaml::Value,
 ) -> BTreeMap<String, Value> {
     let mut roles = BTreeMap::new();
@@ -125,7 +129,7 @@ pub(crate) fn load_roles(
             roles.insert(name, role);
         }
     }
-    for path in role_files(&roles_directory(state, document)) {
+    for path in role_files(&roles_directory_at(config_directory, document)) {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -145,6 +149,13 @@ pub(crate) fn load_roles(
         roles.entry(name).or_insert(role);
     }
     roles
+}
+
+pub(crate) fn load_roles(
+    state: &AppState,
+    document: &serde_yaml::Value,
+) -> BTreeMap<String, Value> {
+    load_roles_at(&config_directory(state), document)
 }
 
 fn write_role_file(directory: &Path, role: &Value) -> Result<(), ApiError> {

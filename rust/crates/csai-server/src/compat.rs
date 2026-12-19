@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use chrono::{SecondsFormat, Utc};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use futures_util::{SinkExt, StreamExt};
@@ -140,6 +141,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/assets/scan-links", post(record_asset_scans))
         .route("/api/assets/merge", post(merge_assets))
         .route("/api/config/detect-context", post(detect_context))
+        .route("/api/config/list-models", post(list_models))
         .route("/api/config/test-openai", post(test_openai))
         .route("/api/config/test-typesafe", post(test_typesafe))
         .route("/api/config/test-audit-model", post(test_audit_model))
@@ -695,6 +697,27 @@ struct ProbeTarget {
     base_url: String,
     api_key: String,
     model: String,
+    headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct LiveProbeConfig {
+    #[serde(default)]
+    ai: crate::config::AiConfig,
+    #[serde(default)]
+    openai: crate::config::OpenAiConfig,
+}
+
+fn live_probe_config(state: &AppState) -> LiveProbeConfig {
+    state
+        .config_document
+        .read()
+        .ok()
+        .and_then(|document| serde_yaml::from_value::<LiveProbeConfig>(document.clone()).ok())
+        .unwrap_or_else(|| LiveProbeConfig {
+            ai: state.config.ai.clone(),
+            openai: state.config.openai.clone(),
+        })
 }
 
 fn nested_text<'a>(payload: &'a Value, containers: &[&str], key: &str) -> Option<&'a str> {
@@ -716,30 +739,112 @@ fn probe_value(payload: &Value, containers: &[&str], key: &str) -> String {
         .to_owned()
 }
 
-fn resolve_probe_target(
+fn probe_headers(payload: &Value, containers: &[&str]) -> Option<BTreeMap<String, String>> {
+    let value = containers
+        .iter()
+        .find_map(|container| payload.get(*container).and_then(|value| value.get("headers")))
+        .or_else(|| payload.get("headers"))?;
+    let headers = value
+        .as_object()?
+        .iter()
+        .filter_map(|(key, value)| {
+            value
+                .as_str()
+                .map(|value| (key.trim().to_owned(), value.trim().to_owned()))
+        })
+        .filter(|(key, _)| !key.is_empty())
+        .collect::<BTreeMap<_, _>>();
+    (!headers.is_empty()).then_some(headers)
+}
+
+fn is_masked_probe_secret(value: &str) -> bool {
+    matches!(value.trim(), "***" | "********" | "[REDACTED]")
+        || value.trim().starts_with("••••")
+}
+
+fn normalize_probe_channel_id(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for character in raw.trim().to_ascii_lowercase().chars() {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            slug.push(character);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "default".into()
+    } else {
+        slug.to_owned()
+    }
+}
+
+#[derive(Default)]
+struct ProbeDefaults {
+    provider: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    headers: BTreeMap<String, String>,
+}
+
+fn probe_defaults_from_channel(channel: &crate::config::AiChannelConfig) -> ProbeDefaults {
+    ProbeDefaults {
+        provider: channel.provider.clone(),
+        base_url: channel.base_url.clone(),
+        api_key: channel.api_key.clone(),
+        model: channel.model.clone(),
+        headers: channel.headers.clone(),
+    }
+}
+
+fn probe_defaults_from_legacy(legacy: &crate::config::OpenAiConfig) -> ProbeDefaults {
+    ProbeDefaults {
+        provider: legacy.provider.clone(),
+        base_url: legacy.base_url.clone(),
+        api_key: legacy.api_key.clone(),
+        model: legacy.model.clone(),
+        headers: legacy.headers.clone(),
+    }
+}
+
+fn resolve_probe_endpoint(
     state: &AppState,
     payload: &Value,
     containers: &[&str],
 ) -> Result<ProbeTarget, ApiError> {
     let channel_id = probe_value(payload, containers, "channel_id");
-    let channel = if channel_id.is_empty() {
-        state
-            .config
-            .ai
-            .channels
-            .get(&state.config.ai.default_channel)
-    } else {
-        state.config.ai.channels.get(&channel_id)
-    };
+    let credential_scope = probe_value(payload, containers, "credential_scope");
+    let live = live_probe_config(state);
+    let mut stored = ProbeDefaults::default();
+    if credential_scope != "new_channel" {
+        if !channel_id.is_empty() {
+            if let Some(channel) = live.ai.channels.get(&channel_id) {
+                stored = probe_defaults_from_channel(channel);
+            } else if let Some(channel) = live.ai.channels.iter().find_map(|(id, channel)| {
+                (normalize_probe_channel_id(id) == normalize_probe_channel_id(&channel_id))
+                    .then_some(channel)
+            }) {
+                stored = probe_defaults_from_channel(channel);
+            }
+        } else if credential_scope == "openai" || live.ai.channels.is_empty() {
+            stored = probe_defaults_from_legacy(&live.openai);
+        } else if let Some(channel) = live.ai.channels.get(&live.ai.default_channel) {
+            stored = probe_defaults_from_channel(channel);
+        } else if let Some(channel) = live.ai.channels.values().next() {
+            stored = probe_defaults_from_channel(channel);
+        }
+    }
     let mut provider = probe_value(payload, containers, "provider");
     if provider.is_empty() {
-        provider = channel.map(|value| value.provider.clone()).unwrap_or_default();
+        provider = stored.provider;
     }
     let mut base_url = probe_value(payload, containers, "base_url");
     if base_url.is_empty() {
-        base_url = channel
-            .map(|value| value.base_url.clone())
-            .unwrap_or_default();
+        base_url = stored.base_url;
     }
     if base_url.is_empty() {
         base_url = if provider.contains("claude") || provider.contains("anthropic") {
@@ -749,78 +854,134 @@ fn resolve_probe_target(
         };
     }
     let mut api_key = probe_value(payload, containers, "api_key");
-    if api_key.is_empty() || api_key == "***" {
-        api_key = channel.map(|value| value.api_key.clone()).unwrap_or_default();
-    }
-    if api_key.is_empty() {
-        return Err(ApiError::BadRequest("API Key is required".into()));
+    if api_key.is_empty() || is_masked_probe_secret(&api_key) {
+        api_key = stored.api_key;
     }
     let mut model = probe_value(payload, containers, "model");
     if model.is_empty() {
-        model = channel.map(|value| value.model.clone()).unwrap_or_default();
+        model = stored.model;
     }
-    if model.is_empty() {
-        return Err(ApiError::BadRequest("model is required".into()));
-    }
+    let headers = probe_headers(payload, containers).unwrap_or(stored.headers);
     Ok(ProbeTarget {
         provider: provider.to_ascii_lowercase(),
         base_url: base_url.trim_end_matches('/').to_owned(),
         api_key,
         model,
+        headers,
     })
 }
 
-fn context_window_for(model: &str) -> Option<u64> {
-    let model = model.to_ascii_lowercase();
-    let rules = [
-        ("gpt-5", 400_000),
-        ("gpt-4.1", 1_047_576),
-        ("gpt-4o", 128_000),
-        ("o1", 200_000),
-        ("o3", 200_000),
-        ("claude", 200_000),
-        ("deepseek", 65_536),
-        ("gemini", 1_000_000),
-        ("qwen", 131_072),
-        ("llama", 131_072),
-        ("mistral", 131_072),
-    ];
-    rules
-        .iter()
-        .find(|(prefix, _)| model.contains(prefix))
-        .map(|(_, window)| *window)
+fn resolve_probe_target(
+    state: &AppState,
+    payload: &Value,
+    containers: &[&str],
+) -> Result<ProbeTarget, ApiError> {
+    let target = resolve_probe_endpoint(state, payload, containers)?;
+    if target.api_key.is_empty() {
+        return Err(ApiError::BadRequest("API Key is required".into()));
+    }
+    if target.model.is_empty() {
+        return Err(ApiError::BadRequest("model is required".into()));
+    }
+    Ok(target)
 }
 
 async fn detect_context(
-    _state: State<AppState>,
+    State(state): State<AppState>,
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated, "config:read")?;
-    let model = required(&payload, "model")?;
-    let provider = text(&payload, "provider").to_ascii_lowercase();
-    if provider.contains("claude") || provider.contains("anthropic") {
+    let target = resolve_probe_endpoint(&state, &payload, &["openai"])?;
+    if target.model.is_empty() {
+        return Err(ApiError::BadRequest("model is required".into()));
+    }
+    if target.provider.contains("claude") || target.provider.contains("anthropic") {
         return Ok(Json(json!({
             "success": false,
             "supported": false,
             "error": "Claude (Anthropic Messages API) 不提供上下文窗口探测，请手动填写",
         })));
     }
-    let Some(context_window) = context_window_for(&model) else {
+    let info = crate::modelmeta::detect_context(
+        &target.base_url,
+        &target.model,
+        &target.api_key,
+        &target.headers,
+    )
+    .await;
+    if info.probe_failed {
+        let error = if info.probe_status > 0 {
+            format!(
+                "模型元数据接口返回 HTTP {}，无法自动检测上下文窗口，请检查服务状态或手动填写",
+                info.probe_status
+            )
+        } else {
+            "未能访问模型元数据接口，无法自动检测上下文窗口，请检查服务状态、Base URL 或手动填写"
+                .into()
+        };
         return Ok(Json(json!({
             "success": false,
-            "model": model,
-            "error": "unable to infer context window; specify context_window manually",
+            "model": target.model,
+            "error": error,
+            "status_code": info.probe_status,
         })));
-    };
-    Ok(Json(json!({
+    }
+    let mut warnings = info.warnings.clone();
+    if info.context_window == 0
+        && !info.runtime_unknown
+        && !warnings
+            .iter()
+            .any(|warning| warning == crate::modelmeta::WARNING_CONTEXT_UNKNOWN)
+    {
+        warnings.insert(0, crate::modelmeta::WARNING_CONTEXT_UNKNOWN.into());
+    }
+    if info.context_window > 0 {
+        let max_total_tokens = payload
+            .get("max_total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if max_total_tokens > info.context_window
+            && !warnings
+                .iter()
+                .any(|warning| warning == crate::modelmeta::WARNING_BUDGET_EXCEEDS_WINDOW)
+        {
+            warnings.push(crate::modelmeta::WARNING_BUDGET_EXCEEDS_WINDOW.into());
+        }
+    }
+    let mut response = json!({
         "success": true,
-        "model": model,
-        "providers": [provider],
-        "context_window": context_window,
-        "max_total_tokens": context_window,
-        "source": "known-model-table",
-    })))
+        "model": target.model,
+        "context_profile": text(&payload, "context_profile"),
+    });
+    if !info.backend.is_empty() {
+        response["context_backend"] = json!(info.backend);
+    }
+    if info.context_window > 0 {
+        response["context_window"] = json!(info.context_window);
+    }
+    if !info.source.is_empty() {
+        response["context_source"] = json!(info.source);
+    }
+    if info.loaded {
+        response["context_loaded"] = json!(true);
+    }
+    if info.runtime_slots > 0 {
+        response["context_slots"] = json!(info.runtime_slots);
+    }
+    if info.runtime_unknown {
+        response["context_runtime_unknown"] = json!(true);
+    }
+    if !warnings.is_empty() {
+        let mut deduped = Vec::new();
+        for warning in warnings {
+            if !warning.is_empty() && !deduped.contains(&warning) {
+                deduped.push(warning);
+            }
+        }
+        response["context_warnings"] = json!(deduped);
+    }
+    Ok(Json(response))
 }
 
 fn truncate_upstream_body(body: &str) -> String {
@@ -841,7 +1002,7 @@ async fn probe_chat(
     let started = Instant::now();
     let is_anthropic =
         target.provider.contains("claude") || target.provider.contains("anthropic");
-    let (url, request) = if embedding {
+    let (_, mut request) = if embedding {
         (
             format!("{}/embeddings", target.base_url),
             client
@@ -875,7 +1036,14 @@ async fn probe_chat(
                 })),
         )
     };
-    let _ = url;
+    for (name, value) in &target.headers {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            request = request.header(name, value);
+        }
+    }
     match request.send().await {
         Ok(response) => {
             let status = response.status();
@@ -907,6 +1075,141 @@ async fn probe_chat(
             "error": format!("connection failed: {error}"),
         }))),
     }
+}
+
+fn model_context_from_entry(entry: &Value) -> u64 {
+    for key in [
+        "max_model_len",
+        "context_length",
+        "max_context_length",
+        "context_window",
+    ] {
+        let value = entry.get(key);
+        let number = value
+            .and_then(Value::as_u64)
+            .or_else(|| value.and_then(Value::as_i64).map(|value| value.max(0) as u64))
+            .or_else(|| {
+                value
+                    .and_then(Value::as_str)
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+        if number > 0 {
+            return number;
+        }
+    }
+    0
+}
+
+async fn list_models(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated, "config:read")?;
+    let target = resolve_probe_endpoint(&state, &payload, &["openai"])?;
+    let provider = if target.provider.trim().is_empty() {
+        "openai"
+    } else {
+        target.provider.as_str()
+    };
+    if matches!(provider, "claude" | "anthropic") {
+        return Ok(Json(json!({
+            "success": false,
+            "supported": false,
+            "error": "Claude (Anthropic Messages API) 不支持自动获取模型列表，请手动填写",
+        })));
+    }
+    if target.api_key.trim().is_empty() {
+        return Err(ApiError::BadRequest("API Key 不能为空".into()));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let mut request = client
+        .get(format!(
+            "{}/models",
+            target.base_url.trim_end_matches('/')
+        ))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .bearer_auth(target.api_key.trim());
+    for (name, value) in &target.headers {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            request = request.header(name, value);
+        }
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return Ok(Json(json!({
+                "success": false,
+                "supported": true,
+                "error": error.to_string(),
+            })));
+        }
+    };
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Ok(Json(json!({
+            "success": false,
+            "supported": true,
+            "error": format!(
+                "API 返回错误 (HTTP {}): {}",
+                status.as_u16(),
+                truncate_upstream_body(&body)
+            ),
+        })));
+    }
+    let parsed = match serde_json::from_str::<Value>(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return Ok(Json(json!({
+                "success": false,
+                "supported": true,
+                "error": format!("模型列表响应解析失败: {error}"),
+            })));
+        }
+    };
+    let entries = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| parsed.get("models").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    let mut models = Vec::new();
+    let mut defaults = serde_json::Map::new();
+    for entry in &entries {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if models.iter().any(|existing| existing == id) {
+            continue;
+        }
+        models.push(id.to_owned());
+        let window = model_context_from_entry(entry);
+        if window > 0 {
+            defaults.insert(id.to_owned(), json!({"context_window": window}));
+        }
+    }
+    let count = models.len();
+    Ok(Json(json!({
+        "success": true,
+        "supported": true,
+        "models": models,
+        "model_defaults": defaults,
+        "count": count,
+    })))
 }
 
 async fn test_openai(

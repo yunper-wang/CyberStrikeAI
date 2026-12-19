@@ -57,7 +57,7 @@ bash scripts/build-rust-runtime.sh
 - 步数预算收尾：`step_wrapup` 在接近 `max_turns` 时发出 `StepBudgetWarning`，最后一轮移除工具并注入收尾指令，让模型基于已有证据输出最终结论而不是直接中止
 - `tool_search`：工具数量达到阈值后按关键词动态暴露工具，减少系统提示体积
 - `codemode`：一次调用顺序执行最多 20 个工具，并返回结构化结果数组
-- `SubagentTool`：隔离的子 Run、独立会话、递归深度限制与结果回传；支持结构化 `ScopedTaskSpec`（objective、scope、inputs、expected_outputs、parent_artifacts、engagement_id、constraints），向后兼容自由文本 `prompt`
+- `SubagentTool`：隔离的子 Run、独立会话、递归深度限制与结果回传；支持结构化 `ScopedTaskSpec`（objective、scope、inputs、expected_outputs、parent_artifacts、engagement_id、constraints），向后兼容自由文本 `prompt`；`csai-server` 会将其注册为真实 `subagent` 工具，子代理动态继承父 Run 当前生效模型、工具白名单和内容安全边界
 - `Workflow`：兼容顺序步骤，并支持显式 `depends_on` DAG、缺失依赖与循环检测、拓扑波次并行执行，以及 `{{input}}`、`{{previous}}`、`{{steps.<id>}}` 模板变量
 - `agent-host`：stdio JSONL、HTTP 运行控制、NDJSON 事件订阅、健康检查、可选 Bearer 鉴权与已完成 Run 的有界保留
 - TLS 与会话安全：PEM 证书或自动复用自签证书，同端口嗅探 HTTP→HTTPS `308` 分流，`server.tls_http_redirect` 可关闭重定向
@@ -97,7 +97,7 @@ cargo run -p csai-server -- --config config.yaml
 - 运行记录与审计：工具执行监控/统计/删除、Token 用量汇总与拆分、消息过程详情、审计日志筛选/汇总/导出，以及按轮次删除对话
 - 知识库：Markdown 知识项文件与 SQLite 双写、分类分页、关键词与本地向量检索、索引补齐/重建、目录扫描、检索日志及统计
 - 配置目录：角色配置 CRUD 与独立 YAML 文件、Markdown Agent front matter 管理、Skills 包创建/更新/删除、文件树与包内文件读写、统计清理
-- 文件工作区：对话附件 multipart 上传、分页筛选、下载、带 SHA-256 版本冲突检测的文本编辑、重命名、目录创建、ZIP 导出删除；兼容 reduction、workspace 与 conversation artifact 虚拟路径
+- 文件工作区：对话附件 multipart 上传、分页筛选、下载、带 SHA-256 版本冲突检测的文本编辑、重命名、目录创建、ZIP 导出删除；兼容 reduction、workspace 与 conversation artifact 虚拟路径，并按 `chat:read` / `chat:write` / `chat:delete` 授权以及目标对话访问权限校验
 - 工作流基础：定义 CRUD 与版本递增、DAG/节点配置校验、确定性 Dry Run、规则草稿生成、运行详情、节点重放、待审批列表及审批结果恢复
 - 通知中心：聚合 HITL 待审批、漏洞、失败工具执行与 C2 在线事件，按权限和资源范围过滤，持久化每用户已读状态
 - OpenAPI 与结果聚合：动态提供 OpenAPI 3.0 规范，并按对话聚合消息、漏洞与执行结果
@@ -111,13 +111,14 @@ cargo run -p csai-server -- --config config.yaml
 - 批量任务：队列与子任务持久化 CRUD、批量元数据/调度配置、按并发度调用 Rust Runtime 执行、暂停/重跑/单任务执行
 - 旧 Agent 入口兼容：`/api/agent`、`/api/eino-agent` 及 `runs` 提交/状态查询复用 Rust Runtime
 - 流式 Agent 接口：`/api/agent/stream`、`/api/eino-agent/stream`、`/api/multi-agent/stream` 返回真实 SSE，覆盖文本增量、工具调用、工具结果、HITL、最终响应、错误和完成事件
+- 多代理执行：`deep` / `plan_execute` / `supervisor` 会加载对应 `agents/orchestrator*.md` 提示并实际挂载 `subagent` 工具，支持隔离会话、并行独立子任务、递归深度限制与证据汇总；角色 YAML 的 `tools` 字段会收窄可调用工具，机器人默认模式遵循 `multi_agent.robot_default_agent_mode`
 - 资源隔离：非全局用户只能访问自己创建或通过 `rbac_resource_assignments` 获得授权的对话与项目
 - Rust Runtime 同步执行：`POST /api/runtime/chat`
 - Rust Runtime 异步执行：`POST /api/runtime/runs`，返回 `202` 与 `runId`
 - 事件重放与实时输出：`GET /api/runtime/runs/{run_id}/events`，返回 `application/x-ndjson`，先重放历史事件再持续推送，最终输出 `completed` / `failed` / `timed_out`
 - Run 控制：`POST /api/runtime/runs/{run_id}/control`，支持 `cancel`、`steer`、`approve`、`deny`
 - 工具发现：`GET /api/runtime/tools`
-- 验收 Mission：`POST /api/runtime/missions` 提交目标、验收标准与返工预算；`GET /api/runtime/missions/{mission_id}` 读取持久化 checkpoint；`GET /api/runtime/evidence?missionId=...` 查询该 Mission 的真实工具证据，普通 Run 仍可按 `runId` 或 `conversationId` 查询
+- 验收 Mission：`GET/POST /api/runtime/missions` 列出或提交目标、验收标准与返工预算；`GET /api/runtime/missions/{mission_id}` 读取持久化 checkpoint；`GET /api/runtime/evidence?missionId=...` 查询该 Mission 的真实工具证据，普通 Run 仍可按 `runId` 或 `conversationId` 查询；前端入口为“智能体 → 任务验收”
 - C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon`、`https_beacon`、`websocket`、`tcp_reverse` 均会真实监听并支持鉴权、任务领取、结果回传和优雅停止；HTTP/HTTPS 支持 AES-256-GCM 加密请求与响应、`X-Session-Token` 身份绑定、Profile 响应头、结果 blob 落盘以及 `/upload` / `/file` 文件任务，同时兼容 JSON/curl 明文客户端；HTTPS 支持自签或配置证书，监听器 implant token 以 AES-256-GCM 加密落库并兼容旧数据迁移；payload build 支持 `format: native`（原生 Rust，覆盖 HTTP/HTTPS、WebSocket、TCP）以及 Python/PowerShell bootstrap；原生版支持命令、目录、进程、上下行文件、截图、休眠、退出、端口转发、SOCKS5、内存加载与持久化任务，bash/Python/PowerShell/curl oneliner 仍可作为轻量部署方式
 - WebShell：连接 CRUD、连接测试、执行历史、命令执行、文件读写，支持 UTF-8、GBK、GB18030 与 base64 输出解码
 - 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口；后台运行时覆盖 Telegram、微信 iLink、Slack Socket Mode、Discord Gateway、钉钉 Stream、飞书 Long Connection 与 QQ 官方机器人 Gateway，并持久化漏洞主动告警队列、指数退避和最多 5 次重试
@@ -126,7 +127,7 @@ cargo run -p csai-server -- --config config.yaml
 - Plugin Hub：内置/自定义目录、Manifest 与安装计划 JSON Schema 校验、GitHub 来源检查、Release/Git/容器安装驱动、后台操作队列与幂等键、Native 进程和 Docker Compose 生命周期、健康检查与日志 JSON/SSE、一次性 Embed ticket 与持久化 Cookie 会话路径代理、LLM 网关协议转换及供应商鉴权替换、模型绑定与并发/RPM/Token 配额；交换后的 Embed 会话仅以 SHA-256 摘要保存到 SQLite，服务重启后仍可使用并在过期或 generation 变化时失效
 - 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、Rust release 构建安装、二进制/源码回滚、来源配置、任务记录和优雅重启
 - 静态前端：从 `server.static_dir` 托管现有前端资源，支持 SPA fallback、`/api-docs` 跳转和 API 404 JSON 响应
-- 健康检查：`GET /health`、`GET /healthz`
+- 健康检查与监控：`GET /health`、`GET /healthz`、`GET /readyz`，以及 `GET /metrics` Prometheus 文本指标；设置 `CSAI_METRICS_TOKEN` 后指标接口要求 Bearer Token
 
 Runtime 直接持有 Rust `agent-builtin-tools` 注册表及 `agent-tool-recipes` 配方工具。默认内置工具为 `read_file`、`write_file`、`list_files`、`grep`，全部限制在 `agent.workspace_root_dir` 内并阻止路径穿越与符号链接逃逸：
 
@@ -145,6 +146,42 @@ agent:
 
 模型渠道沿用现有配置：`ai.channels` + `ai.default_channel` 优先，其次是 `openai`，都没有配置时使用 `echo`。API Key 只在服务端读取，不接受浏览器在请求中传入。
 
+### 生产监控与验收
+
+Prometheus 抓取示例和告警规则位于 `ops/prometheus/`：
+
+- `ops/prometheus/scrape-example.yml`：抓取 `/metrics`，令牌通过受限文件传入；
+- `ops/prometheus/cyberstrike-alerts.yml`：覆盖服务/数据库不可用、5xx 比例、平均延迟、高 in-flight、工具失败率、卡住的执行、Run 中断与失败率。
+
+设置 `CSAI_METRICS_TOKEN` 后，抓取端必须发送相同 Bearer Token；`/healthz` 与 `/readyz` 保持公开。
+
+本地完整质量门禁：
+
+```sh
+bash scripts/run-production-acceptance.sh
+```
+
+脚本依次运行 Rust workspace 测试、Clippy、两个原生 C2 重型测试、前端构建与多语言严格审计。针对已部署实例运行生产验收：
+
+```sh
+CSAI_ACCEPTANCE_PASSWORD='<admin-password>' \
+  bash scripts/run-production-acceptance.sh --live \
+  --base-url https://127.0.0.1:8080 --insecure --provider-smoke
+```
+
+生产验收脚本会检查 `/healthz`、`/readyz`、`/metrics`、登录、Mission 列表、并发负载与稳定性，执行一次 `CSAIBKP1` 导出和口令校验，并在 `--provider-smoke` 下通过当前默认模型执行一次真实 Runtime 对话。备份恢复采用离线模式：脚本验证归档可解密且清单完整，实际恢复前仍需停止服务、保留原 `data/` 与主密钥，再按清单恢复。
+
+离线解包使用服务二进制，不需要启动数据库：
+
+```sh
+CSAI_BACKUP_PASSPHRASE='<backup-passphrase>' \
+  ./rust/target/release/csai-server \
+  --restore-backup backup.csai-backup \
+  --restore-to /tmp/csai-restore
+```
+
+恢复目标必须是空目录或尚不存在；工具会校验归档头、口令、清单、逐文件 SHA-256 和路径安全，提取 `data/`、`workspace/` 等逻辑根并写出 `manifest.json`。确认内容后，停止目标服务，保留原 `data/` 与主密钥，再按清单中的 `roots` 映射离线替换。
+
 ### 迁移状态与边界
 
 `csai-server` 已覆盖认证、RBAC、资源隔离、对话、项目/资产/漏洞、工作流、深度测评、ASM、C2、WebShell、机器人、深度测评报告接口、知识库、文件工作区、配置目录、通知、MCP、攻击链、终端、系统更新、审计监控、Plugin Hub、静态前端和原生 Agent 执行主链路。Go/Pi 运行代码、启动分支与专属脚本已从仓库移除。
@@ -157,7 +194,7 @@ agent:
 - C2 原生 Rust payload 构建要求服务运行环境同时具备 `rustc`、`cargo` 与目标工具链（交叉编译还需对应目标链接器）；`slim` / `kali` Docker 镜像不内置 Rust 工具链，默认使用 Python/PowerShell bootstrap，或为部署环境挂载/安装工具链后再选择 `format: native`。未安装目标时会返回明确错误，不会伪造构建成功。
 - 系统更新要求服务从 Git worktree 运行且执行环境具备 Rust 工具链；更新只负责源码、release 二进制和进程内重启，容器编排、systemd/supervisor 等外部守护与主机级灾备仍由部署环境负责。
 - 机器人长连接依赖各平台外网、应用凭据与订阅配置；主动漏洞告警只会向已启用且已绑定接收方的机器人平台投递。
-- 备份接口只负责加密导出与中文校验/暂存，不在线替换数据库；恢复需停止服务后按备份清单离线执行，且不包含外部 ASM、远端 MCP、第三方插件独立数据库或容器卷、MITM CA 及网卡级自动抓包。
+- 备份接口只负责加密导出与清单校验/暂存，不在线替换数据库；恢复前应备份目标实例的 `data/` 与 `secret.key`（或保留 `CSAI_SECRET_KEY`），停止服务后按备份清单离线恢复并运行 `PRAGMA integrity_check`，且归档不包含外部 ASM、远端 MCP、第三方插件独立数据库或容器卷、MITM CA 及网卡级自动抓包。
 
 因此，Rust 服务现在是完整后端 API、Agent 主链路、Plugin Hub 与 C2 的唯一运行时实现。
 
@@ -228,10 +265,18 @@ cargo run -p agent-host -- --http 127.0.0.1:8787
 
 ```sh
 cd rust
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run -p agent-runtime --example echo
 cargo run -p csai-server -- --config ../config.yaml
+```
+
+两个需要真实编译并运行原生 payload 的重型测试默认标记为 `ignored`，发布验收时显式执行：
+
+```sh
+cd rust
+cargo test -p csai-server --lib c2::tests::native_beacon_template_compiles_for_the_host --locked -- --ignored --nocapture
+cargo test -p csai-server --test server_api native_rust_beacon_runs_real_encrypted_http_task --locked -- --ignored --nocapture
 ```
 
 `DeepSeekProvider` 通过 `DEEPSEEK_API_KEY` 和可选的 `DEEPSEEK_BASE_URL` 接入真实模型：
