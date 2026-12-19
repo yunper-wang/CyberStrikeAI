@@ -92,6 +92,7 @@ cargo run -p csai-server -- --config config.yaml
 - 文件工作区：对话附件 multipart 上传、分页筛选、下载、带 SHA-256 版本冲突检测的文本编辑、重命名、目录创建、ZIP 导出删除；兼容 reduction、workspace 与 conversation artifact 虚拟路径
 - 工作流基础：定义 CRUD 与版本递增、DAG/节点配置校验、确定性 Dry Run、规则草稿生成、运行详情、节点重放、待审批列表及审批结果恢复
 - 通知中心：聚合 HITL 待审批、漏洞、失败工具执行与 C2 在线事件，按权限和资源范围过滤，持久化每用户已读状态
+- OpenAPI 与结果聚合：动态提供 OpenAPI 3.0 规范，并按对话聚合消息、漏洞与执行结果
 - HITL：会话级审批配置、全局默认模式/审批方/超时、免审批工具白名单、审计 Agent 提示词、待审批列表、决策/忽略与审计日志
 - 批量任务：队列与子任务持久化 CRUD、批量元数据/调度配置、按并发度调用 Rust Runtime 执行、暂停/重跑/单任务执行
 - 旧 Agent 入口兼容：`/api/agent`、`/api/eino-agent` 及 `runs` 提交/状态查询复用 Rust Runtime

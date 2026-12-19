@@ -2630,3 +2630,59 @@ async fn notifications_aggregate_events_and_persist_read_state() {
     assert_eq!(summary["items"][0]["id"], "hitl:hitl-1");
     assert_eq!(summary["unreadCount"], 1);
 }
+
+#[tokio::test]
+async fn openapi_exposes_core_contract_and_conversation_results_are_scoped() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, spec) = call(&app, Method::GET, "/api/openapi/spec", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{spec}");
+    assert_eq!(spec["openapi"], "3.0.0");
+    assert_eq!(spec["info"]["title"], "CyberStrikeAI API");
+    assert_eq!(
+        spec["components"]["securitySchemes"]["bearerAuth"]["scheme"],
+        "bearer"
+    );
+    assert!(spec["paths"]["/api/conversations/{id}/results"].is_object());
+    assert!(spec["paths"]["/api/runtime/runs"].is_object());
+
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "Results test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id");
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO vulnerabilities
+            (id, conversation_id, title, severity, status, created_at, updated_at)
+        VALUES ('result-vuln', ?, 'Result finding', 'high', 'open', ?, ?)
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+
+    let (status, results) = call(
+        &app,
+        Method::GET,
+        &format!("/api/conversations/{conversation_id}/results"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{results}");
+    assert_eq!(results["conversationId"], conversation_id);
+    assert_eq!(results["messages"], json!([]));
+    assert_eq!(results["vulnerabilities"][0]["id"], "result-vuln");
+    assert_eq!(results["executionResults"], json!([]));
+}

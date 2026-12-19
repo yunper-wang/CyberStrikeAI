@@ -10,6 +10,7 @@ pub mod hitl;
 pub mod knowledge;
 pub mod markdown_agents;
 pub mod notifications;
+pub mod openapi;
 pub mod operations;
 pub mod projects;
 pub mod rbac;
