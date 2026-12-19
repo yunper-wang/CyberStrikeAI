@@ -2864,3 +2864,80 @@ async fn external_mcp_manages_lifecycle_and_trust_baseline() {
     assert_eq!(status, StatusCode::OK, "{deleted}");
     server.abort();
 }
+
+#[tokio::test]
+async fn attack_chain_builds_and_replays_from_real_execution_evidence() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "Attack chain test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id");
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO tool_executions
+            (id, tool_name, arguments, status, result, start_time, conversation_id, created_at)
+        VALUES
+            ('chain-exec-1', 'recon', '{"target":"example.test"}', 'completed', '{"ok":true}', ?, ?, ?),
+            ('chain-exec-2', 'check', '{"target":"example.test"}', 'completed', '{"found":true}', ?, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(conversation_id)
+    .bind(&now)
+    .bind(&now)
+    .bind(conversation_id)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO vulnerabilities
+            (id, conversation_id, title, severity, status, target, created_at, updated_at)
+        VALUES ('chain-vuln', ?, 'Confirmed finding', 'high', 'open', 'example.test', ?, ?)
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+
+    let (status, chain) = call(
+        &app,
+        Method::GET,
+        &format!("/api/attack-chain/{conversation_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chain}");
+    let nodes = chain["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 4, "{chain}");
+    assert!(nodes.iter().any(|node| node["id"] == "tool:chain-exec-1"));
+    assert!(nodes.iter().any(|node| node["id"] == "vuln:chain-vuln"));
+    assert!(nodes.iter().any(|node| node["type"] == "target"));
+    let edges = chain["edges"].as_array().expect("edges");
+    assert!(edges.iter().any(|edge| edge["type"] == "exploits"));
+    assert!(edges.iter().any(|edge| edge["type"] == "depends_on"));
+
+    let (status, regenerated) = call(
+        &app,
+        Method::POST,
+        &format!("/api/attack-chain/{conversation_id}/regenerate"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{regenerated}");
+    assert_eq!(regenerated["nodes"].as_array().unwrap().len(), 4);
+}

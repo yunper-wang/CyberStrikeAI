@@ -1,0 +1,387 @@
+use std::collections::BTreeMap;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+
+use crate::db::{DatabaseError, sqlite_time_now};
+use crate::server::{ApiError, AppState, Authenticated};
+
+#[derive(Debug, Clone)]
+struct ChainNode {
+    id: String,
+    node_type: String,
+    label: String,
+    tool_execution_id: Option<String>,
+    metadata: Value,
+    risk_score: i64,
+    created_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct ChainEdge {
+    id: String,
+    source: String,
+    target: String,
+    edge_type: String,
+    weight: i64,
+}
+
+fn short_hash(value: &str) -> String {
+    hex::encode(&Sha256::digest(value.as_bytes())[..8])
+}
+
+async fn ensure_access(
+    state: &AppState,
+    authenticated: &Authenticated,
+    conversation_id: &str,
+) -> Result<(), ApiError> {
+    if !authenticated.0.has_permission("chat:read") {
+        return Err(ApiError::Forbidden("missing permission: chat:read".into()));
+    }
+    if state
+        .db
+        .get_conversation(conversation_id, false)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::NotFound("conversation not found".into()));
+    }
+    if !state
+        .db
+        .user_can_access(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            "conversation",
+            conversation_id,
+        )
+        .await?
+    {
+        return Err(ApiError::Forbidden("conversation access denied".into()));
+    }
+    Ok(())
+}
+
+async fn load_cached(state: &AppState, conversation_id: &str) -> Result<Option<Value>, ApiError> {
+    let node_rows = sqlx::query(
+        r#"
+        SELECT id, node_type, node_name, tool_execution_id, metadata, risk_score
+        FROM attack_chain_nodes
+        WHERE conversation_id = ?
+        ORDER BY created_at ASC, rowid ASC
+        "#,
+    )
+    .bind(conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    if node_rows.is_empty() {
+        return Ok(None);
+    }
+    let edge_rows = sqlx::query(
+        r#"
+        SELECT id, source_node_id, target_node_id, edge_type, weight
+        FROM attack_chain_edges
+        WHERE conversation_id = ?
+        ORDER BY created_at ASC, rowid ASC
+        "#,
+    )
+    .bind(conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    let nodes = node_rows
+        .iter()
+        .map(|row| {
+            let metadata: String = row.get("metadata");
+            let metadata = serde_json::from_str(&metadata).unwrap_or_else(|_| json!({}));
+            let tool_execution_id: Option<String> = row.get("tool_execution_id");
+            let mut value = json!({
+                "id": row.get::<String, _>("id"),
+                "type": row.get::<String, _>("node_type"),
+                "label": row.get::<String, _>("node_name"),
+                "metadata": metadata,
+                "risk_score": row.get::<i64, _>("risk_score"),
+            });
+            if let Some(execution_id) = tool_execution_id.filter(|value| !value.is_empty()) {
+                value["tool_execution_id"] = json!(execution_id);
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+    let edges = edge_rows
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row.get::<String, _>("id"),
+                "source": row.get::<String, _>("source_node_id"),
+                "target": row.get::<String, _>("target_node_id"),
+                "type": row.get::<String, _>("edge_type"),
+                "weight": row.get::<i64, _>("weight"),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Some(json!({
+        "nodes": nodes,
+        "edges": edges,
+        "context_summaries": [],
+    })))
+}
+
+fn severity_risk(severity: &str) -> i64 {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "critical" => 90,
+        "high" => 75,
+        "medium" => 50,
+        "low" => 25,
+        _ => 10,
+    }
+}
+
+fn add_edge(edges: &mut Vec<ChainEdge>, source: &str, target: &str, edge_type: &str, weight: i64) {
+    if source == target {
+        return;
+    }
+    let id = format!("edge:{}", short_hash(&format!("{source}\0{target}\0{edge_type}")));
+    if edges.iter().any(|edge| edge.id == id) {
+        return;
+    }
+    edges.push(ChainEdge {
+        id,
+        source: source.to_owned(),
+        target: target.to_owned(),
+        edge_type: edge_type.to_owned(),
+        weight,
+    });
+}
+
+fn extract_target(arguments: &Value) -> Option<String> {
+    for key in ["target", "url", "host", "domain"] {
+        if let Some(value) = arguments.get(key).and_then(Value::as_str)
+            && !value.trim().is_empty()
+        {
+            return Some(value.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn target_node(
+    nodes: &mut Vec<ChainNode>,
+    targets: &mut BTreeMap<String, String>,
+    conversation_id: &str,
+    target: &str,
+    now: &str,
+) -> String {
+    targets
+        .entry(target.to_owned())
+        .or_insert_with(|| {
+            let id = format!("target:{}", short_hash(&format!("{conversation_id}\0{target}")));
+            nodes.push(ChainNode {
+                id: id.clone(),
+                node_type: "target".into(),
+                label: target.to_owned(),
+                tool_execution_id: None,
+                metadata: json!({ "target": target }),
+                risk_score: 35,
+                created_at: now.to_owned(),
+            });
+            id
+        })
+        .clone()
+}
+
+async fn build_chain(state: &AppState, conversation_id: &str) -> Result<Value, ApiError> {
+    let tool_rows = sqlx::query(
+        r#"
+        SELECT id, tool_name, arguments, status, result, error, start_time
+        FROM tool_executions
+        WHERE conversation_id = ?
+        ORDER BY start_time ASC, rowid ASC
+        "#,
+    )
+    .bind(conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    let vulnerability_rows = sqlx::query(
+        r#"
+        SELECT id, title, severity, status, target, created_at
+        FROM vulnerabilities
+        WHERE conversation_id = ?
+        ORDER BY created_at ASC, rowid ASC
+        "#,
+    )
+    .bind(conversation_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+
+    let now = sqlite_time_now();
+    let mut nodes = Vec::<ChainNode>::new();
+    let mut edges = Vec::<ChainEdge>::new();
+    let mut target_nodes = BTreeMap::<String, String>::new();
+    let mut previous_tool: Option<String> = None;
+    let mut last_completed_tool: Option<String> = None;
+
+    for row in &tool_rows {
+        let execution_id: String = row.get("id");
+        let tool_name: String = row.get("tool_name");
+        let arguments_raw: String = row.get("arguments");
+        let arguments = serde_json::from_str::<Value>(&arguments_raw)
+            .unwrap_or_else(|_| json!({ "raw": arguments_raw }));
+        let status: String = row.get("status");
+        let result: Option<String> = row.get("result");
+        let error: Option<String> = row.get("error");
+        let node_id = format!("tool:{execution_id}");
+        let risk_score = if status == "failed" { 60 } else { 20 };
+        nodes.push(ChainNode {
+            id: node_id.clone(),
+            node_type: "tool".into(),
+            label: tool_name.clone(),
+            tool_execution_id: Some(execution_id.clone()),
+            metadata: json!({
+                "tool_name": tool_name,
+                "status": status,
+                "arguments": arguments,
+                "result_preview": result.unwrap_or_default().chars().take(500).collect::<String>(),
+                "error": error.unwrap_or_default(),
+            }),
+            risk_score,
+            created_at: row.get("start_time"),
+        });
+        if let Some(previous) = &previous_tool {
+            add_edge(&mut edges, previous, &node_id, "leads_to", 1);
+        }
+        previous_tool = Some(node_id.clone());
+        if status == "completed" || status == "success" {
+            last_completed_tool = Some(node_id.clone());
+        }
+        if let Some(target) = extract_target(&arguments) {
+            let target_id = target_node(
+                &mut nodes,
+                &mut target_nodes,
+                conversation_id,
+                &target,
+                &now,
+            );
+            add_edge(&mut edges, &node_id, &target_id, "depends_on", 1);
+        }
+    }
+
+    for row in &vulnerability_rows {
+        let vulnerability_id: String = row.get("id");
+        let title: String = row.get("title");
+        let severity: String = row.get("severity");
+        let status: String = row.get("status");
+        let target: String = row.get("target");
+        let node_id = format!("vuln:{vulnerability_id}");
+        nodes.push(ChainNode {
+            id: node_id.clone(),
+            node_type: "vulnerability".into(),
+            label: title,
+            tool_execution_id: None,
+            metadata: json!({
+                "vulnerability_id": vulnerability_id,
+                "severity": severity,
+                "status": status,
+                "target": target,
+            }),
+            risk_score: severity_risk(&severity),
+            created_at: row.get("created_at"),
+        });
+        if let Some(tool_node) = &last_completed_tool {
+            add_edge(&mut edges, tool_node, &node_id, "exploits", 2);
+        }
+        if !target.trim().is_empty() {
+            let target_id = target_node(
+                &mut nodes,
+                &mut target_nodes,
+                conversation_id,
+                &target,
+                &now,
+            );
+            add_edge(&mut edges, &node_id, &target_id, "leads_to", 1);
+        }
+    }
+
+    let mut transaction = state.db.pool().begin().await.map_err(DatabaseError::from)?;
+    sqlx::query("DELETE FROM attack_chain_edges WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(DatabaseError::from)?;
+    sqlx::query("DELETE FROM attack_chain_nodes WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(DatabaseError::from)?;
+    for node in &nodes {
+        sqlx::query(
+            r#"
+            INSERT INTO attack_chain_nodes
+                (id, conversation_id, node_type, node_name, tool_execution_id,
+                 metadata, risk_score, created_at)
+            VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?)
+            "#,
+        )
+        .bind(&node.id)
+        .bind(conversation_id)
+        .bind(&node.node_type)
+        .bind(&node.label)
+        .bind(node.tool_execution_id.as_deref().unwrap_or_default())
+        .bind(node.metadata.to_string())
+        .bind(node.risk_score)
+        .bind(&node.created_at)
+        .execute(&mut *transaction)
+        .await
+        .map_err(DatabaseError::from)?;
+    }
+    for edge in &edges {
+        sqlx::query(
+            r#"
+            INSERT INTO attack_chain_edges
+                (id, conversation_id, source_node_id, target_node_id,
+                 edge_type, weight, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&edge.id)
+        .bind(conversation_id)
+        .bind(&edge.source)
+        .bind(&edge.target)
+        .bind(&edge.edge_type)
+        .bind(edge.weight)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await
+        .map_err(DatabaseError::from)?;
+    }
+    transaction.commit().await.map_err(DatabaseError::from)?;
+    load_cached(state, conversation_id)
+        .await?
+        .ok_or_else(|| ApiError::Internal("attack chain cache could not be reloaded".into()))
+}
+
+pub async fn get_attack_chain(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_access(&state, &authenticated, &conversation_id).await?;
+    if let Some(chain) = load_cached(&state, &conversation_id).await? {
+        return Ok(Json(chain));
+    }
+    Ok(Json(build_chain(&state, &conversation_id).await?))
+}
+
+pub async fn regenerate_attack_chain(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(conversation_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_access(&state, &authenticated, &conversation_id).await?;
+    Ok(Json(build_chain(&state, &conversation_id).await?))
+}

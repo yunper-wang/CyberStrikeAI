@@ -341,6 +341,14 @@ pub fn router(state: AppState) -> Router {
             post(crate::external_mcp::approve_external_mcp_trust),
         )
         .route(
+            "/api/attack-chain/{conversation_id}",
+            get(crate::attack_chain::get_attack_chain),
+        )
+        .route(
+            "/api/attack-chain/{conversation_id}/regenerate",
+            post(crate::attack_chain::regenerate_attack_chain),
+        )
+        .route(
             "/api/notifications/summary",
             get(crate::notifications::notification_summary),
         )
