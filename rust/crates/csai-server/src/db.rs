@@ -114,6 +114,40 @@ CREATE TABLE IF NOT EXISTS external_mcp_trust_snapshots (
     approved_at DATETIME NOT NULL,
     note TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS project_credentials (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    role_tag TEXT NOT NULL DEFAULT '',
+    auth_kind TEXT NOT NULL DEFAULT 'other',
+    username TEXT NOT NULL DEFAULT '',
+    target_scope TEXT NOT NULL DEFAULT '',
+    allowed_purposes TEXT NOT NULL DEFAULT '[]',
+    secret_enc TEXT NOT NULL DEFAULT '',
+    secret_hint TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    expires_at DATETIME,
+    revoked_at DATETIME,
+    revoked_reason TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_project_credentials_project
+    ON project_credentials(project_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS agent_async_runs (
+    run_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    assistant_message_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, idempotency_key)
+);
 "#;
 
 #[derive(Debug, thiserror::Error)]

@@ -1035,10 +1035,6 @@ pub async fn graph_node(
     Ok(Json(json!({ "node": node, "edges": adjacent })))
 }
 
-pub async fn facts_placeholder() -> Json<Value> {
-    Json(json!({}))
-}
-
 pub async fn intents(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -1527,6 +1523,3 @@ pub async fn report(
     })))
 }
 
-pub async fn placeholder_json() -> Json<Value> {
-    Json(json!({ "ok": true }))
-}

@@ -16,15 +16,18 @@ async fn test_app() -> TestApp {
     let temp = tempfile::tempdir().expect("tempdir");
     let database_path = temp.path().join("conversations.db").display().to_string();
     let knowledge_path = temp.path().join("knowledge").display().to_string();
+    let workspace_path = temp.path().join("workspace").display().to_string();
     let config_path = temp.path().join("config.yaml");
     let quoted_database = serde_json::to_string(&database_path).expect("quoted path");
     let quoted_knowledge = serde_json::to_string(&knowledge_path).expect("quoted knowledge path");
+    let quoted_workspace = serde_json::to_string(&workspace_path).expect("quoted workspace path");
     std::fs::write(
         &config_path,
         format!(
             "version: test\n\
              database:\n  path: {quoted_database}\n\
              ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"stored-secret\"\n      base_url: \"\"\n      model: echo\n\
+             agent:\n  workspace_root_dir: {quoted_workspace}\n\
              knowledge:\n  enabled: true\n  base_path: {quoted_knowledge}\n\
              unknown_legacy_module:\n  enabled: true\n"
         ),
@@ -79,6 +82,42 @@ async fn call(
         serde_json::from_slice(&bytes).expect("JSON response")
     };
     (status, value)
+}
+
+async fn call_text(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .router
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("response body");
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 async fn call_bytes(
@@ -3696,4 +3735,724 @@ async fn deep_assessment_persists_workbench_state_and_controls() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
+}
+
+#[tokio::test]
+async fn agent_stream_returns_real_sse_with_response_and_done() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, headers, body) = call_text(
+        &app,
+        Method::POST,
+        "/api/agent/stream",
+        Some(&token),
+        Some(json!({"message": "stream this answer"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"))
+    );
+    let events = body
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .map(|payload| serde_json::from_str::<Value>(payload).expect("SSE JSON"))
+        .collect::<Vec<_>>();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "conversation" && event["data"]["runId"].is_string())
+    );
+    assert!(events.iter().any(|event| {
+        event["type"] == "response"
+            && event["data"]["finalized"] == true
+            && event["message"].as_str().is_some_and(|message| !message.is_empty())
+    }));
+    assert!(events.iter().any(|event| event["type"] == "done"));
+}
+
+#[tokio::test]
+async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({"name": "Productization", "description": "Rust parity"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    let project_id = project["id"].as_str().expect("project id");
+
+    let secret = "credential-secret-value";
+    let (status, created_credential) = call(
+        &app,
+        Method::POST,
+        &format!("/api/projects/{project_id}/credentials"),
+        Some(&token),
+        Some(json!({
+            "label": "Admin account",
+            "role_tag": "operator",
+            "auth_kind": "password",
+            "username": "root",
+            "secret": secret,
+            "allowed_purposes": ["login"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_credential}");
+    assert_eq!(created_credential["credential"]["secret_set"], true);
+    assert!(!created_credential.to_string().contains(secret));
+    let credential_id = created_credential["credential"]["id"]
+        .as_str()
+        .expect("credential id");
+    let encrypted = sqlx::query_scalar::<_, String>(
+        "SELECT secret_enc FROM project_credentials WHERE id = ?",
+    )
+    .bind(credential_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("encrypted secret");
+    assert!(encrypted.starts_with("v1:"));
+    assert!(!encrypted.contains(secret));
+    assert_eq!(
+        csai_server::secrets::decrypt_for_state(&app.state, &encrypted).expect("decrypt"),
+        secret
+    );
+
+    let (status, updated_credential) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/projects/{project_id}/credentials/{credential_id}"),
+        Some(&token),
+        Some(json!({"label": "Admin account updated"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_credential}");
+    assert_eq!(updated_credential["credential"]["revision"], 2);
+    let encrypted_after = sqlx::query_scalar::<_, String>(
+        "SELECT secret_enc FROM project_credentials WHERE id = ?",
+    )
+    .bind(credential_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("encrypted secret after update");
+    assert_eq!(encrypted_after, encrypted);
+
+    let (status, profile) = call(
+        &app,
+        Method::POST,
+        "/api/c2/profiles",
+        Some(&token),
+        Some(json!({
+            "name": "Malleable default",
+            "user_agent": "RustParity/1.0",
+            "uris": ["/api/status"],
+            "jitter_min_ms": 100,
+            "jitter_max_ms": 250
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    let profile_id = profile["profile"]["id"].as_str().expect("profile id");
+
+    let (status, listener) = call(
+        &app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(&token),
+        Some(json!({
+            "project_id": project_id,
+            "name": "HTTP listener",
+            "type": "http",
+            "bind_host": "127.0.0.1",
+            "bind_port": 18080,
+            "profile_id": profile_id,
+            "config": {"path": "/beacon"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    let listener_id = listener["listener"]["id"].as_str().expect("listener id");
+    let raw_token = listener["implant_token"].as_str().expect("implant token");
+    assert!(!raw_token.is_empty());
+    assert_eq!(listener["listener"]["secret_set"], true);
+    let stored_token = sqlx::query_scalar::<_, String>(
+        "SELECT implant_token FROM c2_listeners WHERE id = ?",
+    )
+    .bind(listener_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("stored implant token");
+    assert_ne!(stored_token, raw_token);
+
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["listener"]["status"], "running");
+    let (status, stopped) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["stopped"], true);
+    let (_, listener_after_stop) = call(
+        &app,
+        Method::GET,
+        &format!("/api/c2/listeners/{listener_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(listener_after_stop["listener"]["status"], "stopped");
+
+    sqlx::query(
+        "INSERT INTO c2_sessions (id, listener_id, implant_uuid, hostname, username, os, arch, pid, is_admin, internal_ip, status, first_seen_at, last_check_in, metadata_json, note) VALUES ('session-1', ?, 'implant-1', 'host-1', 'alice', 'linux', 'x86_64', 42, 0, '10.0.0.8', 'active', datetime('now'), datetime('now'), '{}', '')",
+    )
+    .bind(listener_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert c2 session");
+    let (status, task) = call(
+        &app,
+        Method::POST,
+        "/api/c2/sessions/session-1/tasks",
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "id"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    let task_id = task["task"]["id"].as_str().expect("task id");
+    assert_eq!(task["task"]["status"], "queued");
+    let (status, cancelled) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/tasks/{task_id}/cancel"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["cancelled"], true);
+    let (_, events) = call(
+        &app,
+        Method::GET,
+        "/api/c2/events?category=listener",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert!(events["events"].as_array().is_some_and(|items| !items.is_empty()));
+
+    let (status, connection) = call(
+        &app,
+        Method::POST,
+        "/api/webshell/connections",
+        Some(&token),
+        Some(json!({
+            "project_id": project_id,
+            "url": "http://example.test/shell.php",
+            "password": "webshell-secret",
+            "type": "php",
+            "method": "post",
+            "cmd_param": "cmd",
+            "encoding": "gbk",
+            "os": "linux"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{connection}");
+    assert_eq!(connection["password"], "***");
+    assert!(!connection.to_string().contains("webshell-secret"));
+    let connection_id = connection["id"].as_str().expect("connection id");
+    let (status, saved_state) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/webshell/connections/{connection_id}/state"),
+        Some(&token),
+        Some(json!({"state": {"cwd": "/tmp", "history": ["id"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved_state}");
+    let (status, loaded_state) = call(
+        &app,
+        Method::GET,
+        &format!("/api/webshell/connections/{connection_id}/state"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{loaded_state}");
+    assert_eq!(loaded_state["state"]["cwd"], "/tmp");
+    let (status, updated_connection) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/webshell/connections/{connection_id}"),
+        Some(&token),
+        Some(json!({
+            "url": "http://example.test/shell.php",
+            "password": "***",
+            "type": "php",
+            "method": "post",
+            "cmd_param": "cmd",
+            "encoding": "gbk",
+            "os": "linux",
+            "remark": "kept secret"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_connection}");
+    let stored_password = sqlx::query_scalar::<_, String>(
+        "SELECT password FROM webshell_connections WHERE id = ?",
+    )
+    .bind(connection_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("stored webshell password");
+    assert_eq!(stored_password, "webshell-secret");
+
+    let (status, binding_code) = call(
+        &app,
+        Method::POST,
+        "/api/auth/robot-binding-code",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{binding_code}");
+    let code = binding_code["code"].as_str().expect("binding code");
+    let (status, bound) = call(
+        &app,
+        Method::POST,
+        "/api/robot/test",
+        Some(&token),
+        Some(json!({
+            "platform": "test",
+            "user_id": "external-user",
+            "text": format!("绑定 {code}")
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert!(bound["reply"].as_str().unwrap_or_default().contains("绑定成功"));
+    let (status, bindings) = call(
+        &app,
+        Method::GET,
+        "/api/auth/robot-bindings",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bindings}");
+    assert_eq!(bindings["bindings"].as_array().unwrap().len(), 1);
+    let binding_id = bindings["bindings"][0]["id"].as_str().expect("binding id");
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/auth/robot-bindings/{binding_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn migration_helpers_cover_mcp_vulnerability_cases_alerts_and_terminal() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, initialize) = call(
+        &app,
+        Method::POST,
+        "/api/mcp",
+        Some(&token),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{initialize}");
+    assert_eq!(initialize["result"]["serverInfo"]["name"], "cyberstrike-ai");
+    let (status, tools) = call(
+        &app,
+        Method::POST,
+        "/api/mcp",
+        Some(&token),
+        Some(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tools}");
+    assert!(tools["result"]["tools"].as_array().is_some_and(|items| !items.is_empty()));
+    let (status, unknown) = call(
+        &app,
+        Method::POST,
+        "/api/mcp",
+        Some(&token),
+        Some(json!({"jsonrpc": "2.0", "id": 3, "method": "unknown/method"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unknown}");
+    assert_eq!(unknown["error"]["code"], -32601);
+    let (status, notification) = call(
+        &app,
+        Method::POST,
+        "/api/mcp",
+        Some(&token),
+        Some(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(notification.is_null());
+
+    let mut finding_ids = Vec::new();
+    for title in ["Duplicate one", "Duplicate two"] {
+        let (status, finding) = call(
+            &app,
+            Method::POST,
+            "/api/vulnerabilities",
+            Some(&token),
+            Some(json!({
+                "title": title,
+                "description": "same root cause",
+                "severity": "high",
+                "target": "https://example.test",
+                "type": "access_control"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{finding}");
+        finding_ids.push(finding["id"].as_str().expect("finding id").to_owned());
+    }
+    let (status, merged) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities/cases",
+        Some(&token),
+        Some(json!({
+            "ids": &finding_ids,
+            "title": "Broken object authorization",
+            "reason": "same endpoint and root cause"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    let case_id = merged["id"].as_str().expect("case id");
+    let (status, context) = call(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities/{}/context", finding_ids[0]),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{context}");
+    assert_eq!(context["members"].as_array().unwrap().len(), 2);
+    assert_eq!(context["history"][0]["action"], "merge");
+    let (status, split) = call(
+        &app,
+        Method::POST,
+        &format!("/api/vulnerabilities/cases/{case_id}/split"),
+        Some(&token),
+        Some(json!({"reason": "different exploit paths"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{split}");
+    assert_eq!(split["ok"], true);
+    let (_, after_split) = call(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities/{case_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(after_split["error"].as_str(), Some("vulnerability not found"));
+
+    let (status, default_subscription) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerability-alerts/subscription",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{default_subscription}");
+    assert_eq!(default_subscription["enabled"], false);
+    let (status, updated_subscription) = call(
+        &app,
+        Method::PUT,
+        "/api/vulnerability-alerts/subscription",
+        Some(&token),
+        Some(json!({"enabled": true, "min_severity": "critical"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_subscription}");
+    assert_eq!(updated_subscription["enabled"], true);
+    assert_eq!(updated_subscription["min_severity"], "critical");
+
+    #[cfg(unix)]
+    {
+        let (status, terminal) = call(
+            &app,
+            Method::POST,
+            "/api/terminal/run",
+            Some(&token),
+            Some(json!({"command": "printf terminal-ok", "shell": "sh"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{terminal}");
+        assert_eq!(terminal["stdout"], "terminal-ok");
+        assert_eq!(terminal["exit_code"], 0);
+    }
+}
+
+#[tokio::test]
+async fn storage_cleanup_uses_product_paths_deduplicates_and_requires_confirmation() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let old_modified = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(90 * 86_400))
+        .expect("old timestamp");
+
+    let payload_file = std::path::PathBuf::from(&app.state.config.agent.workspace_root_dir)
+        .join("c2-payloads/old-payload.txt");
+    std::fs::create_dir_all(payload_file.parent().unwrap()).expect("payload directory");
+    std::fs::write(&payload_file, b"old payload").expect("payload file");
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&payload_file)
+        .expect("open payload file");
+    file.set_times(std::fs::FileTimes::new().set_modified(old_modified))
+        .expect("set payload mtime");
+
+    let (status, dry_run) = call(
+        &app,
+        Method::POST,
+        "/api/storage/cleanup",
+        Some(&token),
+        Some(json!({
+            "dry_run": true,
+            "categories": ["workspace", "c2_artifacts"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dry_run}");
+    assert_eq!(dry_run["matched_files"], 1);
+    assert_eq!(dry_run["deleted_files"], 0);
+    assert!(payload_file.exists());
+
+    let (status, rejected) = call(
+        &app,
+        Method::POST,
+        "/api/storage/cleanup",
+        Some(&token),
+        Some(json!({
+            "dry_run": false,
+            "categories": ["workspace", "c2_artifacts"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert!(payload_file.exists());
+
+    let (status, cleaned) = call(
+        &app,
+        Method::POST,
+        "/api/storage/cleanup",
+        Some(&token),
+        Some(json!({
+            "dry_run": false,
+            "confirm": true,
+            "categories": ["workspace", "c2_artifacts"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleaned}");
+    assert_eq!(cleaned["deleted_files"], 1);
+    assert!(!payload_file.exists());
+
+    let plantask_file = app
+        .state
+        .config_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("skills/.pi/plantask/conversation/board.json");
+    std::fs::create_dir_all(plantask_file.parent().unwrap()).expect("plantask directory");
+    std::fs::write(&plantask_file, b"{}").expect("plantask file");
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&plantask_file)
+        .expect("open plantask file");
+    file.set_times(std::fs::FileTimes::new().set_modified(old_modified))
+        .expect("set plantask mtime");
+    let (status, plantask_cleanup) = call(
+        &app,
+        Method::POST,
+        "/api/storage/cleanup",
+        Some(&token),
+        Some(json!({
+            "dry_run": false,
+            "confirm": true,
+            "categories": ["plantask"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plantask_cleanup}");
+    assert_eq!(plantask_cleanup["deleted_files"], 1);
+    assert!(!plantask_file.exists());
+}
+
+#[tokio::test]
+async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    let port = probe.local_addr().expect("probe address").port();
+    drop(probe);
+
+    let (status, listener) = call(
+        &app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(&token),
+        Some(json!({
+            "name": "Live HTTP beacon",
+            "type": "http_beacon",
+            "bind_host": "127.0.0.1",
+            "bind_port": port,
+            "config": {
+                "beacon_check_in_path": "/check_in",
+                "beacon_tasks_path": "/tasks",
+                "beacon_result_path": "/result"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    let listener_id = listener["listener"]["id"].as_str().expect("listener id");
+    let implant_token = listener["implant_token"].as_str().expect("implant token");
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["listener"]["status"], "running");
+
+    let client = reqwest::Client::new();
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let unauthorized = client
+        .post(format!("{endpoint}/check_in"))
+        .json(&json!({"implant_uuid": "implant-live"}))
+        .send()
+        .await
+        .expect("unauthorized beacon response");
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let checkin = client
+        .post(format!("{endpoint}/check_in"))
+        .bearer_auth(implant_token)
+        .json(&json!({
+            "implant_uuid": "implant-live",
+            "hostname": "live-host",
+            "username": "operator",
+            "os": "linux",
+            "arch": "x86_64",
+            "pid": 1234,
+            "internal_ip": "127.0.0.1",
+            "sleep_seconds": 2
+        }))
+        .send()
+        .await
+        .expect("beacon check-in");
+    assert_eq!(checkin.status(), reqwest::StatusCode::OK);
+    let checkin = checkin.json::<Value>().await.expect("check-in JSON");
+    let session_id = checkin["session_id"].as_str().expect("session id");
+    assert_eq!(checkin["has_tasks"], false);
+
+    let (status, task) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/sessions/{session_id}/tasks"),
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "id"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    let task_id = task["task"]["id"].as_str().expect("task id");
+
+    let poll = client
+        .post(format!("{endpoint}/check_in"))
+        .bearer_auth(implant_token)
+        .json(&json!({"implant_uuid": "implant-live"}))
+        .send()
+        .await
+        .expect("beacon poll");
+    assert_eq!(poll.status(), reqwest::StatusCode::OK);
+    let poll = poll.json::<Value>().await.expect("poll JSON");
+    assert_eq!(poll["has_tasks"], true);
+    assert_eq!(poll["task"]["id"], task_id);
+    assert_eq!(poll["task"]["status"], "running");
+
+    let result = client
+        .post(format!("{endpoint}/result"))
+        .header("x-implant-token", implant_token)
+        .json(&json!({
+            "task_id": task_id,
+            "status": "success",
+            "result": {"stdout": "uid=0"},
+            "duration_ms": 12
+        }))
+        .send()
+        .await
+        .expect("beacon result");
+    assert_eq!(result.status(), reqwest::StatusCode::OK);
+    let (_, completed) = call(
+        &app,
+        Method::GET,
+        &format!("/api/c2/tasks/{task_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(completed["task"]["status"], "success");
+    assert!(completed["task"]["result_text"]
+        .as_str()
+        .is_some_and(|value| value.contains("uid=0")));
+
+    let (status, stopped) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["stopped"], true);
 }

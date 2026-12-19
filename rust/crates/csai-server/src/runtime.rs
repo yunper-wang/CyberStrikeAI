@@ -49,6 +49,18 @@ pub struct ChatResponse {
     pub usage: Usage,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeRunSnapshot {
+    pub run_id: String,
+    pub conversation_id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<ChatResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum RunCompletion {
     Completed(Box<ChatResponse>),
@@ -429,8 +441,66 @@ impl RuntimeService {
             .and_then(|runs| runs.entries.get(run_id).cloned())
     }
 
+    pub fn list_runs(&self) -> Vec<RuntimeRunSnapshot> {
+        self.runs
+            .lock()
+            .map(|runs| {
+                runs.entries
+                    .iter()
+                    .map(|(run_id, entry)| {
+                        let mut snapshot = RuntimeRunSnapshot {
+                            run_id: run_id.clone(),
+                            conversation_id: entry.conversation_id().to_owned(),
+                            status: "running".into(),
+                            response: None,
+                            error: None,
+                        };
+                        match entry.completion() {
+                            Some(RunCompletion::Completed(response)) => {
+                                snapshot.status = "completed".into();
+                                snapshot.response = Some(*response);
+                            }
+                            Some(RunCompletion::Failed(error)) => {
+                                snapshot.status = "failed".into();
+                                snapshot.error = Some(error);
+                            }
+                            Some(RunCompletion::TimedOut) => {
+                                snapshot.status = "timeout".into();
+                            }
+                            None => {}
+                        }
+                        snapshot
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn cancel_conversation_runs(&self, conversation_id: &str) -> usize {
+        self.runs
+            .lock()
+            .map(|runs| {
+                runs.entries
+                    .values()
+                    .filter(|entry| entry.conversation_id() == conversation_id)
+                    .filter(|entry| entry.cancel())
+                    .count()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn tool_specs(&self) -> &[ToolSpec] {
         &self.tools
+    }
+
+    pub async fn all_tool_specs(&self) -> Vec<ToolSpec> {
+        let mut specs = self.tools.clone();
+        for spec in self.runtime_tools.external_specs().await {
+            if !specs.iter().any(|existing| existing.name == spec.name) {
+                specs.push(spec);
+            }
+        }
+        specs
     }
 
     pub async fn execute_tool(

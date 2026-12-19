@@ -196,6 +196,15 @@ impl FromRequestParts<AppState> for Authenticated {
 
 pub fn router(state: AppState) -> Router {
     let cors = cors_layer(&state.config);
+    let c2 = crate::c2::router().route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::c2::require_permission,
+    ));
+    let webshell =
+        crate::webshell::router().route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::webshell::require_permission,
+        ));
     Router::new()
         .route("/health", get(health))
         .route("/healthz", get(health))
@@ -900,6 +909,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/multi-agent/runs/{run_id}", get(runtime_run_status))
         .route("/api/eino-agent/runs/{run_id}", get(runtime_run_status))
         .route("/api/runtime/chat", post(runtime_chat))
+        .route("/api/agent/stream", post(runtime_stream))
+        .route("/api/eino-agent/stream", post(runtime_stream))
+        .route("/api/multi-agent", post(runtime_chat))
+        .route("/api/multi-agent/stream", post(runtime_stream))
         .route("/api/runtime/tools", get(runtime_tools))
         .route("/api/runtime/runs", post(start_runtime_run))
         .route("/api/runtime/runs/{run_id}/events", get(runtime_run_events))
@@ -907,6 +920,10 @@ pub fn router(state: AppState) -> Router {
             "/api/runtime/runs/{run_id}/control",
             post(runtime_run_control),
         )
+        .merge(c2)
+        .merge(webshell)
+        .merge(crate::robot::router())
+        .merge(crate::compat::router())
         .layer(cors)
         .with_state(state)
 }
@@ -4589,6 +4606,280 @@ async fn runtime_chat(
         .chat(&authenticated.0.user.id, payload)
         .await?;
     Ok(Json(response))
+}
+
+fn sse_frame(value: &Value) -> Vec<u8> {
+    let payload = serde_json::to_string(value).unwrap_or_else(|_| {
+        r#"{"type":"error","message":"failed to encode stream event"}"#.into()
+    });
+    format!("data: {payload}\n\n").into_bytes()
+}
+
+fn run_event_to_stream_event(event: &agent_core::RunEvent, accumulated: &mut String) -> Value {
+    match event {
+        agent_core::RunEvent::TextDelta { text, .. } => {
+            accumulated.push_str(text);
+            json!({
+                "type": "response_delta",
+                "message": text,
+                "data": {"accumulated": accumulated},
+            })
+        }
+        agent_core::RunEvent::ThinkingDelta { text, .. } => json!({
+            "type": "thinking_stream_delta",
+            "message": text,
+            "data": {"text": text},
+        }),
+        agent_core::RunEvent::ToolCallRequested { call } => json!({
+            "type": "tool_call",
+            "message": format!("calling {}", call.name),
+            "data": {
+                "toolName": call.name,
+                "arguments": call.arguments,
+                "toolCallId": call.id,
+            },
+        }),
+        agent_core::RunEvent::ToolApprovalRequested { execution_id, call } => json!({
+            "type": "hitl_interrupt",
+            "message": format!("approval required for {}", call.name),
+            "data": {
+                "executionId": execution_id,
+                "toolName": call.name,
+                "arguments": call.arguments,
+                "toolCallId": call.id,
+            },
+        }),
+        agent_core::RunEvent::ToolApprovalResolved {
+            execution_id,
+            approved,
+            reason,
+        } => json!({
+            "type": if *approved { "hitl_resumed" } else { "hitl_rejected" },
+            "message": reason.clone().unwrap_or_default(),
+            "data": {"executionId": execution_id, "approved": approved},
+        }),
+        agent_core::RunEvent::ToolExecutionStarted {
+            call_id,
+            execution_id,
+            name,
+        } => json!({
+            "type": "progress",
+            "message": format!("executing {name}"),
+            "data": {
+                "toolName": name,
+                "toolCallId": call_id,
+                "executionId": execution_id,
+            },
+        }),
+        agent_core::RunEvent::ToolExecutionReused { call_id, result } => json!({
+            "type": "tool_result",
+            "message": result.content,
+            "data": {
+                "toolCallId": call_id,
+                "isError": result.is_error,
+                "reused": true,
+            },
+        }),
+        agent_core::RunEvent::ToolExecutionFinished { call_id, result } => json!({
+            "type": "tool_result",
+            "message": result.content,
+            "data": {
+                "toolCallId": call_id,
+                "isError": result.is_error,
+                "reused": false,
+            },
+        }),
+        agent_core::RunEvent::ModelRetry {
+            attempt,
+            max_attempts,
+            delay_ms,
+            error,
+        } => json!({
+            "type": "progress",
+            "message": format!("model retry {attempt}/{max_attempts}"),
+            "data": {
+                "attempt": attempt,
+                "maxAttempts": max_attempts,
+                "delayMs": delay_ms,
+                "error": error,
+            },
+        }),
+        agent_core::RunEvent::ModelFailover {
+            from_model,
+            to_model,
+            reason,
+            ..
+        } => json!({
+            "type": "progress",
+            "message": format!("switching model from {from_model} to {to_model}"),
+            "data": {
+                "fromModel": from_model,
+                "toModel": to_model,
+                "reason": reason,
+            },
+        }),
+        agent_core::RunEvent::ContextCompacted {
+            original_messages,
+            compacted_messages,
+            ..
+        } => json!({
+            "type": "progress",
+            "message": "context compacted",
+            "data": {
+                "originalMessages": original_messages,
+                "compactedMessages": compacted_messages,
+            },
+        }),
+        agent_core::RunEvent::Usage { usage } => json!({
+            "type": "usage",
+            "message": "",
+            "data": usage,
+        }),
+        agent_core::RunEvent::RunFailed { error } => json!({
+            "type": "progress",
+            "message": error,
+            "data": {"error": error},
+        }),
+        _ => json!({
+            "type": "progress",
+            "message": "",
+            "data": event,
+        }),
+    }
+}
+
+async fn runtime_stream(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<ChatRequest>,
+) -> Result<Response, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    require(&authenticated.0, "chat:write")?;
+    if let Some(conversation_id) = payload.conversation_id.as_deref()
+        && !conversation_id.is_empty()
+    {
+        ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
+    }
+    let started = state
+        .runtime
+        .start_chat(&authenticated.0.user.id, payload)
+        .await?;
+    let run_id = started.run_id.clone();
+    let conversation_id = started.conversation_id.clone();
+    let entry = started.entry;
+    let mut revision_receiver = entry.revision_receiver();
+    let (sender, receiver) =
+        tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(128);
+    tokio::spawn(async move {
+        let _ = sender
+            .send(Ok(sse_frame(&json!({
+                "type": "conversation",
+                "message": "",
+                "data": {
+                    "conversationId": conversation_id,
+                    "runId": run_id,
+                },
+            }))))
+            .await;
+        let mut sent = 0usize;
+        let mut accumulated = String::new();
+        loop {
+            revision_receiver.borrow_and_update();
+            let history = entry.history();
+            for event in history.iter().skip(sent) {
+                let stream_event = run_event_to_stream_event(event, &mut accumulated);
+                if sender.send(Ok(sse_frame(&stream_event))).await.is_err() {
+                    return;
+                }
+            }
+            sent = history.len();
+            if let Some(completion) = entry.completion() {
+                match completion {
+                    RunCompletion::Completed(response) => {
+                        let response_event = json!({
+                            "type": "response",
+                            "message": response.assistant_message.content,
+                            "data": {
+                                "conversationId": response.conversation_id,
+                                "runId": response.run_id,
+                                "messageId": response.assistant_message.id,
+                                "finalized": true,
+                                "stopReason": response.stop_reason,
+                                "usage": response.usage,
+                                "response": response,
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&response_event))).await;
+                        let done = json!({
+                            "type": "done",
+                            "message": "",
+                            "data": {
+                                "conversationId": response.conversation_id,
+                                "runId": response.run_id,
+                                "status": "completed",
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&done))).await;
+                    }
+                    RunCompletion::Failed(error) => {
+                        let error_event = json!({
+                            "type": "error",
+                            "message": error,
+                            "data": {
+                                "conversationId": conversation_id,
+                                "runId": run_id,
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&error_event))).await;
+                        let done = json!({
+                            "type": "done",
+                            "message": "",
+                            "data": {
+                                "conversationId": conversation_id,
+                                "runId": run_id,
+                                "status": "failed",
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&done))).await;
+                    }
+                    RunCompletion::TimedOut => {
+                        let error_event = json!({
+                            "type": "error",
+                            "message": "runtime timed out",
+                            "data": {
+                                "conversationId": conversation_id,
+                                "runId": run_id,
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&error_event))).await;
+                        let done = json!({
+                            "type": "done",
+                            "message": "",
+                            "data": {
+                                "conversationId": conversation_id,
+                                "runId": run_id,
+                                "status": "failed",
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&done))).await;
+                    }
+                }
+                return;
+            }
+            if sender.is_closed() || revision_receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receiver);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(stream))
+        .map_err(|error| ApiError::Internal(error.to_string()))
 }
 
 async fn runtime_tools(

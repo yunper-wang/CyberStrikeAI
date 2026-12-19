@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+aes.workspace = true
+futures-util.workspace = true
+aes-gcm.workspace = true
 agent-core = { path = "../agent-core" }
 agent-builtin-tools = { path = "../agent-builtin-tools" }
 agent-provider = { path = "../agent-provider" }
@@ -15,7 +18,9 @@ agent-tools = { path = "../agent-tools" }
 axum.workspace = true
 base64 = "0.22"
 bcrypt.workspace = true
+cbc.workspace = true
 chrono.workspace = true
+encoding_rs.workspace = true
 hex.workspace = true
 reqwest.workspace = true
 regex.workspace = true
@@ -23,6 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
+sha1.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
