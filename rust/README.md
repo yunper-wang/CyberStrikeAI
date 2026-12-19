@@ -89,6 +89,7 @@ cargo run -p csai-server -- --config config.yaml
 - 运行记录与审计：工具执行监控/统计/删除、Token 用量汇总与拆分、消息过程详情、审计日志筛选/汇总/导出，以及按轮次删除对话
 - 知识库：Markdown 知识项文件与 SQLite 双写、分类分页、关键词与本地向量检索、索引补齐/重建、目录扫描、检索日志及统计
 - 配置目录：角色配置 CRUD 与独立 YAML 文件、Markdown Agent front matter 管理、Skills 包创建/更新/删除、文件树与包内文件读写、统计清理
+- 文件工作区：对话附件 multipart 上传、分页筛选、下载、带 SHA-256 版本冲突检测的文本编辑、重命名、目录创建、ZIP 导出删除；兼容 reduction、workspace 与 conversation artifact 虚拟路径
 - HITL：会话级审批配置、全局默认模式/审批方/超时、免审批工具白名单、审计 Agent 提示词、待审批列表、决策/忽略与审计日志
 - 批量任务：队列与子任务持久化 CRUD、批量元数据/调度配置、按并发度调用 Rust Runtime 执行、暂停/重跑/单任务执行
 - 旧 Agent 入口兼容：`/api/agent`、`/api/eino-agent` 及 `runs` 提交/状态查询复用 Rust Runtime
@@ -117,7 +118,7 @@ agent:
 
 ### 迁移边界
 
-当前 Rust 主服务覆盖认证、RBAC、资源隔离、对话数据层、项目/资产/漏洞、HITL、批量任务、知识库、系统配置、审计监控和原生 Agent 执行主链路。Go 中尚未迁移到 Rust 的业务模块包括深度测评、Workflow 管理、文件上传、插件与外部 MCP、ASM、C2、WebShell、攻击链、机器人、报告、备份恢复和更新系统；React 前端继续作为独立客户端。API、SSE/WS、SQLite 写入格式和长时故障恢复仍需按模块做兼容验收后切换，不能仅凭服务可启动就删除 Go 路径。
+当前 Rust 主服务覆盖认证、RBAC、资源隔离、对话数据层、项目/资产/漏洞、HITL、批量任务、知识库、文件工作区、系统配置、审计监控和原生 Agent 执行主链路。Go 中尚未迁移到 Rust 的业务模块包括深度测评、Workflow 管理、插件与外部 MCP、ASM、C2、WebShell、攻击链、机器人、报告、备份恢复和更新系统；React 前端继续作为独立客户端。API、SSE/WS、SQLite 写入格式和长时故障恢复仍需按模块做兼容验收后切换，不能仅凭服务可启动就删除 Go 路径。
 
 ## 宿主协议
 

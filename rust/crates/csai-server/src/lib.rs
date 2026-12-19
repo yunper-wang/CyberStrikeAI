@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod batch;
+pub mod chat_uploads;
 pub mod assets;
 pub mod config;
 pub mod db;

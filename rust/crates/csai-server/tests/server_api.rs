@@ -2157,3 +2157,174 @@ async fn roles_markdown_agents_and_skills_manage_filesystem_catalogs() {
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted_agent}");
 }
+
+#[tokio::test]
+async fn chat_uploads_manage_content_rename_export_and_delete() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "Upload Test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().unwrap();
+
+    let boundary = "rust-upload-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"conversationId\"\r\n\r\n{conversation_id}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nfirst version\r\n\
+         --{boundary}--\r\n"
+    );
+    let upload_request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/chat-uploads")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let response = app
+        .router
+        .clone()
+        .oneshot(upload_request)
+        .await
+        .expect("upload response");
+    let status = response.status();
+    let uploaded: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{uploaded}");
+    let relative = uploaded["relativePath"].as_str().unwrap().to_owned();
+    assert!(uploaded["absolutePath"].as_str().unwrap().ends_with(".txt"));
+
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        &format!("/api/chat-uploads?conversation={conversation_id}&source=upload"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["files"][0]["relativePath"], relative);
+    assert_eq!(listed["files"][0]["conversationTitle"], "Upload Test");
+
+    let (status, content) = call(
+        &app,
+        Method::GET,
+        &format!("/api/chat-uploads/content?path={relative}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{content}");
+    assert_eq!(content["content"], "first version");
+    let revision = content["revision"].as_str().unwrap();
+
+    let stale = call(
+        &app,
+        Method::PUT,
+        "/api/chat-uploads/content",
+        Some(&token),
+        Some(json!({
+            "path": relative,
+            "content": "stale write",
+            "revision": "0000"
+        })),
+    )
+    .await;
+    assert_eq!(stale.0, StatusCode::CONFLICT, "{}", stale.1);
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/chat-uploads/content",
+        Some(&token),
+        Some(json!({
+            "path": relative,
+            "content": "second version",
+            "revision": revision
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let (status, downloaded) = call_bytes(
+        &app,
+        Method::GET,
+        &format!("/api/chat-uploads/download?path={relative}"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&downloaded, b"second version");
+
+    let (status, renamed) = call(
+        &app,
+        Method::PUT,
+        "/api/chat-uploads/rename",
+        Some(&token),
+        Some(json!({
+            "path": relative,
+            "newName": "notes-renamed.txt",
+            "noReplace": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let renamed_relative = renamed["relativePath"].as_str().unwrap().to_owned();
+    assert!(renamed_relative.ends_with("/notes-renamed.txt"));
+
+    let parent = renamed_relative.rsplit_once('/').unwrap().0;
+    let (status, created_dir) = call(
+        &app,
+        Method::POST,
+        "/api/chat-uploads/mkdir",
+        Some(&token),
+        Some(json!({ "parent": parent, "name": "reports" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_dir}");
+    assert_eq!(created_dir["relativePath"], format!("{parent}/reports"));
+
+    let (status, exported) = call_bytes(
+        &app,
+        Method::GET,
+        &format!("/api/chat-uploads/export?conversation={conversation_id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(exported.starts_with(b"PK\x03\x04"));
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        "/api/chat-uploads",
+        Some(&token),
+        Some(json!({ "path": renamed_relative })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        &format!("/api/chat-uploads?conversation={conversation_id}&source=upload"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["total"], 0);
+}

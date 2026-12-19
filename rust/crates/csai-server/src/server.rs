@@ -238,6 +238,37 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(crate::skills::clear_skill_stats_by_name),
         )
         .route(
+            "/api/chat-uploads",
+            get(crate::chat_uploads::list_chat_uploads)
+                .post(crate::chat_uploads::upload_chat_upload)
+                .delete(crate::chat_uploads::delete_chat_upload),
+        )
+        .route(
+            "/api/chat-uploads/export",
+            get(crate::chat_uploads::export_chat_uploads),
+        )
+        .route(
+            "/api/chat-uploads/download",
+            get(crate::chat_uploads::download_chat_upload),
+        )
+        .route(
+            "/api/chat-uploads/path",
+            get(crate::chat_uploads::resolve_chat_upload_path),
+        )
+        .route(
+            "/api/chat-uploads/content",
+            get(crate::chat_uploads::get_chat_upload_content)
+                .put(crate::chat_uploads::put_chat_upload_content),
+        )
+        .route(
+            "/api/chat-uploads/mkdir",
+            post(crate::chat_uploads::mkdir_chat_upload),
+        )
+        .route(
+            "/api/chat-uploads/rename",
+            axum::routing::put(crate::chat_uploads::rename_chat_upload),
+        )
+        .route(
             "/api/projects/dashboard-summary",
             get(project_dashboard_summary),
         )
