@@ -42,6 +42,7 @@ pub struct AppState {
     pub db: Database,
     pub auth: AuthService,
     pub runtime: RuntimeService,
+    pub external_mcp: crate::external_mcp::ExternalMcpManager,
 }
 
 impl AppState {
@@ -62,6 +63,7 @@ impl AppState {
             db,
             auth,
             runtime,
+            external_mcp: crate::external_mcp::ExternalMcpManager::default(),
         })
     }
 }
@@ -81,6 +83,7 @@ pub enum ApiError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    ServiceUnavailable(String),
     Internal(String),
 }
 
@@ -92,6 +95,7 @@ impl IntoResponse for ApiError {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::ServiceUnavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
         (status, Json(json!({ "error": message }))).into_response()
@@ -305,6 +309,36 @@ pub fn router(state: AppState) -> Router {
             get(crate::workflows::get_workflow)
                 .put(crate::workflows::update_workflow)
                 .delete(crate::workflows::delete_workflow),
+        )
+        .route(
+            "/api/external-mcp",
+            get(crate::external_mcp::list_external_mcps),
+        )
+        .route(
+            "/api/external-mcp/stats",
+            get(crate::external_mcp::external_mcp_stats),
+        )
+        .route(
+            "/api/external-mcp/{name}",
+            get(crate::external_mcp::get_external_mcp)
+                .put(crate::external_mcp::upsert_external_mcp)
+                .delete(crate::external_mcp::delete_external_mcp),
+        )
+        .route(
+            "/api/external-mcp/{name}/start",
+            post(crate::external_mcp::start_external_mcp),
+        )
+        .route(
+            "/api/external-mcp/{name}/stop",
+            post(crate::external_mcp::stop_external_mcp),
+        )
+        .route(
+            "/api/external-mcp/{name}/trust",
+            get(crate::external_mcp::get_external_mcp_trust),
+        )
+        .route(
+            "/api/external-mcp/{name}/trust/approve",
+            post(crate::external_mcp::approve_external_mcp_trust),
         )
         .route(
             "/api/notifications/summary",

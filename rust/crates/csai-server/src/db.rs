@@ -106,6 +106,14 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_embeddings_item_id
     ON knowledge_embeddings(item_id);
 CREATE INDEX IF NOT EXISTS idx_knowledge_items_category
     ON knowledge_base_items(category);
+CREATE TABLE IF NOT EXISTS external_mcp_trust_snapshots (
+    server_name TEXT PRIMARY KEY,
+    catalog_sha256 TEXT NOT NULL,
+    tools_json TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    approved_at DATETIME NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
 "#;
 
 #[derive(Debug, thiserror::Error)]

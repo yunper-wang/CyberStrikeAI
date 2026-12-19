@@ -2686,3 +2686,181 @@ async fn openapi_exposes_core_contract_and_conversation_results_are_scoped() {
     assert_eq!(results["vulnerabilities"][0]["id"], "result-vuln");
     assert_eq!(results["executionResults"], json!([]));
 }
+
+async fn mock_mcp_endpoint(
+    axum::Json(payload): axum::Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if payload.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = payload["id"].clone();
+    let result = match payload["method"].as_str().unwrap_or_default() {
+        "initialize" => json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "mock-mcp", "version": "1.0.0" }
+        }),
+        "tools/list" => json!({
+            "tools": [
+                {
+                    "name": "lookup",
+                    "description": "Look up an indicator",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "query": { "type": "string" } }
+                    }
+                },
+                {
+                    "name": "summarize",
+                    "description": "Summarize evidence",
+                    "inputSchema": { "type": "object" }
+                }
+            ]
+        }),
+        _ => {
+            return axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "method not found" }
+            }))
+            .into_response();
+        }
+    };
+    axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+#[tokio::test]
+async fn external_mcp_manages_lifecycle_and_trust_baseline() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock MCP");
+    let address = listener.local_addr().expect("mock MCP address");
+    let mock = Router::new().route("/mcp", axum::routing::post(mock_mcp_endpoint));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock).await.expect("serve mock MCP");
+    });
+
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        "/api/external-mcp/mock",
+        Some(&token),
+        Some(json!({
+            "config": {
+                "type": "http",
+                "url": format!("http://{address}/mcp"),
+                "headers": { "Authorization": "Bearer secret-value" },
+                "description": "Mock MCP",
+                "timeout": 5
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/external-mcp/mock",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "disconnected");
+    assert_eq!(body["config"]["description"], "Mock MCP");
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/external-mcp/mock/start",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "connecting");
+    for _ in 0..50 {
+        let (_, detail) = call(
+            &app,
+            Method::GET,
+            "/api/external-mcp/mock",
+            Some(&token),
+            None,
+        )
+        .await;
+        if detail["status"] == "connected" {
+            assert_eq!(detail["tool_count"], 2);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        "/api/external-mcp/mock",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["status"], "connected", "{detail}");
+
+    let (status, trust) = call(
+        &app,
+        Method::GET,
+        "/api/external-mcp/mock/trust",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{trust}");
+    assert_eq!(trust["status"], "unreviewed");
+    assert_eq!(trust["tool_count"], 2);
+
+    let (status, approved) = call(
+        &app,
+        Method::POST,
+        "/api/external-mcp/mock/trust/approve",
+        Some(&token),
+        Some(json!({ "note": "reviewed in test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], "trusted");
+    assert_eq!(approved["approved_by"], "admin");
+
+    let (status, stopped) = call(
+        &app,
+        Method::POST,
+        "/api/external-mcp/mock/stop",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        "/api/external-mcp/mock",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["status"], "disabled");
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        "/api/external-mcp/mock",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    server.abort();
+}

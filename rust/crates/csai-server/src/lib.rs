@@ -6,6 +6,7 @@ pub mod chat_uploads;
 pub mod assets;
 pub mod config;
 pub mod db;
+pub mod external_mcp;
 pub mod hitl;
 pub mod knowledge;
 pub mod markdown_agents;
