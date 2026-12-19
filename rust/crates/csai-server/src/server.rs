@@ -43,6 +43,7 @@ pub struct AppState {
     pub auth: AuthService,
     pub runtime: RuntimeService,
     pub external_mcp: crate::external_mcp::ExternalMcpManager,
+    pub tool_guard: crate::tool_guard::ToolGuardState,
 }
 
 impl AppState {
@@ -56,6 +57,11 @@ impl AppState {
         let runtime = RuntimeService::new(&config, db.clone())?;
         let config_path = config.source_path.clone();
         let config_document = load_config_document(&config, config_path.as_deref());
+        let tool_guard_config = config_document
+            .get("tool_guard")
+            .cloned()
+            .and_then(|value| serde_yaml::from_value(value).ok())
+            .unwrap_or_else(crate::tool_guard::ToolGuardConfig::default_policy);
         Ok(Self {
             config,
             config_path,
@@ -64,6 +70,7 @@ impl AppState {
             auth,
             runtime,
             external_mcp: crate::external_mcp::ExternalMcpManager::default(),
+            tool_guard: crate::tool_guard::ToolGuardState::new(tool_guard_config),
         })
     }
 }
@@ -83,6 +90,7 @@ pub enum ApiError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    PreconditionRequired(String),
     ServiceUnavailable(String),
     Internal(String),
 }
@@ -95,6 +103,9 @@ impl IntoResponse for ApiError {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::PreconditionRequired(message) => {
+                (StatusCode::PRECONDITION_REQUIRED, message)
+            }
             Self::ServiceUnavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
@@ -187,6 +198,15 @@ pub fn router(state: AppState) -> Router {
             get(get_config).put(update_config),
         )
         .route("/api/config/apply", post(apply_config))
+        .route(
+            "/api/tool-guard",
+            get(crate::tool_guard::get_tool_guard)
+                .put(crate::tool_guard::update_tool_guard),
+        )
+        .route(
+            "/api/tool-guard/test",
+            post(crate::tool_guard::test_tool_guard),
+        )
         .route("/api/config/tools", get(config_tools))
         .route("/api/config/tools/{name}/schema", get(config_tool_schema))
         .route("/api/config/list-models", post(config_list_models))

@@ -20,6 +20,7 @@ pub mod roles;
 pub mod runtime;
 pub mod server;
 pub mod skills;
+pub mod tool_guard;
 pub mod vulnerabilities;
 pub mod workflows;
 

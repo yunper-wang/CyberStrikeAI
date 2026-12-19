@@ -107,6 +107,47 @@ async fn call_bytes(
     (status, bytes)
 }
 
+async fn call_with_headers(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .router
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("response body");
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("JSON response")
+    };
+    (status, headers, value)
+}
+
 async fn login(app: &TestApp, username: &str, password: &str) -> String {
     let (status, body) = call(
         app,
@@ -2940,4 +2981,97 @@ async fn attack_chain_builds_and_replays_from_real_execution_evidence() {
     .await;
     assert_eq!(status, StatusCode::OK, "{regenerated}");
     assert_eq!(regenerated["nodes"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn tool_guard_requires_version_and_matches_encoded_arguments() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, headers, initial) =
+        call_with_headers(&app, Method::GET, "/api/tool-guard", &token, None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["rules"].as_array().unwrap().len(), 3);
+    let initial_etag = headers
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .expect("tool guard ETag")
+        .to_owned();
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+    let config = json!({
+        "enabled": true,
+        "rules": [{
+            "id": "example",
+            "name": "Example protection",
+            "enabled": true,
+            "pattern": "example\\.test",
+            "message": "blocked {match} by {rule}"
+        }]
+    });
+    let (status, _, missing_version) = call_with_headers(
+        &app,
+        Method::PUT,
+        "/api/tool-guard",
+        &token,
+        Some(config.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{missing_version}");
+
+    let (status, headers, updated) = call_with_headers(
+        &app,
+        Method::PUT,
+        "/api/tool-guard",
+        &token,
+        Some(config.clone()),
+        &[("If-Match", &initial_etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let updated_etag = headers
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .expect("updated ETag")
+        .to_owned();
+    assert_ne!(updated_etag, initial_etag);
+
+    let (status, _, stale) = call_with_headers(
+        &app,
+        Method::PUT,
+        "/api/tool-guard",
+        &token,
+        Some(config.clone()),
+        &[("If-Match", &initial_etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+
+    let (status, matched) = call(
+        &app,
+        Method::POST,
+        "/api/tool-guard/test",
+        Some(&token),
+        Some(json!({
+            "config": config,
+            "toolName": "http_fetch",
+            "arguments": {
+                "url": "https://sub.example.test/%64elete"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{matched}");
+    assert_eq!(matched["blocked"], true);
+    assert_eq!(matched["match"]["ruleId"], "example");
+    assert_eq!(matched["match"]["matchedText"], "example.test");
+    assert_eq!(
+        matched["match"]["message"],
+        "blocked example.test by Example protection"
+    );
+
+    let (status, persisted) = call(&app, Method::GET, "/api/config", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{persisted}");
+    assert_eq!(persisted["tool_guard"]["rules"][0]["id"], "example");
 }
