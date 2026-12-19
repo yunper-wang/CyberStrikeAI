@@ -109,12 +109,12 @@ cargo run -p csai-server -- --config config.yaml
 - 事件重放与实时输出：`GET /api/runtime/runs/{run_id}/events`，返回 `application/x-ndjson`，先重放历史事件再持续推送，最终输出 `completed` / `failed` / `timed_out`
 - Run 控制：`POST /api/runtime/runs/{run_id}/control`，支持 `cancel`、`steer`、`approve`、`deny`
 - 工具发现：`GET /api/runtime/tools`
-- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon`、`https_beacon`、`websocket`、`tcp_reverse` 均会真实监听并支持鉴权、任务领取、结果回传和优雅停止；HTTPS 支持自签或配置证书，WebSocket 与 TCP 使用 AES-256-GCM 保护协议帧，监听器 implant token 以 AES-256-GCM 加密落库并兼容旧数据迁移；生成的 bash/Python/PowerShell/curl oneliner 与 bootstrap payload 可直接完成鉴权 check-in
+- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon`、`https_beacon`、`websocket`、`tcp_reverse` 均会真实监听并支持鉴权、任务领取、结果回传和优雅停止；HTTP/HTTPS 支持 AES-256-GCM 加密请求与响应、`X-Session-Token` 身份绑定、Profile 响应头、结果 blob 落盘以及 `/upload` / `/file` 文件任务，同时兼容 JSON/curl 明文客户端；HTTPS 支持自签或配置证书，监听器 implant token 以 AES-256-GCM 加密落库并兼容旧数据迁移；生成的 bash/Python/PowerShell/curl oneliner 与 bootstrap payload 可直接完成鉴权 check-in、下载/上传任务和结果回传
 - WebShell：连接 CRUD、连接测试、执行历史、命令执行、文件读写，支持 UTF-8、GBK、GB18030 与 base64 输出解码
 - 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口
 - 项目凭据：AES-256-GCM 加密存储、随机 96-bit nonce、版本化密文格式、脱敏视图和撤销
 - 终端与 MCP：终端执行、SSE 输出、WebSocket 会话，以及 `/api/mcp` 兼容入口
-- Plugin Hub：内置/自定义目录、Manifest 与安装计划 JSON Schema 校验、GitHub 来源检查、Release/Git/容器安装驱动、后台操作队列与幂等键、Native 进程和 Docker Compose 生命周期、健康检查与日志 JSON/SSE、Embed ticket/Cookie 会话与路径代理、LLM 网关协议转换及供应商鉴权替换、模型绑定与并发/RPM/Token 配额
+- Plugin Hub：内置/自定义目录、Manifest 与安装计划 JSON Schema 校验、GitHub 来源检查、Release/Git/容器安装驱动、后台操作队列与幂等键、Native 进程和 Docker Compose 生命周期、健康检查与日志 JSON/SSE、一次性 Embed ticket 与持久化 Cookie 会话路径代理、LLM 网关协议转换及供应商鉴权替换、模型绑定与并发/RPM/Token 配额；交换后的 Embed 会话仅以 SHA-256 摘要保存到 SQLite，服务重启后仍可使用并在过期或 generation 变化时失效
 - 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、回滚、来源配置、任务记录和优雅重启
 - 静态前端：从 `server.static_dir` 托管现有前端资源，支持 SPA fallback、`/api-docs` 跳转和 API 404 JSON 响应
 - 健康检查：`GET /health`、`GET /healthz`
@@ -141,9 +141,9 @@ agent:
 以下能力保留明确的运行环境边界：
 
 - Plugin 的 Release/Git 制品必须由插件仓库提供可验证的入口或资源；容器驱动要求本机可用 Docker 与 Docker Compose，服务不会代为安装或提供插件二进制。
-- Plugin Embed 会话保存在进程内，服务重启或插件 generation 变化后需要重新签发 ticket；这是有意的短会话访问控制。
-- C2 的 HTTP 传输应部署在受信网络或前置 TLS 后使用；需要传输加密时使用 `https_beacon`、`websocket` 或 `tcp_reverse`。
-- C2 payload build 生成可审计、可直接运行的 Python/PowerShell bootstrap 制品和 oneliner，不在服务内交叉编译各平台原生二进制；调用方可根据目标环境二次封装。
+- Plugin Embed 的一次性 ticket 仍在进程内并 45 秒过期，服务重启后需要重新签发；交换后的 Cookie 会话已持久化到 SQLite，不因服务重启丢失，但在过期或插件 generation 变化后立即失效。
+- `http_beacon` 不提供 TLS 链路加密，生产环境应使用 `https_beacon` 或前置 TLS；需要协议帧加密时可使用 `https_beacon`、`websocket`、`tcp_reverse`，HTTP/HTTPS 也支持 AES-256-GCM 加密载荷。
+- C2 payload build 生成可审计、可直接运行的 Python/PowerShell bootstrap 制品和 oneliner，支持命令、目录、上下行文件与休眠/退出任务，不在服务内交叉编译各平台原生二进制；调用方可根据目标环境二次封装。
 - 系统更新可执行 Git 检查、快进、回滚并触发当前进程优雅重启；外部进程托管与主机级恢复仍由部署环境负责。
 
 因此，Rust 服务现在可以承担完整后端 API、Agent 主链路、Plugin Hub 与 C2 运行时；Go 实现仅作为默认兼容启动方式和迁移回滚参考保留。

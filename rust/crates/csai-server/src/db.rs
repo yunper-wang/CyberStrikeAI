@@ -245,6 +245,25 @@ impl Database {
             .execute(&self.pool)
             .await?;
         self.ensure_c2_security_columns().await?;
+        self.ensure_plugin_embed_sessions().await?;
+        Ok(())
+    }
+
+    async fn ensure_plugin_embed_sessions(&self) -> Result<(), DatabaseError> {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE IF NOT EXISTS plugin_embed_sessions (
+                token_hash TEXT PRIMARY KEY,
+                install_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_plugin_embed_sessions_expires
+                ON plugin_embed_sessions(expires_at);
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

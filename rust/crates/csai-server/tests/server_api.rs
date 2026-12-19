@@ -4415,6 +4415,7 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     assert_eq!(status, StatusCode::OK, "{listener}");
     let listener_id = listener["listener"]["id"].as_str().expect("listener id");
     let implant_token = listener["implant_token"].as_str().expect("implant token");
+    let session_token = ["c2", "test", "identity", "live-http", "0000000001"].join("-");
     let (status, oneliner) = call(
         &app,
         Method::POST,
@@ -4431,6 +4432,7 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     let oneliner_text = oneliner["oneliner"].as_str().expect("oneliner");
     assert!(oneliner_text.contains(implant_token));
     assert!(oneliner_text.contains("Authorization: Bearer"));
+    assert!(oneliner_text.contains("X-Session-Token"));
     let (status, artifact) = call(
         &app,
         Method::POST,
@@ -4477,6 +4479,7 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     let checkin = client
         .post(format!("{endpoint}/check_in"))
         .bearer_auth(implant_token)
+        .header("x-session-token", &session_token)
         .json(&json!({
             "implant_uuid": "implant-live",
             "hostname": "live-host",
@@ -4509,6 +4512,7 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     let poll = client
         .post(format!("{endpoint}/check_in"))
         .bearer_auth(implant_token)
+        .header("x-session-token", &session_token)
         .json(&json!({"implant_uuid": "implant-live"}))
         .send()
         .await
@@ -4522,6 +4526,7 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     let result = client
         .post(format!("{endpoint}/result"))
         .header("x-implant-token", implant_token)
+        .header("x-session-token", &session_token)
         .json(&json!({
             "task_id": task_id,
             "status": "success",
@@ -4555,6 +4560,284 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     .await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     assert_eq!(stopped["stopped"], true);
+}
+
+#[tokio::test]
+async fn http_beacon_encrypted_protocol_identity_files_and_profile_headers_work() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, profile) = call(
+        &app,
+        Method::POST,
+        "/api/c2/profiles",
+        Some(&token),
+        Some(json!({
+            "name": "Stealth HTTP",
+            "response_headers": {"X-Beacon-Profile": "stealth"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    let profile_id = profile["profile"]["id"].as_str().expect("profile id");
+    let port = reserve_port().await;
+    let (status, listener) = call(
+        &app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(&token),
+        Some(json!({
+            "name": "Encrypted HTTP beacon",
+            "type": "http_beacon",
+            "bind_host": "127.0.0.1",
+            "bind_port": port,
+            "profile_id": profile_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    let listener_id = listener["listener"]["id"].as_str().expect("listener id");
+    let implant_token = listener["implant_token"].as_str().expect("implant token");
+    let encryption_key = sqlx::query_scalar::<_, String>(
+        "SELECT encryption_key FROM c2_listeners WHERE id = ?",
+    )
+    .bind(listener_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("listener encryption key");
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let session_token = ["c2", "test", "identity", "encrypted-http", "0000000001"].join("-");
+    let checkin_body = encrypt_beacon_frame(
+        &encryption_key,
+        &json!({
+            "implant_uuid": "encrypted-http-implant",
+            "hostname": "encrypted-host",
+            "username": "operator",
+            "os": "linux",
+            "arch": "x86_64",
+            "internal_ip": "127.0.0.1",
+            "sleep_seconds": 7
+        }),
+    );
+    let checkin = client
+        .post(format!("{base}/check_in"))
+        .header("x-implant-token", implant_token)
+        .header("x-session-token", &session_token)
+        .body(checkin_body)
+        .send()
+        .await
+        .expect("encrypted check-in");
+    let checkin_status = checkin.status();
+    let profile_header = checkin
+        .headers()
+        .get("x-beacon-profile")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let content_type = checkin
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let checkin_body = checkin.text().await.expect("encrypted check-in body");
+    assert_eq!(checkin_status, reqwest::StatusCode::OK, "{checkin_body}");
+    assert_eq!(profile_header.as_deref(), Some("stealth"));
+    assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+    let checkin = decrypt_beacon_frame(
+        &encryption_key,
+        &checkin_body,
+    );
+    let session_id = checkin["session_id"].as_str().expect("session id");
+    assert_eq!(checkin["next_sleep"], 7);
+    assert_eq!(checkin["has_tasks"], false);
+    assert!(checkin.get("task").is_none_or(Value::is_null));
+
+    let (status, download_task) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/sessions/{session_id}/tasks"),
+        Some(&token),
+        Some(json!({
+            "task_type": "download",
+            "payload": {"remote_path": "/tmp/evidence.bin"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{download_task}");
+    let download_task_id = download_task["task"]["id"]
+        .as_str()
+        .expect("download task id");
+    let (status, upload_task) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/sessions/{session_id}/tasks"),
+        Some(&token),
+        Some(json!({
+            "task_type": "upload",
+            "payload": {
+                "remote_path": "/tmp/from-server.bin",
+                "file_id": "downstream-file"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{upload_task}");
+    let upload_task_id = upload_task["task"]["id"].as_str().expect("upload task id");
+
+    let poll = client
+        .post(format!("{base}/check_in"))
+        .header("x-implant-token", implant_token)
+        .header("x-session-token", &session_token)
+        .body(encrypt_beacon_frame(
+            &encryption_key,
+            &json!({"implant_uuid": "encrypted-http-implant"}),
+        ))
+        .send()
+        .await
+        .expect("encrypted check-in poll");
+    let poll = decrypt_beacon_frame(
+        &encryption_key,
+        &poll.text().await.expect("encrypted poll body"),
+    );
+    assert_eq!(poll["has_tasks"], true);
+    assert!(poll.get("task").is_none_or(Value::is_null));
+
+    let wrong_identity = client
+        .get(format!("{base}/tasks?session_id={session_id}"))
+        .header("x-implant-token", implant_token)
+        .header(
+            "x-session-token",
+            ["c2", "test", "wrong-identity", "0000000001"].join("-"),
+        )
+        .send()
+        .await
+        .expect("wrong identity poll");
+    assert_eq!(wrong_identity.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let tasks_response = client
+        .get(format!("{base}/tasks?session_id={session_id}"))
+        .header("x-implant-token", implant_token)
+        .header("x-session-token", &session_token)
+        .send()
+        .await
+        .expect("encrypted tasks poll");
+    assert_eq!(tasks_response.status(), reqwest::StatusCode::OK);
+    let tasks = decrypt_beacon_frame(
+        &encryption_key,
+        &tasks_response.text().await.expect("encrypted tasks body"),
+    );
+    let task_ids = tasks["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .filter_map(|task| task["task_id"].as_str())
+        .collect::<Vec<_>>();
+    assert!(task_ids.contains(&download_task_id));
+    assert!(task_ids.contains(&upload_task_id));
+
+    let blob = base64::engine::general_purpose::STANDARD.encode(b"result-bytes");
+    let result = client
+        .post(format!("{base}/result"))
+        .header("x-implant-token", implant_token)
+        .header("x-session-token", &session_token)
+        .body(encrypt_beacon_frame(
+            &encryption_key,
+            &json!({
+                "task_id": download_task_id,
+                "success": true,
+                "output": "downloaded 12 bytes",
+                "blob_b64": blob,
+                "blob_suffix": ".bin",
+                "started_at": 1000,
+                "ended_at": 1125
+            }),
+        ))
+        .send()
+        .await
+        .expect("encrypted task result");
+    assert_eq!(result.status(), reqwest::StatusCode::OK);
+    let result = decrypt_beacon_frame(
+        &encryption_key,
+        &result.text().await.expect("encrypted result body"),
+    );
+    assert_eq!(result["ok"], true);
+    let (_, completed) = call(
+        &app,
+        Method::GET,
+        &format!("/api/c2/tasks/{download_task_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(completed["task"]["duration_ms"], 125);
+    let blob_path = completed["task"]["result_blob_path"]
+        .as_str()
+        .expect("result blob path");
+    assert_eq!(std::fs::read(blob_path).expect("result blob"), b"result-bytes");
+
+    let upload = client
+        .post(format!("{base}/upload?task_id={upload_task_id}"))
+        .header("x-implant-token", implant_token)
+        .header("x-session-token", &session_token)
+        .body(encrypt_beacon_bytes(&encryption_key, b"uploaded-bytes"))
+        .send()
+        .await
+        .expect("encrypted upload");
+    assert_eq!(upload.status(), reqwest::StatusCode::OK);
+    let upload = decrypt_beacon_frame(
+        &encryption_key,
+        &upload.text().await.expect("encrypted upload body"),
+    );
+    assert_eq!(upload["ok"], 1);
+    assert_eq!(upload["size"], 14);
+    let uploaded_path = std::path::PathBuf::from(&app.state.config.agent.workspace_root_dir)
+        .join("c2-payloads/uploads")
+        .join(format!("{upload_task_id}.bin"));
+    assert_eq!(
+        std::fs::read(uploaded_path).expect("uploaded beacon file"),
+        b"uploaded-bytes"
+    );
+
+    let downstream = std::path::PathBuf::from(&app.state.config.agent.workspace_root_dir)
+        .join("c2-payloads/downstream/downstream-file.bin");
+    std::fs::create_dir_all(downstream.parent().expect("downstream dir"))
+        .expect("create downstream dir");
+    std::fs::write(&downstream, b"server-to-implant").expect("write downstream file");
+    let file = client
+        .get(format!("{base}/file/downstream-file"))
+        .header("x-implant-token", implant_token)
+        .header("x-session-token", &session_token)
+        .send()
+        .await
+        .expect("encrypted file download");
+    assert_eq!(file.status(), reqwest::StatusCode::OK);
+    let file = decrypt_beacon_frame(
+        &encryption_key,
+        &file.text().await.expect("encrypted file body"),
+    );
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(file["file_data"].as_str().expect("file data"))
+        .expect("decode file data");
+    assert_eq!(decoded, b"server-to-implant");
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 fn yaml_child<'a>(value: &'a mut serde_yaml::Value, key: &str) -> &'a mut serde_yaml::Value {
@@ -4979,6 +5262,46 @@ async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() 
     assert!(page_body.contains(&format!(
         "src=\"/api/plugins/proxy/{install_id}/assets/app.js\""
     )));
+    let session_token = cookie
+        .split_once('=')
+        .map(|(_, value)| value)
+        .expect("embed cookie value");
+    let session_hash = format!("{:x}", Sha256::digest(session_token.as_bytes()));
+    let stored_sessions = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM plugin_embed_sessions WHERE token_hash = ? AND expires_at > strftime('%s', 'now')",
+    )
+    .bind(&session_hash)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("stored embed session count");
+    assert_eq!(stored_sessions, 1);
+    let plaintext_sessions = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM plugin_embed_sessions WHERE token_hash = ?",
+    )
+    .bind(session_token)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("plaintext embed session count");
+    assert_eq!(plaintext_sessions, 0);
+    sqlx::query("UPDATE plugin_embed_sessions SET expires_at = 0 WHERE token_hash = ?")
+        .bind(&session_hash)
+        .execute(app.state.db.pool())
+        .await
+        .expect("expire embed session");
+    let expired = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/plugins/proxy/{install_id}/hello"))
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("expired proxy response");
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
 
     let (status, operation) = call(
         &app,
@@ -5019,6 +5342,10 @@ async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() 
 }
 
 fn encrypt_beacon_frame(key_b64: &str, value: &Value) -> String {
+    encrypt_beacon_bytes(key_b64, value.to_string().as_bytes())
+}
+
+fn encrypt_beacon_bytes(key_b64: &str, plaintext: &[u8]) -> String {
     let key = base64::engine::general_purpose::STANDARD
         .decode(key_b64)
         .expect("key base64");
@@ -5028,7 +5355,7 @@ fn encrypt_beacon_frame(key_b64: &str, value: &Value) -> String {
     let mut output = nonce.to_vec();
     output.extend(
         cipher
-            .encrypt(Nonce::from_slice(&nonce), value.to_string().as_bytes())
+            .encrypt(Nonce::from_slice(&nonce), plaintext)
             .expect("encrypt"),
     );
     base64::engine::general_purpose::STANDARD.encode(output)
@@ -5134,9 +5461,11 @@ async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
         .build()
         .expect("https client");
     let https_base = format!("https://127.0.0.1:{https_port}");
+    let https_session_token = ["c2", "test", "identity", "https-http", "0000000001"].join("-");
     let checkin = https_client
         .post(format!("{https_base}/check_in"))
         .bearer_auth(&https_token)
+        .header("x-session-token", &https_session_token)
         .json(&json!({
             "implant_uuid": "https-implant",
             "hostname": "https-host",
@@ -5164,6 +5493,7 @@ async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
     let poll = https_client
         .post(format!("{https_base}/check_in"))
         .bearer_auth(&https_token)
+        .header("x-session-token", &https_session_token)
         .json(&json!({"implant_uuid": "https-implant"}))
         .send()
         .await
@@ -5175,6 +5505,7 @@ async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
     let result = https_client
         .post(format!("{https_base}/result"))
         .header("x-implant-token", &https_token)
+        .header("x-session-token", &https_session_token)
         .json(&json!({
             "task_id": https_task_id,
             "status": "success",

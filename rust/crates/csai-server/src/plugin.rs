@@ -3892,11 +3892,6 @@ fn embed_tickets() -> &'static Mutex<HashMap<String, EmbedGrant>> {
     TICKETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn embed_sessions() -> &'static Mutex<HashMap<String, EmbedGrant>> {
-    static SESSIONS: OnceLock<Mutex<HashMap<String, EmbedGrant>>> = OnceLock::new();
-    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn prune_grants(grants: &mut HashMap<String, EmbedGrant>, now: Instant) {
     grants.retain(|_, grant| grant.expires > now);
 }
@@ -3963,14 +3958,25 @@ async fn embed_session(
         generation: row.get::<i64, _>("generation"),
         expires,
     };
+    let now_unix = chrono::Utc::now().timestamp();
+    sqlx::query("DELETE FROM plugin_embed_sessions WHERE expires_at <= ?")
+        .bind(now_unix)
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
+    let active_sessions = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM plugin_embed_sessions WHERE expires_at > ?",
+    )
+    .bind(now_unix)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
     {
         let mut tickets = embed_tickets()
             .lock()
             .map_err(|_| ApiError::Internal("plugin embed session unavailable".into()))?;
         prune_grants(&mut tickets, now);
-        if tickets.len() + embed_sessions().lock().map(|sessions| sessions.len()).unwrap_or(0)
-            >= 2048
-        {
+        if tickets.len() as i64 + active_sessions >= 2048 {
             return Err(ApiError::ServiceUnavailable("plugin_web_unavailable".into()));
         }
         tickets.insert(ticket.clone(), grant);
@@ -4026,15 +4032,22 @@ async fn exchange_embed_ticket(
     }
     let session_token = opaque_token();
     let digest = sha256_hex(session_token.as_bytes());
-    let mut session_grant = grant.clone();
-    session_grant.expires = now + Duration::from_secs(7200);
-    {
-        let mut sessions = embed_sessions()
-            .lock()
-            .map_err(|_| ApiError::Internal("plugin embed session unavailable".into()))?;
-        prune_grants(&mut sessions, now);
-        sessions.insert(digest, session_grant);
-    }
+    let now_unix = chrono::Utc::now().timestamp();
+    sqlx::query("DELETE FROM plugin_embed_sessions WHERE expires_at <= ?")
+        .bind(now_unix)
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
+    sqlx::query(
+        "INSERT INTO plugin_embed_sessions (token_hash, install_id, generation, expires_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&digest)
+    .bind(&grant.install_id)
+    .bind(grant.generation)
+    .bind(now_unix + 7200)
+    .execute(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
     let cookie_name = embed_cookie_name(&grant.install_id);
     let path = format!("/api/plugins/proxy/{}", grant.install_id);
     let secure = request_origin(&state, &headers).starts_with("https://");
@@ -4089,16 +4102,18 @@ async fn proxy_authorized(
 ) -> Result<(), ApiError> {
     if let Some(token) = cookie_value(headers, &embed_cookie_name(install_id)) {
         let digest = sha256_hex(token.as_bytes());
-        let grant = {
-            let mut sessions = embed_sessions()
-                .lock()
-                .map_err(|_| ApiError::Internal("plugin embed session unavailable".into()))?;
-            prune_grants(&mut sessions, Instant::now());
-            sessions.get(&digest).cloned()
-        };
-        if let Some(grant) = grant
-            && grant.install_id == install_id
-            && grant.generation == generation
+        let now_unix = chrono::Utc::now().timestamp();
+        let session = sqlx::query(
+            "SELECT install_id, generation FROM plugin_embed_sessions WHERE token_hash = ? AND expires_at > ?",
+        )
+        .bind(&digest)
+        .bind(now_unix)
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
+        if let Some(session) = session
+            && session.get::<String, _>("install_id") == install_id
+            && session.get::<i64, _>("generation") == generation
         {
             return Ok(());
         }
