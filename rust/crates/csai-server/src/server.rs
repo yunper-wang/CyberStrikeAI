@@ -229,6 +229,7 @@ impl FromRequestParts<AppState> for Authenticated {
         let session = state
             .auth
             .validate(token)
+            .await
             .ok_or_else(|| ApiError::Unauthorized("session expired".into()))?;
         Ok(Self(session))
     }
@@ -1033,7 +1034,7 @@ async fn logout(
     State(state): State<AppState>,
     authenticated: Authenticated,
 ) -> Json<Value> {
-    state.auth.logout(&authenticated.0.token);
+    state.auth.logout(&authenticated.0.token).await;
     Json(json!({ "message": "已退出登录" }))
 }
 
@@ -1166,7 +1167,7 @@ async fn rbac_delete_role(
     let assigned_users = users_for_role(&state, &id).await?;
     state.db.delete_rbac_role(&id).await?;
     for user_id in assigned_users {
-        state.auth.revoke_user_sessions(&user_id);
+        state.auth.revoke_user_sessions(&user_id).await;
     }
     Ok(Json(json!({ "success": true })))
 }
@@ -1250,7 +1251,7 @@ async fn rbac_update_user(
     if let Some(password_hash) = password_hash {
         state.db.update_password_hash(&id, &password_hash).await?;
     }
-    state.auth.revoke_user_sessions(&id);
+    state.auth.revoke_user_sessions(&id).await;
     Ok(Json(json!({ "user": user })))
 }
 
@@ -1264,7 +1265,7 @@ async fn rbac_delete_user(
         return Err(ApiError::NotFound("user not found".into()));
     }
     state.db.delete_rbac_user(&id).await?;
-    state.auth.revoke_user_sessions(&id);
+    state.auth.revoke_user_sessions(&id).await;
     Ok(Json(json!({ "success": true })))
 }
 
@@ -1380,7 +1381,7 @@ async fn users_for_role(state: &AppState, role_id: &str) -> Result<Vec<String>, 
 
 async fn revoke_role_sessions(state: &AppState, role_id: &str) -> Result<(), ApiError> {
     for user_id in users_for_role(state, role_id).await? {
-        state.auth.revoke_user_sessions(&user_id);
+        state.auth.revoke_user_sessions(&user_id).await;
     }
     Ok(())
 }

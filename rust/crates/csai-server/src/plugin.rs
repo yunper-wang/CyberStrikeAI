@@ -4119,7 +4119,7 @@ async fn proxy_authorized(
         }
     }
     if let Some(token) = header_bearer_token(headers)
-        && let Some(session) = state.auth.validate(token)
+        && let Some(session) = state.auth.validate(token).await
         && session.has_permission("plugins:read")
     {
         authorize_session_install(state, &session, install_id).await?;

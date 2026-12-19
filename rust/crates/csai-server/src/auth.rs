@@ -206,7 +206,7 @@ impl AuthService {
                 .bootstrap_admin("admin", &hash, ALL_PERMISSIONS)
                 .await?;
         }
-        self.revoke_all_sessions();
+        self.revoke_all_sessions().await;
         Ok(generated)
     }
 
@@ -226,34 +226,14 @@ impl AuthService {
 
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let expires_unix = unix_now() + self.duration_hours.saturating_mul(3600);
-        let expires_at = DateTime::<Utc>::from_timestamp(expires_unix as i64, 0)
-            .unwrap_or_else(Utc::now)
-            .to_rfc3339();
-        let permission_set = row.permissions.into_iter().collect::<HashSet<_>>();
-        let permissions = {
-            let mut values = permission_set.iter().cloned().collect::<Vec<_>>();
-            values.sort();
-            values
-        };
-        let permission_scopes = permissions
-            .iter()
-            .map(|permission| (permission.clone(), row.scope.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let session = Session {
-            token: token.clone(),
-            expires_at,
-            user: SessionUser {
-                id: row.id,
-                username: row.username,
-                display_name: row.display_name,
-            },
-            roles: row.roles,
-            permissions,
-            permission_scopes,
-            scope: row.scope,
-            permission_set,
-            expires_unix,
-        };
+        let session = session_from_user(token.clone(), row, expires_unix);
+        self.db
+            .create_auth_session(&token_digest(&token), &session.user.id, expires_unix as i64)
+            .await?;
+        let _ = self
+            .db
+            .delete_expired_auth_sessions(Utc::now().timestamp())
+            .await;
         self.sessions
             .write()
             .map_err(|_| AuthError::Hash("session lock poisoned".into()))?
@@ -261,32 +241,60 @@ impl AuthService {
         Ok(session)
     }
 
-    pub fn validate(&self, token: &str) -> Option<Session> {
-        let mut sessions = self.sessions.write().ok()?;
-        let session = sessions.get(token)?.clone();
-        if session.expires_unix <= unix_now() {
-            sessions.remove(token);
+    pub async fn validate(&self, token: &str) -> Option<Session> {
+        let now = unix_now();
+        if let Ok(sessions) = self.sessions.read()
+            && let Some(session) = sessions.get(token).cloned()
+            && session.expires_unix > now
+        {
+            return Some(session);
+        }
+
+        let digest = token_digest(token);
+        let (user_id, expires_at) = self.db.find_auth_session(&digest).await.ok()??;
+        if expires_at <= now as i64 {
+            let _ = self.db.delete_auth_session(&digest).await;
+            if let Ok(mut sessions) = self.sessions.write() {
+                sessions.remove(token);
+            }
             return None;
         }
+        let row = self
+            .db
+            .find_user_for_auth_by_id(&user_id)
+            .await
+            .ok()??;
+        if !row.enabled {
+            let _ = self.db.delete_auth_session(&digest).await;
+            return None;
+        }
+        let session = session_from_user(token.to_owned(), row, expires_at as u64);
+        self.sessions
+            .write()
+            .ok()?
+            .insert(token.to_owned(), session.clone());
         Some(session)
     }
 
-    pub fn logout(&self, token: &str) {
+    pub async fn logout(&self, token: &str) {
         if let Ok(mut sessions) = self.sessions.write() {
             sessions.remove(token);
         }
+        let _ = self.db.delete_auth_session(&token_digest(token)).await;
     }
 
-    pub fn revoke_user_sessions(&self, user_id: &str) {
+    pub async fn revoke_user_sessions(&self, user_id: &str) {
         if let Ok(mut sessions) = self.sessions.write() {
             sessions.retain(|_, session| session.user.id != user_id);
         }
+        let _ = self.db.delete_auth_sessions_for_user(user_id).await;
     }
 
-    pub fn revoke_all_sessions(&self) {
+    pub async fn revoke_all_sessions(&self) {
         if let Ok(mut sessions) = self.sessions.write() {
             sessions.clear();
         }
+        let _ = self.db.delete_all_auth_sessions().await;
     }
 
     pub async fn change_password(
@@ -313,11 +321,44 @@ impl AuthService {
         let hash =
             bcrypt::hash(new_password, 12).map_err(|error| AuthError::Hash(error.to_string()))?;
         self.db.update_password_hash(&row.id, &hash).await?;
-        if let Ok(mut sessions) = self.sessions.write() {
-            sessions.retain(|_, current| current.user.id != row.id);
-        }
+        self.revoke_user_sessions(&row.id).await;
         Ok(())
     }
+}
+
+fn session_from_user(token: String, row: crate::db::UserAuthRow, expires_unix: u64) -> Session {
+    let expires_at = DateTime::<Utc>::from_timestamp(expires_unix as i64, 0)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+    let permission_set = row.permissions.into_iter().collect::<HashSet<_>>();
+    let permissions = {
+        let mut values = permission_set.iter().cloned().collect::<Vec<_>>();
+        values.sort();
+        values
+    };
+    let permission_scopes = permissions
+        .iter()
+        .map(|permission| (permission.clone(), row.scope.clone()))
+        .collect::<BTreeMap<_, _>>();
+    Session {
+        token,
+        expires_at,
+        user: SessionUser {
+            id: row.id,
+            username: row.username,
+            display_name: row.display_name,
+        },
+        roles: row.roles,
+        permissions,
+        permission_scopes,
+        scope: row.scope,
+        permission_set,
+        expires_unix,
+    }
+}
+
+fn token_digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
 }
 
 pub fn verify_password(password: &str, encoded: &str) -> bool {
@@ -358,4 +399,58 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sessions_persist_across_restart_and_revoke_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect(directory.path().join("auth.db"))
+            .await
+            .unwrap();
+        let auth = AuthService::new(database.clone(), 24, "test");
+        assert!(
+            auth.bootstrap_admin(Some("admin-test-pass"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let session = auth
+            .login("admin", "admin-test-pass")
+            .await
+            .unwrap();
+        let stored: String = sqlx::query_scalar("SELECT token_hash FROM rbac_sessions")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_ne!(stored, session.token);
+        assert_eq!(stored.len(), 64);
+
+        let restarted = AuthService::new(database.clone(), 24, "test");
+        let restored = restarted.validate(&session.token).await.unwrap();
+        assert_eq!(restored.user.username, "admin");
+
+        restarted.logout(&session.token).await;
+        let after_logout = AuthService::new(database.clone(), 24, "test");
+        assert!(after_logout.validate(&session.token).await.is_none());
+
+        let second = after_logout
+            .login("admin", "admin-test-pass")
+            .await
+            .unwrap();
+        after_logout
+            .change_password(
+                &second,
+                "admin-test-pass",
+                "changed-test-pass",
+            )
+            .await
+            .unwrap();
+        let after_change = AuthService::new(database, 24, "test");
+        assert!(after_change.validate(&second.token).await.is_none());
+    }
 }

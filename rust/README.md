@@ -62,6 +62,7 @@ bash scripts/build-rust-runtime.sh
 - `Workflow`：顺序步骤执行，支持 `{{input}}` 与 `{{previous}}` 模板变量
 - `agent-host`：stdio JSONL、HTTP 运行控制、NDJSON 事件订阅、健康检查、可选 Bearer 鉴权与已完成 Run 的有界保留
 - TLS 与会话安全：PEM 证书或自动复用自签证书，同端口嗅探 HTTP→HTTPS `308` 分流，`server.tls_http_redirect` 可关闭重定向
+- 认证会话持久化：登录令牌仅以 SHA-256 摘要保存到 SQLite，服务重启和系统更新后保持有效；登出、改密、禁用用户与角色变更会立即撤销
 - 系统更新闭环：Git 检查/快进、构建 Rust release、原子替换当前二进制、保留 `.previous` 回滚副本，以及源码与二进制双向回滚
 - `run_id + call_id` 生成确定性 `execution_id`
 

@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS rbac_resource_assignments (
     created_at DATETIME NOT NULL,
     UNIQUE(user_id, resource_type, resource_id)
 );
+CREATE TABLE IF NOT EXISTS rbac_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_unix INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rbac_sessions_user ON rbac_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_rbac_sessions_expires ON rbac_sessions(expires_unix);
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -727,7 +735,54 @@ impl Database {
         let Some(row) = row else {
             return Ok(None);
         };
-        let user_id: String = row.get("id");
+        Ok(Some(
+            self.build_user_auth(
+                row.get("id"),
+                row.get("username"),
+                row.get("display_name"),
+                row.get("password_hash"),
+                row.get::<i64, _>("enabled") != 0,
+            )
+            .await?,
+        ))
+    }
+
+    pub async fn find_user_for_auth_by_id(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<UserAuthRow>, DatabaseError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, username, display_name, password_hash, enabled
+            FROM rbac_users WHERE id = ?
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.build_user_auth(
+                row.get("id"),
+                row.get("username"),
+                row.get("display_name"),
+                row.get("password_hash"),
+                row.get::<i64, _>("enabled") != 0,
+            )
+            .await?,
+        ))
+    }
+
+    async fn build_user_auth(
+        &self,
+        user_id: String,
+        username: String,
+        display_name: String,
+        password_hash: String,
+        enabled: bool,
+    ) -> Result<UserAuthRow, DatabaseError> {
         let role_rows = sqlx::query(
             r#"
             SELECT r.name, r.scope
@@ -763,16 +818,90 @@ impl Database {
         .bind(&user_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(Some(UserAuthRow {
+        Ok(UserAuthRow {
             id: user_id,
-            username: row.get("username"),
-            display_name: row.get("display_name"),
-            password_hash: row.get("password_hash"),
-            enabled: row.get::<i64, _>("enabled") != 0,
+            username,
+            display_name,
+            password_hash,
+            enabled,
             roles,
             permissions,
             scope: scope.into(),
-        }))
+        })
+    }
+
+    pub async fn create_auth_session(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        expires_unix: i64,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query(
+            r#"
+            INSERT INTO rbac_sessions (token_hash, user_id, expires_unix, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(token_hash) DO UPDATE SET
+                user_id = excluded.user_id,
+                expires_unix = excluded.expires_unix,
+                created_at = excluded.created_at
+            "#,
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(expires_unix)
+        .bind(Utc::now().timestamp())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn find_auth_session(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(String, i64)>, DatabaseError> {
+        Ok(sqlx::query_as::<_, (String, i64)>(
+            "SELECT user_id, expires_unix FROM rbac_sessions WHERE token_hash = ?",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn delete_auth_session(&self, token_hash: &str) -> Result<(), DatabaseError> {
+        sqlx::query("DELETE FROM rbac_sessions WHERE token_hash = ?")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_auth_sessions_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query("DELETE FROM rbac_sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_all_auth_sessions(&self) -> Result<(), DatabaseError> {
+        sqlx::query("DELETE FROM rbac_sessions")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_expired_auth_sessions(
+        &self,
+        now_unix: i64,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query("DELETE FROM rbac_sessions WHERE expires_unix <= ?")
+            .bind(now_unix)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn bootstrap_admin(

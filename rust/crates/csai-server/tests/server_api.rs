@@ -5164,6 +5164,7 @@ async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() 
         .state
         .auth
         .validate(&token)
+        .await
         .expect("session")
         .user
         .id;
