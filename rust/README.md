@@ -109,7 +109,7 @@ cargo run -p csai-server -- --config config.yaml
 - 事件重放与实时输出：`GET /api/runtime/runs/{run_id}/events`，返回 `application/x-ndjson`，先重放历史事件再持续推送，最终输出 `completed` / `failed` / `timed_out`
 - Run 控制：`POST /api/runtime/runs/{run_id}/control`，支持 `cancel`、`steer`、`approve`、`deny`
 - 工具发现：`GET /api/runtime/tools`
-- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon` 会在配置地址真实监听并支持 token 鉴权、任务领取、结果回传和优雅停止，token 仅以 SHA-256 摘要落库
+- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon` 会在配置地址真实监听并支持 token 鉴权、任务领取、结果回传和优雅停止，鉴权使用 SHA-256 摘要，payload 所需凭据以 AES-256-GCM 加密保存；生成的 bash/Python/PowerShell/curl oneliner 可直接完成鉴权 check-in
 - WebShell：连接 CRUD、连接测试、执行历史、命令执行、文件读写，支持 UTF-8、GBK、GB18030 与 base64 输出解码
 - 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口
 - 项目凭据：AES-256-GCM 加密存储、随机 96-bit nonce、版本化密文格式、脱敏视图和撤销

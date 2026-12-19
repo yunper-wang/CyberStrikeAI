@@ -4353,6 +4353,42 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     assert_eq!(status, StatusCode::OK, "{listener}");
     let listener_id = listener["listener"]["id"].as_str().expect("listener id");
     let implant_token = listener["implant_token"].as_str().expect("implant token");
+    let (status, oneliner) = call(
+        &app,
+        Method::POST,
+        "/api/c2/payloads/oneliner",
+        Some(&token),
+        Some(json!({
+            "listener_id": listener_id,
+            "kind": "bash",
+            "host": "127.0.0.1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{oneliner}");
+    let oneliner_text = oneliner["oneliner"].as_str().expect("oneliner");
+    assert!(oneliner_text.contains(implant_token));
+    assert!(oneliner_text.contains("Authorization: Bearer"));
+    let (status, artifact) = call(
+        &app,
+        Method::POST,
+        "/api/c2/payloads/build",
+        Some(&token),
+        Some(json!({
+            "listener_id": listener_id,
+            "os": "linux",
+            "arch": "x86_64",
+            "host": "127.0.0.1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{artifact}");
+    let artifact_path = artifact["payload"]["output_path"]
+        .as_str()
+        .expect("artifact path");
+    let artifact_body = std::fs::read_to_string(artifact_path).expect("artifact body");
+    assert!(artifact_body.contains(implant_token));
+    assert!(artifact_body.contains("check_in=http://127.0.0.1"));
     let (status, started) = call(
         &app,
         Method::POST,
