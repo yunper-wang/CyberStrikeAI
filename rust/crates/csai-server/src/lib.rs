@@ -8,6 +8,7 @@ pub mod chat_uploads;
 pub mod assets;
 pub mod config;
 pub mod db;
+pub mod deep_assessment;
 pub mod external_mcp;
 pub mod fofa;
 pub mod hitl;

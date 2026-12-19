@@ -3589,3 +3589,111 @@ async fn asm_manages_resources_tasks_results_and_imports() {
     assert_eq!(results["items"].as_array().unwrap().len(), 1);
     assert_eq!(results["items"][0]["payload"]["port"], 443);
 }
+
+#[tokio::test]
+async fn deep_assessment_persists_workbench_state_and_controls() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, options) = call(
+        &app,
+        Method::GET,
+        "/api/deep-assessments/options",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    assert_eq!(options["default_language"], "zh-CN");
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/deep-assessments",
+        Some(&token),
+        Some(json!({
+            "name": "API assessment",
+            "objective": "Evaluate the authorized API",
+            "scope": "https://api.example.test",
+            "criteria": "Authentication reviewed\nAuthorization boundaries reviewed"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["task"]["id"].as_str().expect("assessment id");
+    assert_eq!(created["task"]["status"], "draft");
+
+    let (status, surface) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/surface-items"),
+        Some(&token),
+        Some(json!({
+            "kind": "api_token",
+            "summary": "Test token discovered in fixture",
+            "location": "fixture.env"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{surface}");
+
+    let (status, credential) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/credentials"),
+        Some(&token),
+        Some(json!({
+            "label": "Test account",
+            "auth_kind": "password",
+            "username": "tester",
+            "secret": "fixture-secret-1234"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{credential}");
+    assert_eq!(credential["secret_hint"], "****1234");
+    assert!(credential.get("secret").is_none());
+
+    let (status, linked) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/acceptance/auto-link"),
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(linked["linked"], 2);
+
+    let (status, paused) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/pause"),
+        Some(&token),
+        Some(json!({ "revision": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    assert_eq!(paused["task"]["status"], "paused");
+
+    let (status, report) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/report"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["summary"]["objective"], "Evaluate the authorized API");
+    assert_eq!(report["summary"]["status"], "paused");
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/deep-assessments/{id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+}
