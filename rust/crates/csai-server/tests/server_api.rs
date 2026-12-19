@@ -3121,6 +3121,13 @@ async fn mock_mcp_endpoint(
 async fn external_mcp_manages_lifecycle_and_trust_baseline() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
+    for path in [
+        "/api/external-mcp/stats",
+        "/api/external-mcp/mock/trust",
+    ] {
+        let (status, body) = call(&app, Method::GET, path, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock MCP");
@@ -3832,6 +3839,15 @@ async fn workflow_executes_real_nodes_and_resumes_after_hitl_approval() {
 async fn asm_manages_resources_tasks_results_and_imports() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/asm/resources/missing/task-options",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     let (status, resource) = call(
         &app,
         Method::POST,
@@ -3939,6 +3955,15 @@ async fn asm_manages_resources_tasks_results_and_imports() {
 async fn deep_assessment_persists_workbench_state_and_controls() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/deep-assessments/options",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     let (status, options) = call(
         &app,
         Method::GET,

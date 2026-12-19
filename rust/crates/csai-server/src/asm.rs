@@ -334,6 +334,7 @@ pub async fn task_profile(
 }
 
 pub async fn task_options(
+    _authenticated: Authenticated,
     Path(id): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {

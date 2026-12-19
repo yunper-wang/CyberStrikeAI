@@ -88,7 +88,7 @@ fn task_from_row(row: &sqlx::sqlite::SqliteRow) -> Value {
     payload
 }
 
-pub async fn options() -> Json<Value> {
+pub async fn options(_authenticated: Authenticated) -> Json<Value> {
     Json(json!({
         "languages": [
             { "id": "zh-CN", "label": "简体中文" },

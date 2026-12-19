@@ -736,6 +736,7 @@ pub async fn stop_external_mcp(
 
 pub async fn external_mcp_stats(
     State(state): State<AppState>,
+    _authenticated: Authenticated,
 ) -> Result<Json<Value>, ApiError> {
     let config = configured_servers(&state)?;
     let (mut enabled, mut disabled, mut connected) = (0_usize, 0_usize, 0_usize);
@@ -816,6 +817,7 @@ async fn live_tools(state: &AppState, name: &str) -> Result<(ExternalMcpServerCo
 
 pub async fn get_external_mcp_trust(
     State(state): State<AppState>,
+    _authenticated: Authenticated,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, tools) = live_tools(&state, &name).await?;
