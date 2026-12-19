@@ -359,7 +359,7 @@ fn message_chars(message: &Message) -> usize {
         .content
         .iter()
         .map(|part| match part {
-            ContentPart::Text { text } | ContentPart::Thinking { text } => text.chars().count(),
+            ContentPart::Text { text } | ContentPart::Thinking { text, .. } => text.chars().count(),
             ContentPart::Image { data, .. } => data.chars().count(),
         })
         .sum::<usize>()

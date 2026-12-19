@@ -7,11 +7,17 @@ pub use anthropic::AnthropicProvider;
 pub use deepseek::DeepSeekProvider;
 pub use openai::OpenAIProvider;
 
+use std::time::Duration;
+
 use agent_core::{Message, ModelSpec, StopReason, ToolSpec, Usage};
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream};
 use reqwest::RequestBuilder;
 use tokio_util::sync::CancellationToken;
+
+const DEFAULT_RESPONSE_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 120_000;
+const MAX_NETWORK_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
@@ -19,10 +25,36 @@ pub enum ProviderError {
     Transport(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
+    #[error("provider {provider} HTTP {status}: {message}")]
+    HttpStatus {
+        provider: String,
+        status: u16,
+        message: String,
+    },
     #[error("provider request cancelled")]
     Cancelled,
     #[error("provider does not support: {0}")]
     Unsupported(String),
+}
+
+impl ProviderError {
+    pub fn http_status(provider: &str, status: u16, message: impl Into<String>) -> Self {
+        Self::HttpStatus {
+            provider: provider.to_owned(),
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::Protocol(_) => true,
+            Self::HttpStatus { status, .. } => {
+                matches!(*status, 408 | 425 | 429 | 500..=599)
+            }
+            Self::Cancelled | Self::Unsupported(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +77,7 @@ pub struct ToolCallDelta {
 pub enum ModelStreamEvent {
     TextDelta(String),
     ThinkingDelta(String),
+    ThinkingSignatureDelta(String),
     ToolCallDelta(ToolCallDelta),
     Usage(Usage),
     Finished {
@@ -134,6 +167,55 @@ pub(crate) fn apply_custom_headers(
         builder = builder.header(name.as_str(), value.as_str());
     }
     builder
+}
+
+pub(crate) fn response_timeout(model: &ModelSpec) -> Duration {
+    model_timeout(
+        model,
+        &["responseTimeoutMs", "response_timeout_ms"],
+        DEFAULT_RESPONSE_TIMEOUT_MS,
+    )
+}
+
+pub(crate) fn stream_idle_timeout(model: &ModelSpec) -> Duration {
+    model_timeout(
+        model,
+        &["streamIdleTimeoutMs", "stream_idle_timeout_ms"],
+        DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    )
+}
+
+fn model_timeout(model: &ModelSpec, keys: &[&str], default_ms: u64) -> Duration {
+    let configured = model
+        .extra
+        .as_ref()
+        .and_then(|extra| keys.iter().find_map(|key| extra.get(*key)))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(default_ms)
+        .clamp(1, MAX_NETWORK_TIMEOUT_MS);
+    Duration::from_millis(configured)
+}
+
+pub(crate) async fn send_request(
+    builder: RequestBuilder,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    provider: &str,
+) -> Result<reqwest::Response, ProviderError> {
+    let request = builder.send();
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+        result = tokio::time::timeout(timeout, &mut request) => match result {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Err(ProviderError::Transport(error.to_string())),
+            Err(_) => Err(ProviderError::Transport(format!(
+                "{provider} did not return response headers within {} ms",
+                timeout.as_millis()
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]

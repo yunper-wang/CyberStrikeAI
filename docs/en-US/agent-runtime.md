@@ -4,7 +4,8 @@ The only CyberStrikeAI runtime implementation lives in `rust/crates/agent-runtim
 
 ## Core capabilities
 
-- Streaming model requests and tool loops for DeepSeek, OpenAI, Anthropic, and Echo providers.
+- Streaming model requests and tool loops for DeepSeek, OpenAI, Anthropic, and Echo providers; Anthropic extended-thinking text and signatures round-trip across tool turns.
+- Provider network guards use configurable 120-second response-header and SSE-idle timeouts by default. Deterministic 4xx failures are not retried blindly, while rate limits, timeouts, and 5xx failures continue through Runtime backoff and failover.
 - HITL approval, timeout denial, cancellation, steering, context compaction, `tool_search`, `codemode`, structured subagents, and DAG workflows with parallel waves.
 - Untrusted tool-output isolation with prompt-injection markers, orphaned tool-result repair, unknown-tool suggestions, and step-budget wrap-up.
 - JSON Schema input/output validation, deterministic `execution_id`, idempotent tool receipts, `JsonlToolExecutionStore`, and a persistent `EvidenceStore`.
@@ -15,7 +16,7 @@ The only CyberStrikeAI runtime implementation lives in `rust/crates/agent-runtim
 - Product APIs: `GET/POST /api/runtime/missions`, `GET /api/runtime/missions/{mission_id}`, and `GET /api/runtime/evidence?missionId=...`.
 - Product UI: **Agents → Mission acceptance** lists mission checkpoints, independent review verdicts, and real tool evidence, and submits new acceptance missions.
 - Production observability: `GET /readyz` checks SQLite and `GET /metrics` exposes Prometheus metrics; `CSAI_METRICS_TOKEN` optionally protects the metrics endpoint. Scrape and alert examples live under `ops/prometheus/`.
-- `agent-host` exposes stdio JSONL and HTTP host protocols.
+- `agent-host` exposes stdio JSONL and HTTP host protocols; HTTP mode publishes `/healthz` and `/readyz`, cancels active Runs on SIGINT / SIGTERM, and shuts down gracefully.
 
 ## Run and verify
 

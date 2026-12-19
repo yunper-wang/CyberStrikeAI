@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::sse::{SseDecoder, SseItem};
 use crate::{
     ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
+    response_timeout, send_request, stream_idle_timeout,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -104,25 +105,29 @@ impl ModelProvider for AnthropicProvider {
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .json(&build_request_body(&request)?);
-        let response = crate::apply_custom_headers(builder, &request.model.headers)
-            .send()
-            .await
-            .map_err(|error| ProviderError::Transport(error.to_string()))?;
+        let idle_timeout = stream_idle_timeout(&request.model);
+        let response = send_request(
+            crate::apply_custom_headers(builder, &request.model.headers),
+            &cancel,
+            response_timeout(&request.model),
+            "Anthropic",
+        )
+        .await?;
 
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Transport(format!(
-                "Anthropic HTTP {}: {}",
+            return Err(ProviderError::http_status(
+                "Anthropic",
                 status.as_u16(),
                 truncate_text(&text, MAX_ERROR_CHARS)
-            )));
+            ));
         }
 
         let (event_tx, event_rx) = mpsc::channel(64);
         let task_cancel = cancel.clone();
         tokio::spawn(async move {
-            run_stream(response, event_tx, task_cancel).await;
+            run_stream(response, event_tx, task_cancel, idle_timeout).await;
         });
         Ok(Box::pin(ReceiverStream::new(event_rx)))
     }
@@ -132,16 +137,28 @@ async fn run_stream(
     response: reqwest::Response,
     event_tx: mpsc::Sender<Result<ModelStreamEvent, ProviderError>>,
     cancel: CancellationToken,
+    idle_timeout: Duration,
 ) {
     let mut bytes = response.bytes_stream();
     let mut decoder = SseDecoder::default();
     let mut state = StreamState::default();
 
     loop {
+        let idle = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle);
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 let _ = event_tx.send(Err(ProviderError::Cancelled)).await;
+                return;
+            }
+            _ = &mut idle => {
+                let _ = event_tx
+                    .send(Err(ProviderError::Transport(format!(
+                        "Anthropic stream idle timeout after {} ms",
+                        idle_timeout.as_millis()
+                    ))))
+                    .await;
                 return;
             }
             next = bytes.next() => next,
@@ -245,6 +262,15 @@ impl StreamState {
                             {
                                 events.push(ModelStreamEvent::ThinkingDelta(text.to_string()));
                             }
+                            if let Some(signature) = block
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .filter(|signature| !signature.is_empty())
+                            {
+                                events.push(ModelStreamEvent::ThinkingSignatureDelta(
+                                    signature.to_string(),
+                                ));
+                            }
                         }
                         _ => {}
                     }
@@ -270,6 +296,15 @@ impl StreamState {
                                 .filter(|text| !text.is_empty())
                             {
                                 events.push(ModelStreamEvent::ThinkingDelta(text.to_string()));
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(signature) =
+                                delta.get("signature").and_then(Value::as_str)
+                            {
+                                events.push(ModelStreamEvent::ThinkingSignatureDelta(
+                                    signature.to_string(),
+                                ));
                             }
                         }
                         Some("input_json_delta") => {
@@ -463,6 +498,14 @@ fn build_messages(
                         ContentPart::Text { text } if !text.is_empty() => {
                             Some(json!({ "type": "text", "text": text }))
                         }
+                        ContentPart::Thinking {
+                            text,
+                            signature: Some(signature),
+                        } if !text.is_empty() && !signature.is_empty() => Some(json!({
+                            "type": "thinking",
+                            "thinking": text,
+                            "signature": signature
+                        })),
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -572,7 +615,7 @@ fn same_origin_redirects() -> Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::{ModelSpec, ToolCall, ToolSpec};
+    use agent_core::{ContentPart, ModelSpec, ToolCall, ToolSpec};
 
     #[test]
     fn builds_anthropic_messages_and_merges_tool_results() {
@@ -641,6 +684,57 @@ mod tests {
             body["messages"][0]["content"][0]["content"][1]["source"]["data"],
             "YWJj"
         );
+    }
+
+    #[test]
+    fn round_trips_signed_thinking_blocks() {
+        let assistant = Message::assistant(
+            vec![
+                ContentPart::Thinking {
+                    text: "reasoned".into(),
+                    signature: Some("signed-thinking".into()),
+                },
+                ContentPart::Text {
+                    text: "answer".into(),
+                },
+            ],
+            vec![ToolCall {
+                id: "call-1".into(),
+                name: "echo".into(),
+                arguments: json!({ "text": "ok" }),
+                provider_id: None,
+            }],
+        );
+        let request = ModelRequest {
+            model: ModelSpec::new("anthropic", "claude-sonnet-4-5"),
+            system_prompt: String::new(),
+            messages: vec![assistant],
+            tools: Vec::new(),
+        };
+
+        let body = build_request_body(&request).expect("body");
+
+        assert_eq!(body["messages"][0]["content"][0]["type"], "thinking");
+        assert_eq!(body["messages"][0]["content"][0]["thinking"], "reasoned");
+        assert_eq!(
+            body["messages"][0]["content"][0]["signature"],
+            "signed-thinking"
+        );
+    }
+
+    #[test]
+    fn parses_anthropic_thinking_signature_delta() {
+        let mut state = StreamState::default();
+        let events = state
+            .process_payload(
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}"#,
+            )
+            .expect("signature event");
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ModelStreamEvent::ThinkingSignatureDelta(signature) if signature == "sig-1"
+        )));
     }
 
     #[test]

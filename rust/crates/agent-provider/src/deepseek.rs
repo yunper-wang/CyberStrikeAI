@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
+    response_timeout, send_request, stream_idle_timeout,
 };
 use crate::sse::{SseDecoder, SseItem};
 
@@ -110,25 +111,29 @@ impl ModelProvider for DeepSeekProvider {
             .bearer_auth(api_key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .json(&body);
-        let response = crate::apply_custom_headers(builder, &request.model.headers)
-            .send()
-            .await
-            .map_err(|error| ProviderError::Transport(error.to_string()))?;
+        let idle_timeout = stream_idle_timeout(&request.model);
+        let response = send_request(
+            crate::apply_custom_headers(builder, &request.model.headers),
+            &cancel,
+            response_timeout(&request.model),
+            "DeepSeek",
+        )
+        .await?;
 
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Transport(format!(
-                "DeepSeek HTTP {}: {}",
+            return Err(ProviderError::http_status(
+                "DeepSeek",
                 status.as_u16(),
                 truncate_text(&text, MAX_ERROR_CHARS)
-            )));
+            ));
         }
 
         let (event_tx, event_rx) = mpsc::channel(64);
         let task_cancel = cancel.clone();
         tokio::spawn(async move {
-            run_stream(response, event_tx, task_cancel).await;
+            run_stream(response, event_tx, task_cancel, idle_timeout).await;
         });
 
         Ok(Box::pin(ReceiverStream::new(event_rx)))
@@ -139,16 +144,28 @@ async fn run_stream(
     response: reqwest::Response,
     event_tx: mpsc::Sender<Result<ModelStreamEvent, ProviderError>>,
     cancel: CancellationToken,
+    idle_timeout: Duration,
 ) {
     let mut bytes = response.bytes_stream();
     let mut decoder = SseDecoder::default();
     let mut state = StreamState::default();
 
     loop {
+        let idle = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle);
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 let _ = event_tx.send(Err(ProviderError::Cancelled)).await;
+                return;
+            }
+            _ = &mut idle => {
+                let _ = event_tx
+                    .send(Err(ProviderError::Transport(format!(
+                        "DeepSeek stream idle timeout after {} ms",
+                        idle_timeout.as_millis()
+                    ))))
+                    .await;
                 return;
             }
             next = bytes.next() => next,
@@ -479,7 +496,7 @@ fn build_messages(
                     .content
                     .iter()
                     .filter_map(|part| match part {
-                        ContentPart::Thinking { text } => Some(text.as_str()),
+                        ContentPart::Thinking { text, .. } => Some(text.as_str()),
                         _ => None,
                     })
                     .collect::<Vec<_>>()
@@ -626,6 +643,7 @@ mod tests {
             content: vec![
                 ContentPart::Thinking {
                     text: "need echo".into(),
+                    signature: None,
                 },
                 ContentPart::Text {
                     text: "calling".into(),

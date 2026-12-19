@@ -6496,6 +6496,23 @@ async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() 
     assert_eq!(status, StatusCode::CREATED, "{embed}");
     let action = embed["action"].as_str().expect("embed action");
     let ticket = embed["ticket"].as_str().expect("embed ticket");
+    let ticket_hash = format!("{:x}", Sha256::digest(ticket.as_bytes()));
+    let stored_ticket = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM plugin_embed_tickets WHERE ticket_hash = ?",
+    )
+    .bind(&ticket_hash)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("stored embed ticket count");
+    assert_eq!(stored_ticket, 1);
+    let plaintext_ticket = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM plugin_embed_tickets WHERE ticket_hash = ?",
+    )
+    .bind(ticket)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("plaintext embed ticket count");
+    assert_eq!(plaintext_ticket, 0);
     let form_body = format!("ticket={ticket}");
     let exchange = app
         .router
@@ -6524,6 +6541,28 @@ async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() 
         .and_then(|value| value.to_str().ok())
         .expect("embed cookie");
     let cookie = set_cookie.split(';').next().expect("cookie pair");
+    let remaining_ticket = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM plugin_embed_tickets WHERE ticket_hash = ?",
+    )
+    .bind(&ticket_hash)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("consumed embed ticket count");
+    assert_eq!(remaining_ticket, 0);
+    let replay = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(action)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("ticket={ticket}")))
+                .unwrap(),
+        )
+        .await
+        .expect("embed replay");
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
 
     let (status, _, hello) = call_text(
         &app,

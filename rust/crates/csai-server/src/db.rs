@@ -323,7 +323,7 @@ impl Database {
             .execute(&self.pool)
             .await?;
         self.ensure_c2_security_columns().await?;
-        self.ensure_plugin_embed_sessions().await?;
+        self.ensure_plugin_embed_state().await?;
         self.recover_interrupted_agent_runs().await?;
         Ok(())
     }
@@ -660,9 +660,17 @@ impl Database {
             .collect())
     }
 
-    async fn ensure_plugin_embed_sessions(&self) -> Result<(), DatabaseError> {
+    async fn ensure_plugin_embed_state(&self) -> Result<(), DatabaseError> {
         sqlx::raw_sql(
             r#"
+            CREATE TABLE IF NOT EXISTS plugin_embed_tickets (
+                ticket_hash TEXT PRIMARY KEY,
+                install_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_plugin_embed_tickets_expires
+                ON plugin_embed_tickets(expires_at);
             CREATE TABLE IF NOT EXISTS plugin_embed_sessions (
                 token_hash TEXT PRIMARY KEY,
                 install_id TEXT NOT NULL,

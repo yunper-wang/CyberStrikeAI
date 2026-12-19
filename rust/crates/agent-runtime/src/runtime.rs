@@ -373,6 +373,7 @@ impl AgentRuntime {
 
             let mut text = String::new();
             let mut thinking = String::new();
+            let mut thinking_signature = String::new();
             let mut accumulator = ToolCallAccumulator::default();
             let mut stop_reason = None;
             let mut interrupted = false;
@@ -420,6 +421,7 @@ impl AgentRuntime {
                         Ok(stream) => {
                             text.clear();
                             thinking.clear();
+                            thinking_signature.clear();
                             accumulator = ToolCallAccumulator::default();
                             stop_reason = None;
                             let mut stream = stream;
@@ -478,6 +480,11 @@ impl AgentRuntime {
                                                     },
                                                 )
                                                 .await?;
+                                            }
+                                            Some(Ok(ModelStreamEvent::ThinkingSignatureDelta(
+                                                delta,
+                                            ))) => {
+                                                thinking_signature.push_str(&delta);
                                             }
                                             Some(Ok(ModelStreamEvent::ToolCallDelta(delta))) => {
                                                 emitted_output = true;
@@ -618,6 +625,8 @@ impl AgentRuntime {
             if !thinking.is_empty() {
                 content.push(ContentPart::Thinking {
                     text: thinking.clone(),
+                    signature: (!thinking_signature.is_empty())
+                        .then_some(thinking_signature.clone()),
                 });
             }
             if !text.is_empty() {
@@ -1726,10 +1735,7 @@ fn incomplete_workflow_prompt(completion_tool: &str) -> String {
 }
 
 fn provider_error_is_retryable(error: &ProviderError) -> bool {
-    !matches!(
-        error,
-        ProviderError::Cancelled | ProviderError::Unsupported(_)
-    )
+    error.is_retryable()
 }
 
 fn retry_delay_ms(retry_index: u32, configured_max_delay_ms: u64) -> u64 {

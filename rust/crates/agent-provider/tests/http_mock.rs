@@ -5,7 +5,7 @@ use agent_provider::{
     AnthropicProvider, ModelProvider, ModelRequest, ModelStreamEvent, OpenAIProvider,
 };
 use futures_util::StreamExt;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -194,4 +194,88 @@ async fn anthropic_provider_posts_messages_and_decodes_sse() {
             ..
         }
     )));
+}
+
+#[tokio::test]
+async fn provider_returns_when_response_headers_exceed_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let _server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let _recorded = read_request(&mut stream).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let mut model = ModelSpec::new("openai", "gpt-4.1");
+    model.base_url = Some(format!("http://{address}/v1"));
+    model.extra = Some(json!({ "responseTimeoutMs": 80 }));
+    let request = ModelRequest {
+        model,
+        system_prompt: String::new(),
+        messages: vec![Message::user("hi")],
+        tools: Vec::new(),
+    };
+
+    let error = match OpenAIProvider::new("key")
+        .stream(request, CancellationToken::new())
+        .await
+    {
+        Ok(_) => panic!("response timeout was not enforced"),
+        Err(error) => error,
+    };
+
+    assert!(error
+        .to_string()
+        .contains("did not return response headers within 80 ms"));
+    assert!(error.is_retryable());
+}
+
+#[tokio::test]
+async fn provider_stops_when_sse_stream_becomes_idle() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let _server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let _recorded = read_request(&mut stream).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write headers");
+        stream.flush().await.expect("flush headers");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let mut model = ModelSpec::new("anthropic", "claude-sonnet-4-5");
+    model.base_url = Some(format!("http://{address}/v1"));
+    model.extra = Some(json!({ "streamIdleTimeoutMs": 80 }));
+    let request = ModelRequest {
+        model,
+        system_prompt: String::new(),
+        messages: vec![Message::user("hi")],
+        tools: Vec::new(),
+    };
+    let mut stream = AnthropicProvider::new("key")
+        .stream(request, CancellationToken::new())
+        .await
+        .expect("stream");
+    let error = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(item) = stream.next().await {
+            if let Err(error) = item {
+                return error;
+            }
+        }
+        panic!("stream ended without an idle timeout");
+    })
+    .await
+    .expect("idle timeout ran");
+
+    assert!(error.to_string().contains("stream idle timeout after 80 ms"));
+    assert!(error.is_retryable());
+}
+
+#[test]
+fn provider_error_retryability_distinguishes_auth_and_transient_statuses() {
+    assert!(!agent_provider::ProviderError::http_status("OpenAI", 401, "bad key").is_retryable());
+    assert!(agent_provider::ProviderError::http_status("OpenAI", 429, "rate limit").is_retryable());
+    assert!(agent_provider::ProviderError::http_status("OpenAI", 503, "unavailable").is_retryable());
 }

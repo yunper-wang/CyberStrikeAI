@@ -187,6 +187,12 @@ async fn http_bearer_auth_protects_runs_while_health_remains_public() {
         health.json::<Value>().await.expect("health body")["status"],
         "ok"
     );
+    let readiness = client
+        .get(format!("http://{address}/readyz"))
+        .send()
+        .await
+        .expect("readiness request");
+    assert_eq!(readiness.status(), reqwest::StatusCode::OK);
 
     let unauthorized = client
         .post(format!("http://{address}/runs"))

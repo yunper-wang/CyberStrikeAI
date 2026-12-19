@@ -4,7 +4,8 @@ CyberStrikeAI 的唯一运行时实现位于 `rust/crates/agent-runtime`，并�
 
 ## 核心能力
 
-- 流式模型请求与工具循环，支持 DeepSeek、OpenAI、Anthropic 和 Echo Provider。
+- 流式模型请求与工具循环，支持 DeepSeek、OpenAI、Anthropic 和 Echo Provider；Anthropic extended thinking 文本与 signature 可跨工具轮次完整回传。
+- Provider 网络保护：响应头与 SSE 空闲超时均可配置，默认 120 秒；确定性 4xx 错误不再进入无意义重试，限流、超时和 5xx 错误继续按 Runtime 策略退避与故障切换。
 - 工具审批（HITL）、超时拒绝、取消、steering、上下文压缩、`tool_search`、`codemode`、结构化子代理和 DAG 并行 Workflow。
 - 工具输出隔离与 prompt-injection 风险标记、孤立 Tool 消息修复、未知工具近似建议及步数预算收尾。
 - JSON Schema 输入／输出校验、确定性 `execution_id`、幂等工具回执、`JsonlToolExecutionStore` 和持久化 `EvidenceStore`。
@@ -15,7 +16,7 @@ CyberStrikeAI 的唯一运行时实现位于 `rust/crates/agent-runtime`，并�
 - 产品 API：`GET/POST /api/runtime/missions`、`GET /api/runtime/missions/{mission_id}`、`GET /api/runtime/evidence?missionId=...`。
 - 产品前端：`智能体 → 任务验收` 展示 Mission 列表、持久化 checkpoint、独立复核 verdict 和真实工具证据，并支持提交新的验收 Mission。
 - 生产观测：`GET /readyz` 检查 SQLite，`GET /metrics` 输出 Prometheus 指标；可选 `CSAI_METRICS_TOKEN` 保护指标端口。抓取与告警示例位于 `ops/prometheus/`。
-- stdio JSONL 与 HTTP 宿主协议由 `agent-host` 提供。
+- stdio JSONL 与 HTTP 宿主协议由 `agent-host` 提供；HTTP 模式公开 `/healthz` / `/readyz`，并在 SIGINT / SIGTERM 时取消活动 Run、优雅停机。
 
 ## 运行与验证
 

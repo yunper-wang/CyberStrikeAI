@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body, Bytes};
@@ -3880,22 +3880,6 @@ async fn start_container_plugin(
     Ok(web_port)
 }
 
-#[derive(Clone)]
-struct EmbedGrant {
-    install_id: String,
-    generation: i64,
-    expires: Instant,
-}
-
-fn embed_tickets() -> &'static Mutex<HashMap<String, EmbedGrant>> {
-    static TICKETS: OnceLock<Mutex<HashMap<String, EmbedGrant>>> = OnceLock::new();
-    TICKETS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn prune_grants(grants: &mut HashMap<String, EmbedGrant>, now: Instant) {
-    grants.retain(|_, grant| grant.expires > now);
-}
-
 fn opaque_token() -> String {
     let mut bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
@@ -3951,36 +3935,52 @@ async fn embed_session(
         ));
     }
     let ticket = opaque_token();
-    let now = Instant::now();
-    let expires = now + Duration::from_secs(45);
-    let grant = EmbedGrant {
-        install_id: install_id.clone(),
-        generation: row.get::<i64, _>("generation"),
-        expires,
-    };
+    let ticket_hash = sha256_hex(ticket.as_bytes());
     let now_unix = chrono::Utc::now().timestamp();
+    let mut transaction = state
+        .db
+        .pool()
+        .begin()
+        .await
+        .map_err(DatabaseError::from)?;
     sqlx::query("DELETE FROM plugin_embed_sessions WHERE expires_at <= ?")
         .bind(now_unix)
-        .execute(state.db.pool())
+        .execute(&mut *transaction)
+        .await
+        .map_err(DatabaseError::from)?;
+    sqlx::query("DELETE FROM plugin_embed_tickets WHERE expires_at <= ?")
+        .bind(now_unix)
+        .execute(&mut *transaction)
         .await
         .map_err(DatabaseError::from)?;
     let active_sessions = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM plugin_embed_sessions WHERE expires_at > ?",
     )
     .bind(now_unix)
-    .fetch_one(state.db.pool())
+    .fetch_one(&mut *transaction)
     .await
     .map_err(DatabaseError::from)?;
-    {
-        let mut tickets = embed_tickets()
-            .lock()
-            .map_err(|_| ApiError::Internal("plugin embed session unavailable".into()))?;
-        prune_grants(&mut tickets, now);
-        if tickets.len() as i64 + active_sessions >= 2048 {
-            return Err(ApiError::ServiceUnavailable("plugin_web_unavailable".into()));
-        }
-        tickets.insert(ticket.clone(), grant);
+    let active_tickets = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM plugin_embed_tickets WHERE expires_at > ?",
+    )
+    .bind(now_unix)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(DatabaseError::from)?;
+    if active_sessions + active_tickets >= 2048 {
+        return Err(ApiError::ServiceUnavailable("plugin_web_unavailable".into()));
     }
+    sqlx::query(
+        "INSERT INTO plugin_embed_tickets (ticket_hash, install_id, generation, expires_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&ticket_hash)
+    .bind(&install_id)
+    .bind(row.get::<i64, _>("generation"))
+    .bind(now_unix + 45)
+    .execute(&mut *transaction)
+    .await
+    .map_err(DatabaseError::from)?;
+    transaction.commit().await.map_err(DatabaseError::from)?;
     let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(45))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     Ok((
@@ -4005,34 +4005,35 @@ async fn exchange_embed_ticket(
     {
         return Err(ApiError::Forbidden("plugin_ticket_rejected".into()));
     }
-    let now = Instant::now();
-    let grant = {
-        let mut tickets = embed_tickets()
-            .lock()
-            .map_err(|_| ApiError::Internal("plugin embed session unavailable".into()))?;
-        prune_grants(&mut tickets, now);
-        tickets
-            .remove(&ticket)
-            .filter(|grant| grant.expires > now)
-            .ok_or_else(|| ApiError::Forbidden("plugin_ticket_rejected".into()))?
-    };
+    let ticket_hash = sha256_hex(ticket.as_bytes());
+    let now_unix = chrono::Utc::now().timestamp();
+    let grant = sqlx::query(
+        "DELETE FROM plugin_embed_tickets WHERE ticket_hash = ? AND expires_at > ? RETURNING install_id, generation",
+    )
+    .bind(&ticket_hash)
+    .bind(now_unix)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?
+    .ok_or_else(|| ApiError::Forbidden("plugin_ticket_rejected".into()))?;
+    let grant_install_id = grant.get::<String, _>("install_id");
+    let grant_generation = grant.get::<i64, _>("generation");
     let row = sqlx::query(
         "SELECT generation, observed_state FROM plugin_installs WHERE id = ? AND observed_state <> 'removed'",
     )
-    .bind(&grant.install_id)
+    .bind(&grant_install_id)
     .fetch_optional(state.db.pool())
     .await
     .map_err(DatabaseError::from)?
     .ok_or_else(|| ApiError::Forbidden("plugin_ticket_rejected".into()))?;
     let observed = row.get::<String, _>("observed_state");
-    if row.get::<i64, _>("generation") != grant.generation
+    if row.get::<i64, _>("generation") != grant_generation
         || (observed != "healthy" && observed != "starting")
     {
         return Err(ApiError::Forbidden("plugin_ticket_rejected".into()));
     }
     let session_token = opaque_token();
     let digest = sha256_hex(session_token.as_bytes());
-    let now_unix = chrono::Utc::now().timestamp();
     sqlx::query("DELETE FROM plugin_embed_sessions WHERE expires_at <= ?")
         .bind(now_unix)
         .execute(state.db.pool())
@@ -4042,14 +4043,14 @@ async fn exchange_embed_ticket(
         "INSERT INTO plugin_embed_sessions (token_hash, install_id, generation, expires_at) VALUES (?, ?, ?, ?)",
     )
     .bind(&digest)
-    .bind(&grant.install_id)
-    .bind(grant.generation)
+    .bind(&grant_install_id)
+    .bind(grant_generation)
     .bind(now_unix + 7200)
     .execute(state.db.pool())
     .await
     .map_err(DatabaseError::from)?;
-    let cookie_name = embed_cookie_name(&grant.install_id);
-    let path = format!("/api/plugins/proxy/{}", grant.install_id);
+    let cookie_name = embed_cookie_name(&grant_install_id);
+    let path = format!("/api/plugins/proxy/{}", grant_install_id);
     let secure = request_origin(&state, &headers).starts_with("https://");
     let mut cookie = format!(
         "{cookie_name}={session_token}; Path={path}; Max-Age=7200; HttpOnly; SameSite=Lax"

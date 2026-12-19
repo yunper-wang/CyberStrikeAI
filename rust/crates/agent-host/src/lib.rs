@@ -403,7 +403,7 @@ impl Host {
             .ok_or_else(|| HostError::RunNotFound(run_id.to_string()))
     }
 
-    fn cancel_all(&self) {
+    pub fn shutdown(&self) {
         let entries = self
             .runs
             .lock()
@@ -642,7 +642,7 @@ where
     }
 
     if bridge.is_some() {
-        host.cancel_all();
+        host.shutdown();
     }
 
     while let Some(result) = event_tasks.join_next().await {
@@ -683,7 +683,9 @@ pub fn router_with_token(host: Host, auth_token: Option<String>) -> Router {
             state.clone(),
             require_bearer_auth,
         ));
-    let health = Router::new().route("/healthz", get(health));
+    let health = Router::new()
+        .route("/healthz", get(health))
+        .route("/readyz", get(health));
     Router::new()
         .merge(protected)
         .merge(health)
@@ -699,7 +701,34 @@ pub async fn serve_http_with_token(
     host: Host,
     auth_token: Option<String>,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router_with_token(host, auth_token)).await
+    let shutdown_host = host.clone();
+    axum::serve(listener, router_with_token(host, auth_token))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_host.shutdown();
+        })
+        .await
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn health() -> Json<Value> {

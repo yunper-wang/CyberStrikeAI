@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_core::{
-    Message, ModelSpec, NativeReceipt, NativeWorkflow, Role, RunEvent, RunRequest,
+    ContentPart, Message, ModelSpec, NativeReceipt, NativeWorkflow, Role, RunEvent, RunRequest,
     StopReason, ToolCall, ToolContext, ToolResult, ToolSpec, Usage,
 };
 use agent_provider::{
@@ -147,6 +147,85 @@ async fn retries_transient_model_failure_before_answer() {
             ..
         }
     )));
+}
+
+#[tokio::test]
+async fn does_not_retry_authentication_failure() {
+    let provider = Arc::new(SequencedProvider::new(vec![ProviderReply::Error(
+        ProviderError::http_status("OpenAI", 401, "invalid api key"),
+    )]));
+    let runtime = AgentRuntime::new(
+        provider.clone(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let request = RunRequest::new("run-auth", "conv-auth", model("primary"), "hello")
+        .with_retry_policy(3, 1);
+    let handle = runtime.start(request);
+    let mut events = handle.events;
+    while let Some(event) = events.recv().await {
+        if matches!(event, RunEvent::RunFailed { .. } | RunEvent::RunFinished { .. }) {
+            break;
+        }
+    }
+
+    let error = handle.join.await.unwrap().unwrap_err();
+
+    assert!(error.to_string().contains("HTTP 401"));
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn preserves_thinking_signature_when_continuing_after_tool_call() {
+    let provider = Arc::new(SequencedProvider::new(vec![
+        ProviderReply::Stream(vec![
+            ModelStreamEvent::ThinkingDelta("inspect then call".into()),
+            ModelStreamEvent::ThinkingSignatureDelta("signed-thinking".into()),
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("echo".into()),
+                arguments_delta: "{}".into(),
+            }),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::ToolCalls,
+                usage: None,
+            },
+        ]),
+        ProviderReply::Stream(final_event("done")),
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("echo", |_call: ToolCall, _ctx: ToolContext| async move {
+        Ok::<ToolResult, ToolError>(ToolResult::ok("ok"))
+    });
+    let runtime = AgentRuntime::new(
+        provider.clone(),
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let request = RunRequest::new("run-signature", "conv-signature", model("primary"), "hello")
+        .with_tools(vec![ToolSpec {
+            name: "echo".into(),
+            description: "Echo".into(),
+            parameters: json!({ "type": "object" }),
+            output_schema: None,
+        }]);
+
+    let (outcome, _) = run(runtime, request).await;
+
+    assert_eq!(outcome.response, "done");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].messages.iter().any(|message| {
+        message.role == Role::Assistant
+            && message.content.iter().any(|part| matches!(
+                part,
+                ContentPart::Thinking {
+                    text,
+                    signature: Some(signature)
+                } if text == "inspect then call" && signature == "signed-thinking"
+            ))
+    }));
 }
 
 #[tokio::test]

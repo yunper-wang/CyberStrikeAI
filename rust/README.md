@@ -32,8 +32,9 @@ bash scripts/build-rust-runtime.sh
 - `ModelProvider` 流式文本、推理、工具调用增量和 usage 事件
 - `DeepSeekProvider`：Chat Completions SSE、`reasoning_content`、工具调用、usage、同源重定向限制
 - `OpenAIProvider`：Chat Completions SSE、工具调用、usage，兼容 OpenAI API 与同源网关
-- `AnthropicProvider`：Messages API SSE、工具调用、`tool_result` 合并、usage
+- `AnthropicProvider`：Messages API SSE、工具调用、`tool_result` 合并、usage，以及 extended thinking 文本与 signature 的流式解析和后续请求往返
 - 图片输入：DeepSeek / OpenAI 使用 `image_url` data URL，Anthropic 使用 base64 image block
+- Provider 网络保护：请求响应头默认 120 秒超时，SSE 空闲默认 120 秒超时，可通过 `ModelSpec.extra.responseTimeoutMs` / `streamIdleTimeoutMs` 调整；HTTP 400/401/403/404 等确定性失败不再盲目重试，408/425/429/5xx 与传输错误仍进入重试和故障切换
 - 模型重试与故障切换：同渠道指数退避重试，耗尽后按 `fallback_models` 顺序切换，并发出 `model_retry` / `model_failover` 事件；取消可打断退避
 - 工具结果图片：`ToolResult.images` 经桥接转为 base64，OpenAI／DeepSeek `tool` 消息与 Anthropic `tool_result` 块在同一 Run 内回传给模型；`ModelSpec.image_input` 可关闭
 - 原生工作流：`session_dir/native-session.json` 原子持久化，支持 `resume_required`、从宿主回执修复中断的工具调用、未确认调用保守占位、完成工具、收尾窗口与 `yielded` / `incomplete`
@@ -59,7 +60,7 @@ bash scripts/build-rust-runtime.sh
 - `codemode`：一次调用顺序执行最多 20 个工具，并返回结构化结果数组
 - `SubagentTool`：隔离的子 Run、独立会话、递归深度限制与结果回传；支持结构化 `ScopedTaskSpec`（objective、scope、inputs、expected_outputs、parent_artifacts、engagement_id、constraints），向后兼容自由文本 `prompt`；`csai-server` 会将其注册为真实 `subagent` 工具，子代理动态继承父 Run 当前生效模型、工具白名单和内容安全边界
 - `Workflow`：兼容顺序步骤，并支持显式 `depends_on` DAG、缺失依赖与循环检测、拓扑波次并行执行，以及 `{{input}}`、`{{previous}}`、`{{steps.<id>}}` 模板变量
-- `agent-host`：stdio JSONL、HTTP 运行控制、NDJSON 事件订阅、健康检查、可选 Bearer 鉴权与已完成 Run 的有界保留
+- `agent-host`：stdio JSONL、HTTP 运行控制、NDJSON 事件订阅、`/healthz` / `/readyz`、可选 Bearer 鉴权、已完成 Run 的有界保留，以及收到 SIGINT / SIGTERM 后取消活动 Run 并优雅停机
 - TLS 与会话安全：PEM 证书或自动复用自签证书，同端口嗅探 HTTP→HTTPS `308` 分流，`server.tls_http_redirect` 可关闭重定向
 - 认证会话持久化：登录令牌仅以 SHA-256 摘要保存到 SQLite，服务重启和系统更新后保持有效；登出、改密、禁用用户与角色变更会立即撤销
 - 系统更新闭环：Git 检查/快进、构建 Rust release、原子替换当前二进制、保留 `.previous` 回滚副本，以及源码与二进制双向回滚
@@ -124,7 +125,7 @@ cargo run -p csai-server -- --config config.yaml
 - 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口；后台运行时覆盖 Telegram、微信 iLink、Slack Socket Mode、Discord Gateway、钉钉 Stream、飞书 Long Connection 与 QQ 官方机器人 Gateway，并持久化漏洞主动告警队列、指数退避和最多 5 次重试
 - 项目凭据：AES-256-GCM 加密存储、随机 96-bit nonce、版本化密文格式、脱敏视图和撤销
 - 终端与 MCP：终端执行、SSE 输出、WebSocket 会话，以及 `/api/mcp` 兼容入口
-- Plugin Hub：内置/自定义目录、Manifest 与安装计划 JSON Schema 校验、GitHub 来源检查、Release/Git/容器安装驱动、后台操作队列与幂等键、Native 进程和 Docker Compose 生命周期、健康检查与日志 JSON/SSE、一次性 Embed ticket 与持久化 Cookie 会话路径代理、LLM 网关协议转换及供应商鉴权替换、模型绑定与并发/RPM/Token 配额；交换后的 Embed 会话仅以 SHA-256 摘要保存到 SQLite，服务重启后仍可使用并在过期或 generation 变化时失效
+- Plugin Hub：内置/自定义目录、Manifest 与安装计划 JSON Schema 校验、GitHub 来源检查、Release/Git/容器安装驱动、后台操作队列与幂等键、Native 进程和 Docker Compose 生命周期、健康检查与日志 JSON/SSE、一次性 Embed ticket 与持久化 Cookie 会话路径代理、LLM 网关协议转换及供应商鉴权替换、模型绑定与并发/RPM/Token 配额；45 秒一次性 ticket 在 SQLite 中仅保存 SHA-256 摘要并通过原子删除消费，交换后的会话同样仅保存摘要，服务重启后仍可使用并在过期或 generation 变化时失效
 - 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、Rust release 构建安装、二进制/源码回滚、来源配置、任务记录和优雅重启
 - 静态前端：从 `server.static_dir` 托管现有前端资源，支持 SPA fallback、`/api-docs` 跳转和 API 404 JSON 响应
 - 健康检查与监控：`GET /health`、`GET /healthz`、`GET /readyz`，以及 `GET /metrics` Prometheus 文本指标；设置 `CSAI_METRICS_TOKEN` 后指标接口要求 Bearer Token
@@ -189,7 +190,7 @@ CSAI_BACKUP_PASSPHRASE='<backup-passphrase>' \
 以下能力保留明确的运行环境边界：
 
 - Plugin 的 Release/Git 制品必须由插件仓库提供可验证的入口或资源；容器驱动要求本机可用 Docker 与 Docker Compose，服务不会代为安装或提供插件二进制。
-- Plugin Embed 的一次性 ticket 仍在进程内并 45 秒过期，服务重启后需要重新签发；交换后的 Cookie 会话已持久化到 SQLite，不因服务重启丢失，但在过期或插件 generation 变化后立即失效。
+- Plugin Embed 的一次性 ticket 固定 45 秒过期且只能原子消费一次；交换后的 Cookie 会话固定 7200 秒过期，并在插件 generation 变化后立即失效。
 - `http_beacon` 不提供 TLS 链路加密，生产环境应使用 `https_beacon` 或前置 TLS；需要协议帧加密时可使用 `https_beacon`、`websocket`、`tcp_reverse`，HTTP/HTTPS 也支持 AES-256-GCM 加密载荷。
 - C2 原生 Rust payload 构建要求服务运行环境同时具备 `rustc`、`cargo` 与目标工具链（交叉编译还需对应目标链接器）；`slim` / `kali` Docker 镜像不内置 Rust 工具链，默认使用 Python/PowerShell bootstrap，或为部署环境挂载/安装工具链后再选择 `format: native`。未安装目标时会返回明确错误，不会伪造构建成功。
 - 系统更新要求服务从 Git worktree 运行且执行环境具备 Rust 工具链；更新只负责源码、release 二进制和进程内重启，容器编排、systemd/supervisor 等外部守护与主机级灾备仍由部署环境负责。
