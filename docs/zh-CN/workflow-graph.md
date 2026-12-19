@@ -264,7 +264,7 @@ Agent 节点执行后：
 
 - `previous.output` 更新为本节点响应文本  
 - 若配置了 **输出变量名**，同时写入 `outputs[输出变量名]`
-- Agent 节点通过原生 DAG 调度 Pi 运行时；节点状态与检查点由 Go 保存
+- Agent 节点通过 Rust Runtime 执行；节点状态、检查点与运行事件由 Rust 服务端持久化
 
 ### 5.3 工具（tool）
 
@@ -575,11 +575,10 @@ token 与成本是否存在取决于底层模型/Agent 事件是否上报 usage�
 
 | 模块 | 路径 |
 |------|------|
-| 执行引擎 | `internal/workflow/runner.go` |
-| 原生 DAG / checkpoint / HITL | `internal/workflow/native_runtime.go` |
-| 图校验 | `internal/workflow/validation.go` |
-| 表达式 / JSONPath / 汇聚 | `internal/workflow/expression.go`、`jsonpath.go`、`join.go` |
-| dry-run / replay 数据 | `internal/workflow/dry_run.go`、`internal/handler/workflow_run.go` |
+| 流程持久化、校验与 HTTP API | `rust/crates/csai-server/src/workflows.rs`、`workflow_packages.rs` |
+| Agent 步骤执行 | `rust/crates/agent-runtime/src/workflow.rs` |
+| Runtime 编排 | `rust/crates/agent-runtime/src/runtime.rs` |
+| Run 持久化与回放数据 | `rust/crates/csai-server/src/runtime.rs`、`db.rs` |
 | 画布前端 | `web/frontend/src/pages/workflows/` |
-| 流程 API | `internal/handler/workflow.go` |
-| 角色绑定 | `internal/config/config.go`（`workflow_id` 字段） |
+| 流程 API | `rust/crates/csai-server/src/server.rs` |
+| 角色绑定 | `rust/crates/csai-server/src/config.rs`（`workflow_id` 字段） |

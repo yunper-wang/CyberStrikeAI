@@ -21,7 +21,7 @@ This guide defines baseline expectations when adding features, APIs, tools, fron
 - Endpoint is authenticated unless it is an explicit platform callback.
 - Mutations write audit events.
 - Long tasks write monitoring/task state.
-- `internal/handler/openapi.go` updated.
+- `rust/crates/csai-server/src/openapi.rs` updated.
 - API docs or recipes updated.
 - Handler tests added.
 
@@ -37,7 +37,7 @@ This guide defines baseline expectations when adding features, APIs, tools, fron
 
 ## New Tool Checklist
 
-For YAML tools and Go MCP tools:
+For YAML tools and built-in MCP tools:
 
 - stable and specific tool name;
 - searchable `short_description`;
@@ -105,7 +105,7 @@ Update:
 - `docs/zh-CN/README.md`
 - `docs/en-US/README.md`
 
-Before submitting documentation changes, verify local links, fenced code blocks, bilingual filename parity, locale index coverage, and the Go version documented by the root READMEs. Keep versioned examples derived from authoritative files such as `go.mod` and `config.example.yaml` whenever possible.
+Before submitting documentation changes, verify local links, fenced code blocks, bilingual filename parity, and locale index coverage. Keep versioned examples derived from authoritative files such as `rust/Cargo.toml` and `config.example.yaml` whenever possible.
 
 ## Review Focus
 

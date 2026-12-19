@@ -45,7 +45,7 @@ description: SSRF 漏洞识别、验证、绕过和修复建议流程
 
 ## 渐进式披露
 
-Pi Skills 支持按需加载。配置：
+Rust Runtime Skills 支持按需加载。配置：
 
 ```yaml
 multi_agent:
@@ -174,7 +174,6 @@ Skill 的核心价值不是“让 Agent 知道一个概念”，而是让 Agent 
 
 ## 源码锚点
 
-- Skill 包校验：`internal/skillpackage/validate.go`
-- Skill 服务：`internal/skillpackage/service.go`
-- Pi Skills 接入：`internal/multiagent/pi_local_tools.go`
-- Skills Handler：`internal/handler/skills.go`
+- Skill 包校验、存储与打包：`rust/crates/csai-server/src/skills.rs`
+- Runtime 接入：`rust/crates/csai-server/src/runtime_tools.rs`
+- Handler 与路由：`rust/crates/csai-server/src/server.rs`

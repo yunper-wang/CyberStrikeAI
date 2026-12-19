@@ -21,7 +21,7 @@
 - 接口受认证保护，除非明确是平台回调。
 - 修改类接口写审计。
 - 长任务写监控或任务状态。
-- 更新 `internal/handler/openapi.go`。
+- 更新 `rust/crates/csai-server/src/openapi.rs`。
 - 更新 API 文档或 Recipe。
 - 增加 Handler 测试。
 
@@ -37,7 +37,7 @@
 
 ## 新增工具 Checklist
 
-适用于 YAML 工具和 Go 内置 MCP 工具。
+适用于 YAML 工具和内置 MCP 工具。
 
 - 工具名稳定、具体、避免重名。
 - `short_description` 能被 `tool_search` 搜到。
@@ -105,7 +105,7 @@ docs/en-US/
 - `docs/zh-CN/README.md`
 - `docs/en-US/README.md`
 
-提交文档变更前，请检查本地链接、代码块闭合、中英文文件名对齐、语言导航覆盖率，以及根 README 中的 Go 版本是否与 `go.mod` 一致。版本化示例应尽量从 `go.mod`、`config.example.yaml` 等权威文件派生，避免手工同步。
+提交文档变更前，请检查本地链接、代码块闭合、中英文文件名对齐与语言导航覆盖率。版本化示例应尽量从 `rust/Cargo.toml`、`config.example.yaml` 等权威文件派生，避免手工同步。
 
 ## Review 关注点
 

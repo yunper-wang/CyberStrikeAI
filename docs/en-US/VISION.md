@@ -55,7 +55,6 @@ Do not use it for:
 
 ## Source Anchors
 
-- Tool registration: `internal/app/vision_tools.go`
-- Client: `internal/vision/client.go`
-- Preprocess: `internal/vision/preprocess.go`
-- Config: `internal/config/vision.go`
+- Image input encoding: `rust/crates/agent-provider/src/openai.rs`, `deepseek.rs`, `anthropic.rs`
+- Model capability configuration: `rust/crates/agent-core/src/model.rs`, `rust/crates/csai-server/src/config.rs`
+- Runtime request handling: `rust/crates/csai-server/src/runtime.rs`

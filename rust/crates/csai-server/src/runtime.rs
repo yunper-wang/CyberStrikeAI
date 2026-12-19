@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,12 +12,14 @@ use agent_builtin_tools::BuiltinToolset;
 use agent_provider::RoutingProvider;
 use agent_runtime::{RunControl, RunHandle};
 use agent_session::InMemorySessionStore;
+use agent_tool_recipes::{RecipeExecutor, load_recipes};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::config::{AppConfig, OpenAiConfig};
-use crate::db::{Database, DatabaseError};
+use crate::db::{AgentRunRecord, Database, DatabaseError};
 
 #[derive(Clone)]
 pub struct RuntimeService {
@@ -28,9 +31,10 @@ pub struct RuntimeService {
     max_turns: u32,
     db: Database,
     runs: Arc<Mutex<RunRegistry>>,
+    admission: Arc<tokio::sync::Mutex<()>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatRequest {
     pub conversation_id: Option<String>,
@@ -170,6 +174,11 @@ pub struct StartedChat {
     pub entry: Arc<RunEntry>,
 }
 
+pub enum StartChatOutcome {
+    Started(StartedChat),
+    Existing(AgentRunRecord),
+}
+
 #[derive(Default)]
 struct RunRegistry {
     entries: HashMap<String, Arc<RunEntry>>,
@@ -215,6 +224,10 @@ pub enum RuntimeServiceError {
     Runtime(String),
     #[error("runtime timed out")]
     Timeout,
+    #[error("Idempotency-Key must contain 1-200 bytes")]
+    InvalidIdempotencyKey,
+    #[error("idempotency key reused with different request")]
+    IdempotencyConflict,
 }
 
 impl RuntimeService {
@@ -237,10 +250,42 @@ impl RuntimeService {
             config.agent.enable_shell,
             config.agent.enable_network_tools,
         )?;
+        let config_directory = config
+            .source_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .unwrap_or_else(|| std::path::Path::new(""));
+        let tools_directory = if config.security.tools_dir.trim().is_empty() {
+            None
+        } else {
+            let configured = PathBuf::from(config.security.tools_dir.trim());
+            Some(if configured.is_absolute() {
+                configured
+            } else {
+                config_directory.join(configured)
+            })
+        };
+        let loaded_recipes = load_recipes(tools_directory.as_deref(), &config.security.tools)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        for warning in loaded_recipes.warnings {
+            eprintln!("csai-server: {warning}");
+        }
+        let tool_timeout = config
+            .agent
+            .tool_timeout_minutes
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| Duration::from_secs(minutes.saturating_mul(60)));
+        let recipes = Arc::new(RecipeExecutor::new(
+            loaded_recipes.recipes,
+            &config.security.tool_description_mode,
+            tool_timeout,
+        ));
         let mut tool_specs = builtin.specs;
+        tool_specs.extend(recipes.specs());
         tool_specs.extend(crate::runtime_tools::RuntimeToolset::base_specs());
         let runtime_tools = crate::runtime_tools::RuntimeToolset::new(
             builtin.registry,
+            recipes,
             tool_guard,
             web_search,
             external_mcp,
@@ -268,6 +313,7 @@ impl RuntimeService {
             max_turns: config.agent.max_iterations.max(1),
             db,
             runs: Arc::new(Mutex::new(RunRegistry::default())),
+            admission: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -289,6 +335,45 @@ impl RuntimeService {
         owner_user_id: &str,
         request: ChatRequest,
     ) -> Result<StartedChat, RuntimeServiceError> {
+        match self
+            .start_chat_idempotent(owner_user_id, request, None)
+            .await?
+        {
+            StartChatOutcome::Started(started) => Ok(started),
+            StartChatOutcome::Existing(_) => {
+                Err(RuntimeServiceError::IdempotencyConflict)
+            }
+        }
+    }
+
+    pub async fn start_chat_idempotent(
+        &self,
+        owner_user_id: &str,
+        request: ChatRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<StartChatOutcome, RuntimeServiceError> {
+        let _admission = if idempotency_key.is_some() {
+            Some(self.admission.lock().await)
+        } else {
+            None
+        };
+        if let Some(key) = idempotency_key
+            && (key.trim().is_empty() || key.len() > 200)
+        {
+            return Err(RuntimeServiceError::InvalidIdempotencyKey);
+        }
+        let fingerprint = request_fingerprint(&request);
+        if let Some(key) = idempotency_key
+            && let Some(existing) = self
+                .db
+                .find_agent_run_by_key(owner_user_id, key)
+                .await?
+        {
+            if existing.fingerprint != fingerprint {
+                return Err(RuntimeServiceError::IdempotencyConflict);
+            }
+            return Ok(StartChatOutcome::Existing(existing));
+        }
         if request.message.trim().is_empty() {
             return Err(RuntimeServiceError::EmptyMessage);
         }
@@ -309,6 +394,7 @@ impl RuntimeService {
             .add_message(&conversation.id, "user", &request.message)
             .await?;
         let run_id = Uuid::new_v4().to_string();
+        let stored_key = idempotency_key.unwrap_or(&run_id).to_owned();
         let mut model = self.model.clone();
         if let Some(requested) = request.model.as_deref().map(str::trim)
             && !requested.is_empty()
@@ -331,6 +417,20 @@ impl RuntimeService {
         .with_history(history)
         .with_tools(tools)
         .with_max_turns(self.max_turns);
+        self.db
+            .create_agent_run(&AgentRunRecord {
+                run_id: run_id.clone(),
+                user_id: owner_user_id.to_owned(),
+                idempotency_key: stored_key,
+                fingerprint,
+                conversation_id: conversation.id.clone(),
+                assistant_message_id: String::new(),
+                status: "running".into(),
+                result: serde_json::json!({}),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await?;
         let RunHandle {
             events,
             control,
@@ -369,16 +469,33 @@ impl RuntimeService {
             let mut events = events;
             let mut join = join;
             let mut events_open = true;
+            let mut sequence = 0_u64;
             let run_result = loop {
                 tokio::select! {
                     event = events.recv(), if events_open => match event {
-                        Some(event) => background_entry.append_event(event),
+                        Some(event) => {
+                            sequence = sequence.saturating_add(1);
+                            let stored = serde_json::to_value(&event).unwrap_or_default();
+                            let _ = db
+                                .append_agent_run_event(
+                                    &background_run_id,
+                                    sequence,
+                                    &stored,
+                                )
+                                .await;
+                            background_entry.append_event(event);
+                        }
                         None => events_open = false,
                     },
                     result = &mut join => break result,
                 }
             };
             while let Ok(event) = events.try_recv() {
+                sequence = sequence.saturating_add(1);
+                let stored = serde_json::to_value(&event).unwrap_or_default();
+                let _ = db
+                    .append_agent_run_event(&background_run_id, sequence, &stored)
+                    .await;
                 background_entry.append_event(event);
             }
             let completion = if timed_out.load(Ordering::SeqCst) {
@@ -423,15 +540,50 @@ impl RuntimeService {
                     Err(error) => RunCompletion::Failed(error.to_string()),
                 }
             };
+            let (status, result) = match &completion {
+                RunCompletion::Completed(response) => {
+                    let status = if response.stop_reason == StopReason::Cancelled {
+                        "cancelled"
+                    } else {
+                        "completed"
+                    };
+                    (
+                        status,
+                        serde_json::json!({ "response": response }),
+                    )
+                }
+                RunCompletion::Failed(error) => (
+                    "failed",
+                    serde_json::json!({ "error": error }),
+                ),
+                RunCompletion::TimedOut => (
+                    "timeout",
+                    serde_json::json!({ "error": "runtime timed out" }),
+                ),
+            };
+            let assistant_message_id = match &completion {
+                RunCompletion::Completed(response) => {
+                    Some(response.assistant_message.id.as_str())
+                }
+                _ => None,
+            };
+            let _ = db
+                .finish_agent_run(
+                    &background_run_id,
+                    status,
+                    &result,
+                    assistant_message_id,
+                )
+                .await;
             let _ = completion_tx.send(Some(completion));
             background_entry.notify_finished();
         });
-        Ok(StartedChat {
+        Ok(StartChatOutcome::Started(StartedChat {
             run_id,
             conversation_id: conversation.id,
             user_message,
             entry,
-        })
+        }))
     }
 
     pub fn run(&self, run_id: &str) -> Option<Arc<RunEntry>> {
@@ -554,6 +706,11 @@ fn to_agent_history(messages: &[crate::db::Message]) -> Vec<AgentMessage> {
             _ => None,
         })
         .collect()
+}
+
+fn request_fingerprint(request: &ChatRequest) -> String {
+    let bytes = serde_json::to_vec(request).unwrap_or_default();
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn configured_model(config: &AppConfig) -> ModelSpec {

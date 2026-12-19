@@ -32,7 +32,7 @@ Web 登录凭据由 RBAC 用户管理（默认内置 `admin` 账号）。建议�
 
 - 内置安全执行工具。
 - `tools/` 下的 YAML 命令工具。
-- Pi Skills 文件系统工具，如 `read_file`、`write_file`、`edit_file`、`execute`。
+- Runtime Skills 文件系统工具，如 `read_file`、`write_file`、`edit_file`、`execute`。
 - 外部 MCP 暴露的工具。
 - C2 和 WebShell 相关 MCP 工具。
 
@@ -172,9 +172,8 @@ HITL 的风险在于审批者看到的是“工具名 + 参数 + 上下文摘要
 
 ## 源码锚点
 
-- 认证会话：`internal/security/auth_manager.go`
-- 认证中间件：`internal/security/auth_middleware.go`
-- 限流：`internal/security/ratelimit.go`
-- Shell 执行：`internal/security/executor.go`
-- HITL 执行：`internal/handler/hitl_execution.go`
-- 审计服务：`internal/audit/service.go`
+- 认证会话：`rust/crates/csai-server/src/auth.rs`
+- RBAC 与限流：`rust/crates/csai-server/src/rbac.rs`、`server.rs`
+- 工具执行：`rust/crates/agent-tools`、`rust/crates/agent-runtime`
+- HITL：`rust/crates/csai-server/src/hitl.rs`
+- 审计：`rust/crates/csai-server/src/operations.rs`、`db.rs`

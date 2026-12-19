@@ -2,109 +2,117 @@
 
 [中文](../zh-CN/deployment.md)
 
-CyberStrikeAI can run as a local testing tool, an internal team service, or a production red-team platform. Treat it as a high-privilege security system: it can execute commands, call MCP tools, manage WebShell connections, and optionally run C2 listeners.
+CyberStrikeAI runs as a single Rust service, `csai-server`, locally, in Docker, or under systemd/supervisor. Read the [Security Model](security-model.md) before production deployment.
 
 ## Prerequisites
 
-- Go for source runs and binary builds.
-- Python for some MCP servers and tool scripts.
-- SQLite files under `data/`; no external DB is required by default.
-- Actual security tools installed in PATH. YAML files under `tools/` only describe commands.
-- At least one `ai.channels` entry. Use `provider: openai_compatible` for OpenAI-compatible endpoints, or `provider: claude` for Pi's native Claude component.
+- Rust 1.90+ for source builds and execution.
+- Python 3.10+ for some MCP servers and tool scripts.
+- SQLite is file-backed by default; no external database is required.
+- Security tools such as `nmap`, `sqlmap`, and `nuclei` must be installed in `PATH`; YAML recipes only describe commands.
+- At least one `ai.channels` entry. Both `openai_compatible` and `claude` are handled by Rust providers.
 
-Important persistent paths:
+Persistent paths to back up:
 
 ```text
 config.yaml
 data/
+chat_uploads/
 tools/
 roles/
 skills/
 agents/
 knowledge_base/
-chat_uploads/
 ```
 
-Back these up before upgrades.
-
-## Startup Modes
-
-Local quick start:
+## Quick start
 
 ```bash
-chmod +x run.sh && ./run.sh
+cp config.example.yaml config.yaml
+bash run.sh
 ```
 
-`run.sh` is the most common startup path for local use, development, small temporary internal deployments, and quick post-upgrade verification.
+`run.sh` builds the Rust release binary, prepares the Python tool environment, and starts the server. HTTPS is the default. For local plain HTTP:
 
-For long-running service, boot-time startup, managed logs, and crash recovery, prefer Docker Compose or a binary managed by systemd.
+```bash
+bash run.sh --http
+```
 
-## Docker Deployment
+The default configuration creates and reuses `data/tls/self-signed.pem`. Use Docker Compose or systemd/supervisor for long-running deployments.
 
-CyberStrikeAI provides a multi-stage `Dockerfile` and `docker-compose.yml` with two image flavors (both published for `linux/amd64` and `linux/arm64`):
+## Docker
 
-| Flavor | Prebuilt Tag / Build Target | Runtime Contents | Best For |
-| --- | --- | --- | --- |
-| **Slim (default)** | `ghcr.io/sycun/cyberstrikeai:latest` (`--target slim`) | Debian Bookworm Slim + Go server + Node.js 22 (Pi 1.10.0) + Python `venv` + `nmap` / `curl` / `dig` / `nc` / `git` | Fast startup, compact footprint, external MCP servers or Python/HTTP assessments |
-| **Kali Full Tooling** | `ghcr.io/sycun/cyberstrikeai:kali` (`--target kali`) | Kali Rolling + platform runtime + preinstalled offensive CLI tools (`nmap`, `sqlmap`, `nuclei`, `ffuf`, `gobuster`, `subfinder`, `httpx-toolkit`, `hydra`, `nikto`, `whatweb`, `radare2`, etc.) | Turnkey containerized security testing environment |
+Two flavors share the same Rust server:
 
-### 1. Start with Docker Compose
+| Flavor | Image or target | Contents |
+| --- | --- | --- |
+| `slim` (default) | `ghcr.io/sycun/cyberstrikeai:latest` / `slim` | Debian Bookworm Slim, Rust server, Python venv, basic network tools |
+| `kali` | `ghcr.io/sycun/cyberstrikeai:kali` / `kali` | Kali Rolling and common security tools |
 
 ```bash
 cp .env.example .env
-
-# Pull prebuilt image from GHCR (set CSAI_IMAGE=ghcr.io/sycun/cyberstrikeai:kali in .env for the Kali flavor)
 docker compose up -d
+```
 
-# Or build locally from source (for Kali target: CSAI_DOCKER_TARGET=kali docker compose up -d --build)
-docker compose up -d --build
+Local build:
 
-# Check the initial admin password generated on first start
+```bash
+CSAI_DOCKER_TARGET=slim docker compose up -d --build
 docker compose logs -f cyberstrike-ai
 ```
 
-### 2. Persistent Volumes and Config Handling
+Optional mirrors:
 
-By default, `docker-compose.yml` persists state under `./docker-data/` (customizable via `CSAI_DATA_DIR`):
+```dotenv
+PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+NPM_REGISTRY=https://registry.npmmirror.com
+```
 
-- `./docker-data/config -> /app/config`: Holds the live `config.yaml`. On first boot, `docker-entrypoint.sh` initializes `config.yaml` from `config.example.yaml` inside `/app/config` and links `/app/config.yaml` to it—avoiding Linux single-file bind-mount `EBUSY` errors when settings are saved atomically (`os.Rename`).
-- `./docker-data/data -> /app/data`: SQLite databases (`conversations.db`, `knowledge.db`), `pi-sessions/`, and the reusable `tls/self-signed.pem` certificate.
-- `./docker-data/chat_uploads -> /app/chat_uploads`: Uploaded chat attachments.
-- `./docker-data/knowledge_base -> /app/knowledge_base`: Knowledge base files (seeded non-destructively on first start).
-- `./docker-data/log -> /app/log` and `./docker-data/tmp -> /app/tmp`: Diagnostic logs and task workspaces.
-- Uncomment `./docker-data/{roles,skills,tools,agents}` in `docker-compose.yml` if you customize roles, skills, tool recipes, or sub-agents through the Web UI and want them persisted across image upgrades.
+### Persistent volumes
 
-### 3. Common Container Operations
+`docker-compose.yml` stores state under `./docker-data/` by default; override with `CSAI_DATA_DIR`:
 
-- **Behind a TLS reverse proxy (Nginx / Caddy / Traefik)**: Set `CSAI_BIND_HOST=127.0.0.1` and `CYBERSTRIKE_HTTP=true` in `.env` so the container serves plain HTTP locally while the proxy terminates HTTPS.
-- **Reaching host-side local LLMs or MCP servers**: `host.docker.internal` is mapped automatically on Linux, macOS, and Windows (e.g., `http://host.docker.internal:11434/v1` for Ollama on the host).
-- **Reset the built-in `admin` password**:
+- `config/ -> /app/config`: `config.yaml`
+- `data/ -> /app/data`: SQLite, Rust sessions, self-signed certificate
+- `chat_uploads/`: uploaded attachments
+- `knowledge_base/`: knowledge files
+- `log/`, `tmp/`: logs and task workspace
+- Uncomment the `roles/skills/tools/agents` mounts to persist custom resources
+
+### Operations
+
+- Terminate TLS at a reverse proxy: set `CSAI_BIND_HOST=127.0.0.1` and `CYBERSTRIKE_HTTP=true`.
+- Reach a host model: use `http://host.docker.internal:11434/v1`.
+- Reset admin password:
+
   ```bash
   docker compose exec -it cyberstrike-ai cyberstrike-ai --reset-admin-password
   ```
-- **Upgrading**: In-container source pulls and recompilation are disabled in container mode to keep images lean and immutable. Upgrade by pulling or rebuilding the image; mounted volumes are preserved and `config.yaml`'s `version` badge syncs automatically:
+
+- Upgrade:
+
   ```bash
   docker compose pull && docker compose up -d
   ```
 
-Source run:
+## Source and binary
 
 ```bash
-go run ./cmd/server --config config.yaml
+cargo run --locked --manifest-path rust/Cargo.toml -p csai-server -- --config config.yaml --http
 ```
 
-Binary build:
+Release build:
 
 ```bash
-go build -o cyberstrike-ai ./cmd/server
-./cyberstrike-ai --config config.yaml
+cargo build --release --locked --manifest-path rust/Cargo.toml -p csai-server
+./rust/target/release/csai-server --config config.yaml
 ```
 
-The binary still needs `web/templates`, `web/static`, and the runtime resource directories.
+A release directory needs `csai-server`, `config.yaml`, `web/static/`, and custom resource directories. Build the standalone host with `bash scripts/build-rust-runtime.sh`.
 
-## HTTPS and Reverse Proxy
+## HTTPS
 
-For local testing, self-signed HTTPS is acceptable:
+Local self-signed:
 
 ```yaml
 server:
@@ -112,140 +120,105 @@ server:
   tls_auto_self_sign: true
 ```
 
-The generated certificate and private key are saved in `data/tls/self-signed.pem` under the configuration directory and reused across restarts and updates. The first upgrade from an in-memory certificate generates a new certificate. To rotate it, stop the service and move the file aside before starting again.
+Production certificate:
 
-For production, use real certificates or terminate TLS at a reverse proxy. If the proxy terminates TLS and forwards HTTP to the app, avoid enabling app-side TLS on the same upstream unless `proxy_pass` uses HTTPS.
-
-Nginx must not buffer SSE:
-
-```nginx
-proxy_buffering off;
-proxy_http_version 1.1;
-proxy_set_header Upgrade $http_upgrade;
-proxy_set_header Connection "upgrade";
+```yaml
+server:
+  host: 0.0.0.0
+  port: 8080
+  tls_enabled: true
+  tls_cert_path: /etc/letsencrypt/live/example.com/fullchain.pem
+  tls_key_path: /etc/letsencrypt/live/example.com/privkey.pem
 ```
 
-## Backups and recovery
+With TLS enabled, same-port HTTP receives a `308` redirect by default; set `server.tls_http_redirect: false` to disable it.
 
-For a consistent backup of the entire installation, stop all writers and copy the configuration, entire data directory, uploads and custom resources together. Use the paths from the running configuration and mounted volumes. Encrypted credentials depend on `secret.key` beside the conversation database. If the deployment uses `CSAI_SECRET_KEY`, retain that version in the secret manager and supply the same value before opening the restored database.
+## Reverse proxy
 
-For a live snapshot of an individual database, use the SQLite shell's `.backup` command. Copying the active database and WAL files separately can mix different commits. From an installation using the default paths, create a private directory and verify the snapshot.
+Nginx must disable SSE buffering and forward WebSocket upgrades:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 3600s;
+}
+```
+
+When TLS terminates at the proxy, forward to an upstream started with `CYBERSTRIKE_HTTP=true`.
+
+## systemd
+
+```ini
+[Unit]
+Description=CyberStrikeAI
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/CyberStrikeAI
+Environment=CSAI_ADMIN_PASSWORD=
+ExecStart=/opt/CyberStrikeAI/rust/target/release/csai-server --config /opt/CyberStrikeAI/config.yaml
+Restart=on-failure
+RestartSec=5
+User=cyberstrike
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Use `./upgrade.sh --no-stop` under systemd, then restart the unit yourself.
+
+## Backups
+
+Stop writers and copy configuration, `data/`, uploads, and custom resources together for a consistent backup. For a live single-database snapshot:
 
 ```bash
-backup_dir=$(mktemp -d) &&
-sqlite3 -readonly data/conversations.db ".backup '$backup_dir/conversations.db'" &&
+backup_dir=$(mktemp -d)
+sqlite3 -readonly data/conversations.db ".backup '$backup_dir/conversations.db'"
 sqlite3 "$backup_dir/conversations.db" 'PRAGMA integrity_check;'
 ```
 
-The check should return `ok`. Transfer the verified snapshot to durable backup storage. Take a separate snapshot for a dedicated knowledge database. For a restore drill, use an empty directory, restore the original key and configuration, then open a historical conversation, read an attachment and decrypt a test credential. A backup taken with all writers stopped keeps these files and databases at the same point in time.
+The result must be `ok`. Credential encryption uses `secret.key` beside the database or the external `CSAI_SECRET_KEY`; retain or restore that key with the database.
 
-## Upgrading
+## Upgrade and rollback
 
-**Prefer the platform's own one-click update** (console System settings -> One-click update,
-`POST /api/system/update/apply`, or `./cyberstrike-ai -update` at a keyboard). It pulls the newest
-commit of the **update source repository**'s default branch (the official repository
-`https://github.com/AIPentest/CyberStrikeAI.git` by default; one setting points it at your own fork
-or a mirror): fetch, fast-forward, `go build`, atomic binary swap (the old binary is kept as
-`cyberstrike-ai.prev`), while operator content - `roles/ skills/ tools/ agents/ knowledge_base/
-data/ config.yaml` - is put aside and restored, and the result names every file it kept. When source
-is modified locally or the local history has diverged from the source it refuses and says why
-instead of forcing. See [the developer guide](developer-guide.md) for the full semantics.
+Git worktree:
 
-On macOS and Linux, when started from the `cyberstrike-ai` binary alongside its config, the console
-defaults to switching to the new binary after a successful build. The old service remains available
-during the build. Connections briefly drop at the switch. When the new service answers, the page
-reloads and reuses the current login session if it is still valid. Under **One-click update**, the
-**Running build** field shows the commit of the binary serving requests. A supervisor is still useful
-for starting at boot and recovering from crashes. If you defer the switch or replace the binary from the
-CLI, the console offers **Restart now** on installations that support the switch.
+```bash
+./upgrade.sh --check
+./upgrade.sh
+```
 
-The update source is a single repository address in the `update` section of `config.yaml` (`repo`),
-or right on the console page: the official repository, your own fork, somebody else's repository or a
-mirror are all just this one setting; empty means the official repository. An installation unpacked
-from a Release archive (no `.git`) can be connected from the same page (no configuration needed - the
-default official repository applies): the preview lists the files the target would replace and the
-operator content that is kept, replaced files are backed up under
-`.update-backup/<unique-backup>/overwritten/`, and confirming turns the directory into a normal
-installation with one-click updates.
+The script fetches, fast-forwards, builds with Cargo, and replaces `cyberstrike-ai` while saving the previous binary under `.upgrade-backup/`.
 
-`upgrade.sh` still works and is now a thin shell over that implementation, with two paths decided by
-the installation kind:
+Rollback:
 
-- **git work tree**: calls `./cyberstrike-ai -update` directly (building
-  `go build -o cyberstrike-ai ./cmd/server` first when there is no binary yet, and failing with
-  instructions on installing Go when there is neither). `--check` inspects only, through
-  `-check-update`.
-- **not a git work tree** (Release tarball install): only here does it fall back to downloading a
-  Release tarball and `rsync --delete`-ing it in. The source repository then comes from
-  `--repo owner/name` or the `GITHUB_REPO` environment variable, and the built-in default is used only
-  when neither is given - with a warning naming which repository the code is coming from.
-  `config.yaml`, `data/`, `tools/`, `roles/`, `skills/`, `agents/`, `venv/` (skippable with
-  `--no-venv`) and the rollback points `.update-backup/`, `.update-state.json`, `cyberstrike-ai.prev`
-  are on the rsync keep list, so `--delete` cannot remove them.
+```bash
+./upgrade.sh --rollback
+```
 
-Recommended flow either way:
+For a Release tarball install:
 
-1. Stop the service.
-2. Back up `config.yaml`, `data/` and your custom directories.
-3. Pull or replace the new code/binary.
-4. Keep your own configuration and add fields the new `config.yaml` example introduced.
-5. Start the service and check login, model test, tool list and knowledge-base status.
+```bash
+./upgrade.sh --tag vX.Y.Z --repo Sycun/CyberStrikeAI
+```
 
-The one-click update performs step 3 (plus the rebuild); 1, 2, 4 and 5 stay operator decisions - a
-database migration does not become compatible just because the binary changed. `upgrade.sh` suits
-quick upgrades without compatibility risk; in production still back up first. Python dependencies:
-`venv/` is created and managed by `run.sh`, and keeping it means an upgrade does not remove it - only
-`--no-venv` deletes it and lets `run.sh` reinstall.
+Always back up `config.yaml`, `data/`, and custom resources first. If a release changes the database schema, restore data as well as the binary.
 
-## Rollback
+## Acceptance checklist
 
-The one-click update leaves its own rollback point: `./cyberstrike-ai -update-rollback`, or the button
-on the page, goes back to the commit before that update and puts `cyberstrike-ai.prev` back. It runs
-only while HEAD is still the commit that update wrote, so work done afterwards is not discarded.
-Content that was put aside also survives under `.update-backup/<unique-backup>/`.
-
-Beyond that, roll back together:
-
-- The previous binary or code.
-- The pre-upgrade `config.yaml`.
-- The pre-upgrade `data/`.
-
-If the new version already wrote database schema changes, rolling back the binary alone may not be
-enough; restore the whole backup.
-
-## Deployment Decision Table
-
-| Scenario | Recommended setup | Key settings | Avoid |
-| --- | --- | --- | --- |
-| Personal testing | `./run.sh` + self-signed HTTPS | `tls_auto_self_sign: true` | Public exposure |
-| Internal team | Binary + systemd + internal HTTPS | strong password, audit, backup, IP restrictions | Shared weak password |
-| Production red-team platform | Reverse proxy + dedicated OS user + log collection | real certs, proxy auth, C2 only when needed | Direct public admin UI |
-| Chat/KB only | Disable C2 and unnecessary MCP | `c2.enabled: false` | All tools enabled by default |
-| Tool automation | Isolated workspace + HITL | `workspace_root_dir`, `hitl`, `monitor` | Shell tools globally allowlisted |
-
-## Acceptance Checklist
-
-After startup:
-
-1. Open `/` and verify no HTTP/HTTPS redirect loop.
-2. Login and validate `/api/auth/validate`.
-3. Run model test in settings.
-4. Check tool list and schemas.
-5. If KB is enabled, check index status.
-6. If external MCP is enabled, verify connection and tool visibility.
-7. If C2 is enabled, start and stop a test listener only in an authorized network.
-8. Check audit logs for login and config activity.
-
-## Runtime File Layers
-
-- Replaceable: binary, `web/`, default docs/resources.
-- Preserve: `config.yaml`, `data/`, custom tools/roles/skills/agents, `knowledge_base`, uploads.
-- Cleanup candidates: checkpoints, temporary workspaces, stale payloads, old tool execution records.
-
-## Source Anchors
-
-- App wiring and routes: `internal/app/app.go`
-- TLS bootstrap: `internal/app/main_server_tls.go`
-- HTTP to HTTPS redirect: `internal/app/main_server_http_redirect.go`
-- Config structs: `internal/config/config.go`
-- Config apply: `internal/handler/config.go`
+1. `/` opens without a TLS redirect loop.
+2. `GET /healthz` succeeds.
+3. Admin login and password change work.
+4. Model channel test and streaming chat work.
+5. Tool catalog, YAML recipes, and MCP work.
+6. Batch tasks, workflows, and deep assessments work.
+7. C2/WebShell/Terminal are enabled only as intended with correct permissions.
+8. Logs, audit, backups, and update APIs work.

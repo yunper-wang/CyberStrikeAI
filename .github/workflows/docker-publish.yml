@@ -9,10 +9,7 @@ on:
       - '.dockerignore'
       - 'docker/**'
       - 'docker-compose.yml'
-      - 'cmd/**'
-      - 'internal/**'
       - 'rust/**'
-      - 'runtime/pi/**'
       - 'web/static/**'
       - 'agents/**'
       - 'roles/**'
@@ -22,8 +19,6 @@ on:
       - 'mcp-servers/**'
       - 'config.example.yaml'
       - 'requirements.txt'
-      - 'go.mod'
-      - 'go.sum'
       - '.github/workflows/docker-publish.yml'
   pull_request:
     paths:

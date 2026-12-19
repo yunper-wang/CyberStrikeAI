@@ -78,10 +78,7 @@ After engagement:
 
 ## Source Anchors
 
-- Audit service: `internal/audit/service.go`
-- Sanitization: `internal/audit/sanitize.go`
-- Retention: `internal/audit/retention.go`
-- Audit handler: `internal/handler/audit.go`
-- Monitor: `internal/monitor/reconcile.go`
-- Monitor handler: `internal/handler/monitor.go`
-- HITL logs: `internal/handler/hitl_logs.go`
+- Audit and monitoring logic: `rust/crates/csai-server/src/operations.rs`
+- Persistent records and retention: `rust/crates/csai-server/src/db.rs`
+- HTTP handlers: `rust/crates/csai-server/src/server.rs`
+- HITL records: `rust/crates/csai-server/src/hitl.rs`

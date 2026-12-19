@@ -79,8 +79,7 @@ Before connecting an external MCP, ask:
 
 ## Source Anchors
 
-- External manager: `internal/mcp/external_manager.go`
-- Recovery: `internal/mcp/connection_recovery.go`
-- Tool adapter: `internal/agentruntime/mcp_tools.go`
-- Handler: `internal/handler/external_mcp.go`
-- Invoke notification: `internal/agentruntime/tool_invoke_notify.go`
+- External MCP manager and recovery: `rust/crates/csai-server/src/external_mcp.rs`
+- Tool adapter and execution: `rust/crates/csai-server/src/runtime_tools.rs`
+- HTTP handler: `rust/crates/csai-server/src/server.rs`
+- Persistence: `rust/crates/csai-server/src/db.rs`

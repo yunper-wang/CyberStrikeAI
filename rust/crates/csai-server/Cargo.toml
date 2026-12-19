@@ -16,6 +16,7 @@ agent-provider = { path = "../agent-provider" }
 agent-runtime = { path = "../agent-runtime" }
 agent-session = { path = "../agent-session" }
 agent-tools = { path = "../agent-tools" }
+agent-tool-recipes = { path = "../agent-tool-recipes" }
 axum.workspace = true
 axum-server.workspace = true
 base64 = "0.22"

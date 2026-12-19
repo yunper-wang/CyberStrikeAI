@@ -1,0 +1,823 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec};
+use agent_tools::{ToolError, ToolExecutor};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+
+const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ToolRecipe {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub short_description: String,
+    pub description: String,
+    pub enabled: bool,
+    pub parameters: Vec<RecipeParameter>,
+    pub arg_mapping: String,
+    pub allowed_exit_codes: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RecipeParameter {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub description: String,
+    pub required: bool,
+    pub default: Option<Value>,
+    pub item_type: Option<String>,
+    pub flag: Option<String>,
+    pub position: Option<i64>,
+    pub format: Option<String>,
+    pub template: Option<String>,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadedRecipes {
+    pub recipes: Vec<ToolRecipe>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecipeLoadError {
+    #[error("failed to read tools directory {path}: {source}")]
+    ReadDirectory {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+pub fn load_recipes(
+    directory: Option<&Path>,
+    inline: &[ToolRecipe],
+) -> Result<LoadedRecipes, RecipeLoadError> {
+    let mut loaded = LoadedRecipes::default();
+    let mut names = BTreeSet::new();
+
+    if let Some(directory) = directory
+        && directory.exists()
+    {
+        let entries = std::fs::read_dir(directory).map_err(|source| RecipeLoadError::ReadDirectory {
+            path: directory.display().to_string(),
+            source,
+        })?;
+        let mut files = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("yaml")
+                        || extension.eq_ignore_ascii_case("yml"))
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+
+        for path in files {
+            match load_recipe_file(&path) {
+                Ok(recipe) => {
+                    if recipe.enabled && names.insert(recipe.name.clone()) {
+                        loaded.recipes.push(recipe);
+                    }
+                }
+                Err(error) => loaded.warnings.push(format!(
+                    "skipping invalid tool recipe {}: {error}",
+                    path.display()
+                )),
+            }
+        }
+    }
+
+    for recipe in inline {
+        if recipe.enabled && names.insert(recipe.name.clone()) {
+            loaded.recipes.push(recipe.clone());
+        }
+    }
+    loaded.recipes.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(loaded)
+}
+
+fn load_recipe_file(path: &Path) -> Result<ToolRecipe, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| format!("read failed: {error}"))?;
+    let recipe: ToolRecipe = serde_yaml::from_str(&content)
+        .map_err(|error| format!("parse failed: {error}"))?;
+    validate_recipe(&recipe)?;
+    Ok(recipe)
+}
+
+fn validate_recipe(recipe: &ToolRecipe) -> Result<(), String> {
+    if recipe.name.trim().is_empty() {
+        return Err("tool name must not be empty".into());
+    }
+    if recipe.command.trim().is_empty() {
+        return Err("tool command must not be empty".into());
+    }
+    if recipe.name != recipe.name.trim() {
+        return Err("tool name must not contain surrounding whitespace".into());
+    }
+    let mut names = BTreeSet::new();
+    for parameter in &recipe.parameters {
+        if parameter.name.trim().is_empty() {
+            continue;
+        }
+        if !names.insert(parameter.name.as_str()) {
+            return Err(format!("duplicate parameter name {:?}", parameter.name));
+        }
+    }
+    Ok(())
+}
+
+pub fn recipe_spec(recipe: &ToolRecipe, description_mode: &str) -> ToolSpec {
+    let description = if description_mode.eq_ignore_ascii_case("full")
+        || recipe.short_description.trim().is_empty()
+    {
+        recipe.description.clone()
+    } else {
+        recipe.short_description.clone()
+    };
+    ToolSpec {
+        name: recipe.name.clone(),
+        description,
+        parameters: recipe_parameters(recipe),
+        output_schema: None,
+    }
+}
+
+fn recipe_parameters(recipe: &ToolRecipe) -> Value {
+    let mut properties = Map::new();
+    let mut required = Vec::new();
+    for parameter in &recipe.parameters {
+        let name = parameter.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let schema_type = json_schema_type(&parameter.kind);
+        let mut property = Map::new();
+        property.insert("type".into(), json!(schema_type));
+        if !parameter.description.is_empty() {
+            property.insert("description".into(), json!(parameter.description));
+        }
+        if let Some(default) = &parameter.default {
+            property.insert("default".into(), default.clone());
+        }
+        if !parameter.options.is_empty() {
+            property.insert("enum".into(), json!(parameter.options));
+        }
+        if schema_type == "array" {
+            let item_type = parameter
+                .item_type
+                .as_deref()
+                .map(json_schema_type)
+                .unwrap_or_else(|| "string".into());
+            property.insert("items".into(), json!({ "type": item_type }));
+        }
+        properties.insert(name.to_owned(), Value::Object(property));
+        if parameter.required {
+            required.push(name.to_owned());
+        }
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+    })
+}
+
+fn json_schema_type(kind: &str) -> String {
+    let normalized = kind.trim();
+    match normalized.to_ascii_lowercase().as_str() {
+        "" | "string" => "string".into(),
+        "bool" | "boolean" => "boolean".into(),
+        "int" | "integer" => "integer".into(),
+        "float" | "double" | "number" => "number".into(),
+        "array" => "array".into(),
+        "object" => "object".into(),
+        _ => normalized.to_owned(),
+    }
+}
+
+#[derive(Clone)]
+pub struct RecipeExecutor {
+    recipes: Arc<BTreeMap<String, Arc<ToolRecipe>>>,
+    specs: Arc<Vec<ToolSpec>>,
+    timeout: Option<Duration>,
+}
+
+impl RecipeExecutor {
+    pub fn new(
+        mut recipes: Vec<ToolRecipe>,
+        description_mode: &str,
+        timeout: Option<Duration>,
+    ) -> Self {
+        recipes.sort_by(|left, right| left.name.cmp(&right.name));
+        recipes.dedup_by(|left, right| left.name == right.name);
+        let specs = recipes
+            .iter()
+            .map(|recipe| recipe_spec(recipe, description_mode))
+            .collect::<Vec<_>>();
+        let recipes = recipes
+            .into_iter()
+            .map(|recipe| (recipe.name.clone(), Arc::new(recipe)))
+            .collect();
+        Self {
+            recipes: Arc::new(recipes),
+            specs: Arc::new(specs),
+            timeout,
+        }
+    }
+
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.specs.as_ref().clone()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.recipes.contains_key(name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.recipes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recipes.is_empty()
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for RecipeExecutor {
+    async fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolContext,
+    ) -> Result<ToolResult, ToolError> {
+        let Some(recipe) = self.recipes.get(&call.name).cloned() else {
+            return Ok(ToolResult::error(format!("unknown tool recipe: {}", call.name)));
+        };
+        if recipe.command.starts_with("internal:") {
+            return Ok(ToolResult::error(format!(
+                "internal tool {} requires host support",
+                recipe.name
+            )));
+        }
+        if context.cancel.is_cancelled() {
+            return Ok(ToolResult::error("tool call cancelled"));
+        }
+
+        let arguments = build_command_args(&recipe, &call.arguments)
+            .map_err(ToolError::Execution)?;
+        let mut command = Command::new(&recipe.command);
+        command
+            .args(&arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return Ok(ToolResult::error(format!(
+                    "failed to start tool {}: {error}",
+                    recipe.name
+                )));
+            }
+        };
+        let stdout = child
+            .stdout
+            .take()
+            .map(|reader| tokio::spawn(read_bounded(reader)));
+        let stderr = child
+            .stderr
+            .take()
+            .map(|reader| tokio::spawn(read_bounded(reader)));
+        let timeout = self.timeout;
+        let timeout_future = async move {
+            match timeout {
+                Some(duration) => tokio::time::sleep(duration).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(timeout_future);
+
+        let waited = tokio::select! {
+            _ = context.cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(ToolResult::error("tool call cancelled"));
+            }
+            _ = &mut timeout_future => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let seconds = self.timeout.unwrap_or_default().as_secs();
+                return Ok(ToolResult::error(format!(
+                    "tool {} timed out after {} seconds",
+                    recipe.name, seconds
+                )));
+            }
+            status = child.wait() => status,
+        };
+        let (stdout_bytes, stdout_truncated) = match stdout {
+            Some(handle) => handle.await.unwrap_or_else(|_| (Vec::new(), false)),
+            None => (Vec::new(), false),
+        };
+        let (stderr_bytes, stderr_truncated) = match stderr {
+            Some(handle) => handle.await.unwrap_or_else(|_| (Vec::new(), false)),
+            None => (Vec::new(), false),
+        };
+        let truncated = stdout_truncated || stderr_truncated;
+        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let mut output = stdout_text.into_owned();
+        if !stderr_text.trim().is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&stderr_text);
+        }
+        if truncated {
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[output truncated at {MAX_OUTPUT_BYTES} bytes per stream]"
+            ));
+        }
+
+        let exit_code = match waited {
+            Ok(status) => status.code().unwrap_or(-1),
+            Err(error) => {
+                return Ok(ToolResult::error(format!(
+                    "failed while waiting for tool {}: {error}",
+                    recipe.name
+                )));
+            }
+        };
+        let success = exit_code == 0 || recipe.allowed_exit_codes.contains(&exit_code);
+        let mut result = if success {
+            ToolResult::ok(output)
+        } else {
+            ToolResult::error(format!(
+                "tool {} exited with status {exit_code}\n{output}",
+                recipe.name
+            ))
+        };
+        result.structured = Some(json!({
+            "tool": recipe.name,
+            "exit_code": exit_code,
+            "truncated": truncated,
+        }));
+        Ok(result)
+    }
+}
+
+async fn read_bounded<R>(mut reader: R) -> (Vec<u8>, bool)
+where
+    R: AsyncRead + Unpin,
+{
+    let mut retained = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(_) => break,
+        };
+        let remaining = MAX_OUTPUT_BYTES.saturating_sub(retained.len());
+        let keep = read.min(remaining);
+        retained.extend_from_slice(&buffer[..keep]);
+        if keep < read {
+            truncated = true;
+        }
+    }
+    (retained, truncated)
+}
+
+fn build_command_args(recipe: &ToolRecipe, args: &Value) -> Result<Vec<String>, String> {
+    let args = args.as_object().cloned().unwrap_or_default();
+    if recipe.parameters.is_empty() {
+        let mut command_args = recipe.args.clone();
+        for (key, value) in args {
+            if key == "_tool_name" {
+                continue;
+            }
+            command_args.push(format!("--{key}"));
+            command_args.push(format_argument_value(&value));
+        }
+        return Ok(command_args);
+    }
+
+    let scan_type = args
+        .get("scan_type")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let mut command_args = Vec::new();
+    if !(recipe.name == "nmap" && scan_type.is_some()) {
+        command_args.extend(recipe.args.iter().cloned());
+    }
+
+    let positional = recipe
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.position.is_some())
+        .collect::<Vec<_>>();
+    let flags = recipe
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.position.is_none())
+        .collect::<Vec<_>>();
+
+    if let Some(parameter) = positional
+        .iter()
+        .find(|parameter| parameter.position == Some(0))
+        .filter(|parameter| !is_special_parameter(parameter))
+        && let Some(value) = parameter_value(&args, parameter)?
+    {
+        command_args.push(format_parameter_value(parameter, &value));
+    }
+
+    for parameter in flags {
+        if is_special_parameter(parameter) {
+            continue;
+        }
+        let Some(value) = parameter_value(&args, parameter)? else {
+            continue;
+        };
+        if parameter.kind.eq_ignore_ascii_case("bool")
+            || parameter.kind.eq_ignore_ascii_case("boolean")
+        {
+            if truthy(&value)
+                && let Some(flag) = parameter.flag.as_deref().filter(|flag| !flag.is_empty())
+            {
+                command_args.push(flag.to_owned());
+            }
+            continue;
+        }
+        let formatted = format_parameter_value(parameter, &value);
+        if formatted.trim().is_empty() {
+            if parameter.required {
+                return Err(format!("required parameter {} is empty", parameter.name));
+            }
+            continue;
+        }
+        match parameter.format.as_deref().unwrap_or("flag") {
+            "combined" => {
+                if let Some(flag) = parameter.flag.as_deref().filter(|flag| !flag.is_empty()) {
+                    command_args.push(format!("{flag}={formatted}"));
+                } else {
+                    command_args.push(formatted);
+                }
+            }
+            "template" => {
+                if let Some(template) = parameter.template.as_deref() {
+                    let rendered = template
+                        .replace("{flag}", parameter.flag.as_deref().unwrap_or(""))
+                        .replace("{value}", &formatted)
+                        .replace("{name}", &parameter.name);
+                    command_args.extend(parse_shell_words(&rendered)?);
+                } else if let Some(flag) = parameter.flag.as_deref().filter(|flag| !flag.is_empty()) {
+                    command_args.push(flag.to_owned());
+                    command_args.push(formatted);
+                } else {
+                    command_args.push(formatted);
+                }
+            }
+            "flag" => {
+                if let Some(flag) = parameter.flag.as_deref().filter(|flag| !flag.is_empty()) {
+                    command_args.push(flag.to_owned());
+                }
+                command_args.push(formatted);
+            }
+            _ => command_args.push(formatted),
+        }
+    }
+
+    let max_position = positional
+        .iter()
+        .filter_map(|parameter| parameter.position)
+        .max()
+        .unwrap_or(-1);
+    for position in 1..=max_position {
+        let Some(parameter) = positional
+            .iter()
+            .find(|parameter| {
+                parameter.position == Some(position) && !is_special_parameter(parameter)
+            })
+        else {
+            continue;
+        };
+        if let Some(value) = parameter_value(&args, parameter)? {
+            command_args.push(format_parameter_value(parameter, &value));
+        }
+    }
+
+    if let Some(additional) = args.get("additional_args").and_then(Value::as_str)
+        && !additional.is_empty()
+    {
+        command_args.extend(parse_shell_words(additional)?);
+    }
+    if let Some(scan_type) = scan_type {
+        let mut scan_args = parse_shell_words(scan_type)?;
+        if !scan_args.is_empty() {
+            if recipe.name == "nmap" {
+                scan_args.extend(command_args);
+                command_args = scan_args;
+            } else {
+                let insert_at = command_args
+                    .iter()
+                    .rposition(|argument| !argument.starts_with('-'))
+                    .unwrap_or(command_args.len());
+                command_args.splice(insert_at..insert_at, scan_args);
+            }
+        }
+    }
+    Ok(command_args)
+}
+
+fn is_special_parameter(parameter: &RecipeParameter) -> bool {
+    matches!(
+        parameter.name.as_str(),
+        "additional_args" | "scan_type" | "action"
+    )
+}
+
+fn parameter_value(
+    args: &Map<String, Value>,
+    parameter: &RecipeParameter,
+) -> Result<Option<Value>, String> {
+    if let Some(value) = args.get(&parameter.name)
+        && !value.is_null()
+    {
+        return Ok(Some(value.clone()));
+    }
+    if parameter.required {
+        return Err(format!("missing required parameter {}", parameter.name));
+    }
+    Ok(parameter.default.clone())
+}
+
+fn format_parameter_value(parameter: &RecipeParameter, value: &Value) -> String {
+    match parameter.kind.to_ascii_lowercase().as_str() {
+        "array" => value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(format_argument_value)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|| format_argument_value(value)),
+        "object" => serde_json::to_string(value).unwrap_or_else(|_| format_argument_value(value)),
+        _ => {
+            let mut formatted = format_argument_value(value);
+            if parameter.name == "ports" {
+                formatted.retain(|character| character != ' ');
+            }
+            formatted
+        }
+    }
+}
+
+fn format_argument_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        Value::Bool(boolean) => boolean.to_string(),
+        Value::Number(number) => number.to_string(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Bool(boolean) => *boolean,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => matches!(text.as_str(), "true" | "1" | "yes"),
+        Value::Null => false,
+        _ => true,
+    }
+}
+
+fn parse_shell_words(value: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for character in value.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            } else {
+                current.push(character);
+            }
+            continue;
+        }
+        if character == '"' || character == '\'' {
+            quote = Some(character);
+            continue;
+        }
+        if character.is_whitespace() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(character);
+    }
+    if quote.is_some() {
+        return Err("unterminated quote in argument template".into());
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+
+    fn context(cancel: CancellationToken) -> ToolContext {
+        ToolContext {
+            run_id: "run".into(),
+            conversation_id: "conversation".into(),
+            call_id: "call".into(),
+            execution_id: "run:call".into(),
+            cancel,
+            session_entry_id: None,
+        }
+    }
+
+    fn call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "call".into(),
+            name: name.into(),
+            arguments,
+            provider_id: None,
+        }
+    }
+
+    #[test]
+    fn loads_repository_tool_recipes() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools");
+        let loaded = load_recipes(Some(&directory), &[]).expect("load recipes");
+        assert!(loaded.recipes.len() >= 78, "{:?}", loaded.warnings);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(loaded.recipes.iter().any(|recipe| recipe.name == "nmap"));
+        let nmap = loaded
+            .recipes
+            .iter()
+            .find(|recipe| recipe.name == "nmap")
+            .expect("nmap recipe");
+        assert_eq!(nmap.description, recipe_spec(nmap, "full").description);
+    }
+
+    #[test]
+    fn builds_positional_flags_templates_and_additional_args() {
+        let recipe = ToolRecipe {
+            name: "demo".into(),
+            command: "demo".into(),
+            args: vec!["--fixed".into()],
+            enabled: true,
+            parameters: vec![
+                RecipeParameter {
+                    name: "target".into(),
+                    kind: "string".into(),
+                    required: true,
+                    position: Some(0),
+                    ..Default::default()
+                },
+                RecipeParameter {
+                    name: "ports".into(),
+                    kind: "string".into(),
+                    flag: Some("-p".into()),
+                    format: Some("combined".into()),
+                    ..Default::default()
+                },
+                RecipeParameter {
+                    name: "verbose".into(),
+                    kind: "bool".into(),
+                    flag: Some("-v".into()),
+                    ..Default::default()
+                },
+                RecipeParameter {
+                    name: "label".into(),
+                    kind: "string".into(),
+                    flag: Some("--label".into()),
+                    format: Some("template".into()),
+                    template: Some("{flag} {value}".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let args = build_command_args(
+            &recipe,
+            &json!({
+                "target": "host",
+                "ports": "80, 443",
+                "verbose": true,
+                "label": "hello world",
+                "additional_args": "--extra 'two words'"
+            }),
+        )
+        .expect("args");
+        assert_eq!(
+            args,
+            vec![
+                "--fixed",
+                "host",
+                "-p=80,443",
+                "-v",
+                "--label",
+                "hello",
+                "world",
+                "--extra",
+                "two words"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_recipe_and_honors_allowed_exit_codes() {
+        let recipe = ToolRecipe {
+            name: "exit-three".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), "printf 'ok'; exit 3".into()],
+            enabled: true,
+            allowed_exit_codes: vec![3],
+            ..Default::default()
+        };
+        let executor = RecipeExecutor::new(vec![recipe], "full", None);
+        let result = executor
+            .execute(call("exit-three", json!({})), context(CancellationToken::new()))
+            .await
+            .expect("execute");
+        assert!(!result.is_error);
+        assert_eq!(result.content, "ok");
+        assert_eq!(result.structured.expect("structured")["exit_code"], 3);
+    }
+
+    #[tokio::test]
+    async fn cancels_running_recipe() {
+        let recipe = ToolRecipe {
+            name: "sleep".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), "sleep 30".into()],
+            enabled: true,
+            ..Default::default()
+        };
+        let executor = RecipeExecutor::new(vec![recipe], "full", None);
+        let cancel = CancellationToken::new();
+        let (sender, receiver) = oneshot::channel();
+        let task = tokio::spawn({
+            let executor = executor.clone();
+            let cancel = cancel.clone();
+            async move {
+                let result = executor
+                    .execute(call("sleep", json!({})), context(cancel))
+                    .await
+                    .expect("execute");
+                let _ = sender.send(result);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let result = receiver.await.expect("result");
+        task.await.expect("task");
+        assert!(result.is_error);
+        assert!(result.content.contains("cancelled"));
+    }
+}

@@ -264,7 +264,7 @@ After execution:
 
 - `previous.output` becomes this node’s response text  
 - If **Output variable name** is set, the value is also stored in `outputs[variable_name]`
-- The native DAG invokes Pi for Agent nodes and persists node state in Go checkpoints
+- The Rust workflow runner invokes the Agent Runtime for Agent nodes and persists node state and Run events in the Rust server
 
 ### 5.3 Tool
 
@@ -575,11 +575,10 @@ On save, the system checks:
 
 | Module | Path |
 |--------|------|
-| Execution engine | `internal/workflow/runner.go` |
-| Native DAG / checkpoint / HITL | `internal/workflow/native_runtime.go` |
-| Graph validation | `internal/workflow/validation.go` |
-| Expressions / JSONPath / joins | `internal/workflow/expression.go`, `jsonpath.go`, `join.go` |
-| Dry-run / replay data | `internal/workflow/dry_run.go`, `internal/handler/workflow_run.go` |
+| Workflow persistence, validation and HTTP API | `rust/crates/csai-server/src/workflows.rs`, `workflow_packages.rs` |
+| Agent step execution | `rust/crates/agent-runtime/src/workflow.rs` |
+| Runtime orchestration | `rust/crates/agent-runtime/src/runtime.rs` |
+| Run persistence and replay data | `rust/crates/csai-server/src/runtime.rs`, `db.rs` |
 | Canvas UI | `web/frontend/src/pages/workflows/` |
-| Workflow API | `internal/handler/workflow.go` |
-| Role binding | `internal/config/config.go` (`workflow_id` field) |
+| Workflow API | `rust/crates/csai-server/src/server.rs` |
+| Role binding | `rust/crates/csai-server/src/config.rs` (`workflow_id` field) |

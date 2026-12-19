@@ -8,6 +8,7 @@ members = [
     "crates/agent-runtime",
     "crates/agent-host",
     "crates/agent-builtin-tools",
+    "crates/agent-tool-recipes",
     "crates/csai-server",
 ]
 

@@ -263,10 +263,7 @@ SSRF 如何验证云元数据访问？
 
 ## 源码锚点
 
-- 知识管理：`internal/knowledge/manager.go`
-- 索引流水线：`internal/knowledge/index_pipeline.go`
-- 原生分块：`internal/knowledge/splitter.go`
-- 检索器：`internal/knowledge/retriever.go`
-- 原生检索链：`internal/knowledge/retrieve_chain.go`
-- rerank：`internal/knowledge/rerank_http.go`
-- MCP 工具：`internal/knowledge/tool.go`
+- 知识索引与检索：`rust/crates/csai-server/src/knowledge.rs`
+- 持久化：`rust/crates/csai-server/src/db.rs`
+- HTTP 路由：`rust/crates/csai-server/src/server.rs`
+- Runtime 工具：`rust/crates/csai-server/src/runtime_tools.rs`

@@ -2,7 +2,7 @@
 
 [English](../en-US/architecture.md)
 
-CyberStrikeAI 是一个以 Web 管理面为入口、以 Rust 原生 Agent Runtime 和工具链为执行核心的安全测试编排平台。`run.sh` 与 Docker 镜像默认启动 Rust 服务 `csai-server`；旧 Go + Pi 实现仅作为 `--engine go` 的兼容路径和迁移回滚参考保留。
+CyberStrikeAI 是一个以 Web 管理面为入口、以 Rust 原生 Agent Runtime 和工具链为执行核心的安全测试编排平台。`run.sh`、`upgrade.sh` 与 Docker 镜像统一使用 Rust 服务 `csai-server`。
 
 ## 总览
 
@@ -31,6 +31,7 @@ flowchart LR
 - `agent-session`：内存与 JSONL 会话存储。
 - `agent-runtime`：状态机、工具循环、取消、steering、压缩、虚拟工具、子代理和顺序 Workflow。
 - `agent-builtin-tools`：受工作区约束的文件读写、目录枚举、检索及可选 Shell/HTTP 工具。
+- `agent-tool-recipes`：加载 `tools/*.yaml` 本地安全工具配方并直接执行。
 - `agent-host`：独立 stdio JSONL 与 HTTP 宿主适配层。
 - `csai-server`：认证与 RBAC、业务 API、C2、WebShell、机器人、Plugin Hub、证据、备份、更新和静态前端托管。
 
@@ -38,7 +39,7 @@ flowchart LR
 
 ## Agent Runtime
 
-默认 Rust Runtime 直接持有内置工具、Provider、HITL、会话与执行回执，不依赖 Go 回调：
+默认 Rust Runtime 直接持有内置工具、YAML 配方、Provider、HITL、会话与执行回执：
 
 - `RunRequest` 生成 `RunHandle`，通过事件流输出文本增量、工具调用、工具结果、审批、压缩与终止状态。
 - `RunControl` 支持 `cancel`、`steer`、`approve` 与 `deny`；审批可设置超时。
@@ -47,6 +48,7 @@ flowchart LR
 - 同一 `conversation_id` 串行执行，不同会话可并行。
 - 上下文压缩与完整会话记录分离；完整 transcript 仍写入会话存储。
 - `tool_search`、`codemode`、`SubagentTool` 与顺序 `Workflow` 由 Runtime 原生实现。
+- 异步 Run 状态写入 `agent_async_runs`，事件写入 `agent_run_events`，支持幂等键与重启后回放。
 
 ## 业务与产品能力
 
@@ -61,10 +63,6 @@ flowchart LR
 - `evidence.rs`：HTTP 证据加密存储、重发、导入、权限分页、漏洞绑定与复盘时间线。
 - `backup.rs`：Argon2id + AES-256-GCM 加密备份导出和中文校验。
 - `system_update.rs` / `tls.rs`：自更新、回滚、TLS 与同端口 HTTP 重定向。
-
-## 旧 Go + Pi 兼容路径
-
-只有在显式执行 `run.sh --engine go` 时，Go 宿主才会启动。`internal/agentruntime/Runner` 可在 Pi Worker 与 Rust `agent-host --stdio-bridge` 之间切换；配置项 `agent_runtime.engine` 仅由该旧 Go 宿主读取。Go 兼容路径继续使用同一 SQLite 和 YAML 配置，并为无法使用 Rust 服务的环境提供回滚入口。默认 Rust 服务不经过 Go 进程。
 
 ## 请求路径
 

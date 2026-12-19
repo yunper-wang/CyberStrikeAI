@@ -73,7 +73,7 @@ This helps the orchestrator continue and supports reporting.
 
 ## Source Anchors
 
-- Markdown Agent parser: `internal/agents/markdown.go`
-- Multi-agent preparation: `internal/handler/multi_agent_prepare.go`
-- Orchestration: `internal/multiagent/pi_runner.go`
-- Tool search middleware: `internal/multiagent/pi_runner.go`
+- Markdown Agent parser: `rust/crates/csai-server/src/markdown_agents.rs`
+- Agent preparation and HTTP API: `rust/crates/csai-server/src/server.rs`
+- Orchestration: `rust/crates/agent-runtime/src/runtime.rs`, `subagent.rs`
+- Tool search and virtual tools: `rust/crates/agent-runtime/src/virtual_tools.rs`

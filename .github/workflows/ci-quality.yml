@@ -16,51 +16,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check container scripts and Compose configuration
         run: |
+          bash -n run.sh
+          bash -n upgrade.sh
           bash -n docker/entrypoint.sh
           bash -n docker/healthcheck.sh
           docker compose config --quiet
-
-  go-quality:
-    name: Go format, vet & full tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.19.0'
-          cache: npm
-          cache-dependency-path: runtime/pi/package-lock.json
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Verify gofmt formatting
-        run: |
-          unformatted="$(git ls-files '*.go' | xargs gofmt -l)"
-          if [ -n "$unformatted" ]; then
-            echo "The following Go files are not formatted with gofmt:" >&2
-            echo "$unformatted" >&2
-            exit 1
-          fi
-      - name: Run go vet
-        run: go vet ./...
-      - name: Prepare Pi runtime worker bundle
-        run: bash scripts/build-pi-runtime.sh
-      - name: Run full Go test suite
-        run: go test ./...
-
-  dependency-security:
-    name: Go vulnerability audit
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Check reachable Go vulnerabilities (govulncheck)
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   npm-security:
     name: npm audit (${{ matrix.directory }})
@@ -69,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        directory: [web/frontend, runtime/pi]
+        directory: [web/frontend]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -64,9 +64,8 @@ Project closeout should include cleanup of uploads, WebShell connections, C2 pay
 
 ## Source Anchors
 
-- Sessions: `internal/security/auth_manager.go`
-- Auth middleware: `internal/security/auth_middleware.go`
-- Rate limiting: `internal/security/ratelimit.go`
-- Shell execution: `internal/security/executor.go`
-- HITL execution: `internal/handler/hitl_execution.go`
-- Audit service: `internal/audit/service.go`
+- Sessions and authentication: `rust/crates/csai-server/src/auth.rs`
+- RBAC and rate limits: `rust/crates/csai-server/src/rbac.rs`, `server.rs`
+- Tool execution: `rust/crates/agent-tools`, `rust/crates/agent-runtime`
+- HITL: `rust/crates/csai-server/src/hitl.rs`
+- Audit: `rust/crates/csai-server/src/operations.rs`, `db.rs`

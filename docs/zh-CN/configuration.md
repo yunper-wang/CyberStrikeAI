@@ -71,7 +71,7 @@ ai:
 | `ai.default_channel` | 默认通道 ID。新对话、机器人、批量任务和未显式选择通道的请求使用它。 |
 | `ai.channels.<id>` | 通道配置。ID 会归一化为小写、数字和短横线，例如 `Qwen_Max` 会变成 `qwen-max`。 |
 | `name` | Web UI 展示名。留空时使用通道 ID。 |
-| `provider` | `openai_compatible` 或 `claude`。`openai_compatible` 会在运行时映射为 `openai`；`claude` 使用 Pi 原生 Anthropic Messages API。 |
+| `provider` | `openai_compatible` 或 `claude`。`openai_compatible` 会在运行时映射为 `openai`；`claude` 使用 Rust 原生 Anthropic Messages API Provider。 |
 | `base_url/api_key/model` | 必填。Base URL 通常需要包含版本路径，如 OpenAI/兼容网关的 `/v1`。 |
 | `max_total_tokens` | 上下文压缩、攻击链构建、多代理摘要等共用的总预算。 |
 | `max_completion_tokens` | 单次模型输出上限；未填时使用默认值。 |
@@ -166,7 +166,7 @@ multi_agent:
 
 支持模式：
 
-- `single`：Pi 单代理。
+- `single`：Rust Runtime 单代理。
 - `deep`：DeepAgent 风格多代理。
 - `plan_execute`：规划、执行、重规划。
 - `supervisor`：主管代理转交子代理。
@@ -305,7 +305,7 @@ project:
 
 ## 配置应用机制
 
-配置不是所有字段都同等“热更新”。`/api/config/apply` 会做一组协调动作：更新模型配置、工具描述模式、重新注册部分 MCP 工具、初始化或更新知识库、重启机器人连接、按配置启停 C2。这个逻辑在 `internal/handler/config.go` 中由 `ConfigHandler` 协调。
+配置不是所有字段都同等“热更新”。`/api/config/apply` 会做一组协调动作：更新模型配置、工具描述模式、重新注册部分 MCP 工具、初始化或更新知识库、重启机器人连接、按配置启停 C2。该流程由 Rust 服务端在 `rust/crates/csai-server/src/server.rs` 中协调。
 
 实务判断：
 
@@ -370,8 +370,6 @@ curl -k https://127.0.0.1:8080/api/auth/validate \
 
 ## 源码锚点
 
-- 配置结构：`internal/config/config.go`
-- 环境变量展开：`internal/config/envexpand.go`
-- Web 配置接口：`internal/handler/config.go`
-- 路由注册：`internal/app/app.go`
-- C2 配置协调：`internal/app/c2_lifecycle.go`
+- 配置结构与环境变量展开：`rust/crates/csai-server/src/config.rs`
+- Web 配置接口与路由注册：`rust/crates/csai-server/src/server.rs`
+- C2 运行协调：`rust/crates/csai-server/src/c2.rs`

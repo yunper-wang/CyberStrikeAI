@@ -182,8 +182,7 @@ cloud_list_public_buckets
 
 ## 源码锚点
 
-- 外部 MCP Manager：`internal/mcp/external_manager.go`
-- 连接恢复：`internal/mcp/connection_recovery.go`
-- MCP 工具适配：`internal/agentruntime/mcp_tools.go`
-- 外部 MCP Handler：`internal/handler/external_mcp.go`
-- 工具调用通知：`internal/agentruntime/tool_invoke_notify.go`
+- 外部 MCP Manager 与连接恢复：`rust/crates/csai-server/src/external_mcp.rs`
+- 工具适配与执行：`rust/crates/csai-server/src/runtime_tools.rs`
+- HTTP Handler：`rust/crates/csai-server/src/server.rs`
+- 持久化：`rust/crates/csai-server/src/db.rs`

@@ -6,13 +6,19 @@ on:
     paths:
       - 'rust/**'
       - 'run.sh'
+      - 'upgrade.sh'
       - 'Dockerfile'
+      - 'docker/**'
+      - 'docker-compose.yml'
       - '.github/workflows/rust.yml'
   pull_request:
     paths:
       - 'rust/**'
       - 'run.sh'
+      - 'upgrade.sh'
       - 'Dockerfile'
+      - 'docker/**'
+      - 'docker-compose.yml'
       - '.github/workflows/rust.yml'
 
 permissions:
@@ -32,7 +38,7 @@ jobs:
         with:
           workspaces: rust -> target
       - name: Validate shell launcher
-        run: bash -n run.sh
+        run: bash -n run.sh upgrade.sh
       - name: Run workspace tests
         working-directory: rust
         run: cargo test --workspace --locked

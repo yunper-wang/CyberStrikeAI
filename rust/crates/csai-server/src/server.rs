@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -23,7 +23,7 @@ use crate::auth::{AuthError, AuthService, Session, hash_password};
 use crate::assets::{Asset, AssetBulkPatch, AssetFilter};
 use crate::batch::{BatchQueueFilter, NewBatchQueue};
 use crate::config::AppConfig;
-use crate::db::{Conversation, Database, DatabaseError};
+use crate::db::{AgentRunRecord, Conversation, Database, DatabaseError};
 use crate::hitl::{
     HitlConversationConfig, HitlFilter, normalize_default_mode, normalize_mode, normalize_reviewer,
 };
@@ -31,6 +31,7 @@ use crate::operations::AuditFilter;
 use crate::projects::{ProjectFactUpdate, ProjectUpdate};
 use crate::runtime::{
     ChatRequest, ChatResponse, RunCompletion, RuntimeService, RuntimeServiceError,
+    StartChatOutcome,
 };
 use crate::rbac::permission_catalog;
 use crate::vulnerabilities::{
@@ -210,6 +211,8 @@ impl From<RuntimeServiceError> for ApiError {
         match error {
             RuntimeServiceError::EmptyMessage => Self::BadRequest(error.to_string()),
             RuntimeServiceError::UnknownChannel(_) => Self::BadRequest(error.to_string()),
+            RuntimeServiceError::InvalidIdempotencyKey => Self::BadRequest(error.to_string()),
+            RuntimeServiceError::IdempotencyConflict => Self::Conflict(error.to_string()),
             RuntimeServiceError::Database(DatabaseError::Invalid(message)) => {
                 Self::BadRequest(message)
             }
@@ -4672,10 +4675,16 @@ async fn runtime_run_status(
     Path(run_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "chat:read")?;
-    let entry = state
-        .runtime
-        .run(&run_id)
-        .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+    let Some(entry) = state.runtime.run(&run_id) else {
+        let record = state
+            .db
+            .get_agent_run(&run_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+        ensure_conversation_access(&state, &authenticated.0, &record.conversation_id).await?;
+        let events = state.db.list_agent_run_events(&run_id).await?;
+        return Ok(Json(persisted_run_response(&record, events)));
+    };
     ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
     let events = entry.history();
     let mut response = json!({
@@ -4700,6 +4709,60 @@ async fn runtime_run_status(
         }
     }
     Ok(Json(response))
+}
+
+fn persisted_run_response(record: &AgentRunRecord, events: Vec<Value>) -> Value {
+    let mut response = json!({
+        "runId": record.run_id,
+        "conversationId": record.conversation_id,
+        "status": record.status,
+        "events": events,
+    });
+    match record.status.as_str() {
+        "completed" | "cancelled" => {
+            if let Some(completed) = record.result.get("response") {
+                response["response"] = completed.clone();
+            }
+        }
+        "failed" | "timeout" | "interrupted" => {
+            let error = record
+                .result
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("run did not complete");
+            response["error"] = json!(error);
+        }
+        _ => {}
+    }
+    response
+}
+
+fn persisted_terminal_event(record: &AgentRunRecord) -> Value {
+    match record.status.as_str() {
+        "completed" | "cancelled" => json!({
+            "type": "completed",
+            "run_id": record.run_id,
+            "response": record.result.get("response").cloned().unwrap_or(Value::Null),
+        }),
+        "timeout" => json!({
+            "type": "timed_out",
+            "run_id": record.run_id,
+        }),
+        "failed" | "interrupted" => json!({
+            "type": "failed",
+            "run_id": record.run_id,
+            "error": record
+                .result
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("run did not complete"),
+        }),
+        _ => json!({
+            "type": "failed",
+            "run_id": record.run_id,
+            "error": "run is not active in this server",
+        }),
+    }
 }
 
 async fn set_conversation_pinned(
@@ -5036,6 +5099,7 @@ async fn runtime_tools(
 async fn start_runtime_run(
     State(state): State<AppState>,
     authenticated: Authenticated,
+    headers: HeaderMap,
     Json(payload): Json<ChatRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     require(&authenticated.0, "agent:execute")?;
@@ -5045,18 +5109,45 @@ async fn start_runtime_run(
     {
         ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
     }
-    let started = state
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|_| ApiError::BadRequest("Idempotency-Key must be valid UTF-8".into()))
+        })
+        .transpose()?;
+    match state
         .runtime
-        .start_chat(&authenticated.0.user.id, payload)
-        .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "runId": started.run_id,
-            "conversationId": started.conversation_id,
-            "userMessage": started.user_message,
-        })),
-    ))
+        .start_chat_idempotent(
+            &authenticated.0.user.id,
+            payload,
+            idempotency_key.as_deref(),
+        )
+        .await?
+    {
+        StartChatOutcome::Started(started) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "runId": started.run_id,
+                "conversationId": started.conversation_id,
+                "userMessage": started.user_message,
+                "status": "running",
+                "statusUrl": format!("/api/agent/runs/{}", started.run_id),
+            })),
+        )),
+        StartChatOutcome::Existing(record) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "runId": record.run_id,
+                "conversationId": record.conversation_id,
+                "assistantMessageId": record.assistant_message_id,
+                "status": record.status,
+                "statusUrl": format!("/api/agent/runs/{}", record.run_id),
+            })),
+        )),
+    }
 }
 
 async fn runtime_run_events(
@@ -5065,10 +5156,44 @@ async fn runtime_run_events(
     Path(run_id): Path<String>,
 ) -> Result<Response, ApiError> {
     require(&authenticated.0, "chat:read")?;
-    let entry = state
-        .runtime
-        .run(&run_id)
-        .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+    let Some(entry) = state.runtime.run(&run_id) else {
+        let record = state
+            .db
+            .get_agent_run(&run_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+        ensure_conversation_access(&state, &authenticated.0, &record.conversation_id).await?;
+        let events = state.db.list_agent_run_events(&run_id).await?;
+        let (sender, receiver) =
+            tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(128);
+        tokio::spawn(async move {
+            for event in events {
+                let line = json!({
+                    "type": "event",
+                    "run_id": run_id,
+                    "event": event,
+                });
+                if sender
+                    .send(Ok(format!("{line}\n").into_bytes()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let terminal = persisted_terminal_event(&record);
+            let _ = sender
+                .send(Ok(format!("{terminal}\n").into_bytes()))
+                .await;
+        });
+        let stream = ReceiverStream::new(receiver);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/x-ndjson")
+            .header("cache-control", "no-cache")
+            .body(Body::from_stream(stream))
+            .map_err(|error| ApiError::Internal(error.to_string()));
+    };
     ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
     let mut revision_receiver = entry.revision_receiver();
     let (sender, receiver) =
@@ -5138,10 +5263,13 @@ async fn runtime_run_control(
     Json(payload): Json<RunControlRequest>,
 ) -> Result<StatusCode, ApiError> {
     require(&authenticated.0, "agent:execute")?;
-    let entry = state
-        .runtime
-        .run(&run_id)
-        .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+    let Some(entry) = state.runtime.run(&run_id) else {
+        if let Some(record) = state.db.get_agent_run(&run_id).await? {
+            ensure_conversation_access(&state, &authenticated.0, &record.conversation_id).await?;
+            return Err(ApiError::Conflict("run is no longer active".into()));
+        }
+        return Err(ApiError::NotFound("run not found".into()));
+    };
     ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
     let accepted = match payload.action.as_str() {
         "cancel" => entry.cancel(),

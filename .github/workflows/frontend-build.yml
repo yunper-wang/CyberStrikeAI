@@ -2,9 +2,9 @@ name: Frontend build
 
 on:
   push:
-    paths: ['web/frontend/**', 'web/static/app/**', 'web/static/i18n/**', 'internal/app/app.go', 'internal/app/spa_test.go', '.github/workflows/frontend-build.yml']
+    paths: ['web/frontend/**', 'web/static/app/**', 'web/static/i18n/**', '.github/workflows/frontend-build.yml']
   pull_request:
-    paths: ['web/frontend/**', 'web/static/app/**', 'web/static/i18n/**', 'internal/app/app.go', 'internal/app/spa_test.go', '.github/workflows/frontend-build.yml']
+    paths: ['web/frontend/**', 'web/static/app/**', 'web/static/i18n/**', '.github/workflows/frontend-build.yml']
 
 permissions:
   contents: read
@@ -17,9 +17,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
       - name: Build React + Semi Design bundle
         run: |
           npm ci --prefix web/frontend
@@ -31,8 +28,11 @@ jobs:
             git status --porcelain web/static/app >&2
             exit 1
           fi
-      - name: SPA entry and build artifacts
-        run: go test ./internal/app -run TestSPA -count=1
+      - name: Verify SPA entry and build artifacts
+        run: |
+          test -f web/static/app/index.html
+          test -f web/static/i18n/en-US.json
+          test -f web/static/i18n/zh-CN.json
       - run: node --test web/frontend/tests/*.test.mjs
       - name: Install Chromium for isolated UI tests
         working-directory: web/frontend

@@ -2,7 +2,7 @@
 
 [中文](../zh-CN/architecture.md)
 
-CyberStrikeAI is a web workbench backed by a Rust-native Agent Runtime and toolchain. `run.sh` and the Docker image start the Rust `csai-server` by default; the legacy Go + Pi implementation remains available through `--engine go` for compatibility and rollback.
+CyberStrikeAI is a web workbench backed by a Rust-native Agent Runtime and toolchain. `run.sh`, `upgrade.sh`, and the Docker image all use the Rust `csai-server`.
 
 ## Overview
 
@@ -31,6 +31,7 @@ The entry point is `rust/crates/csai-server/src/main.rs`; routing and shared sta
 - `agent-session`: in-memory and JSONL session stores.
 - `agent-runtime`: state machine, tool loop, cancellation, steering, compaction, virtual tools, subagents, and sequential workflows.
 - `agent-builtin-tools`: workspace-bounded file, directory, search, optional shell, and HTTP tools.
+- `agent-tool-recipes`: loads and directly executes local security tool recipes from `tools/*.yaml`.
 - `agent-host`: standalone stdio JSONL and HTTP host adapters.
 - `csai-server`: authentication, RBAC, business APIs, C2, WebShell, robots, Plugin Hub, evidence, backup, updates, and static frontend hosting.
 
@@ -38,7 +39,7 @@ Frontend source lives in `web/frontend/` and is built into `web/static/app/`. `c
 
 ## Agent Runtime
 
-The default Rust runtime owns built-in tools, providers, HITL, sessions, and execution receipts without Go callbacks:
+The Rust runtime directly owns built-in tools, YAML recipes, providers, HITL, sessions, and execution receipts:
 
 - `RunRequest` returns a `RunHandle` whose event stream carries text deltas, tool calls/results, approvals, compaction, and terminal states.
 - `RunControl` supports `cancel`, `steer`, `approve`, and `deny`; approvals can time out.
@@ -47,6 +48,7 @@ The default Rust runtime owns built-in tools, providers, HITL, sessions, and exe
 - The same `conversation_id` runs serially while different conversations can run concurrently.
 - Context compaction is separate from the complete transcript, which remains in the session store.
 - `tool_search`, `codemode`, `SubagentTool`, and sequential `Workflow` are native runtime features.
+- Async Run state is stored in `agent_async_runs` and events in `agent_run_events`, with idempotency and replay after restart.
 
 ## Product modules
 
@@ -61,10 +63,6 @@ The default Rust runtime owns built-in tools, providers, HITL, sessions, and exe
 - `evidence.rs`: encrypted HTTP evidence, replay, import, scoped pagination, vulnerability binding, and review timelines.
 - `backup.rs`: Argon2id + AES-256-GCM encrypted export and validation.
 - `system_update.rs` / `tls.rs`: self-update, rollback, TLS, and same-port HTTP redirects.
-
-## Legacy Go + Pi path
-
-The Go host starts only with `run.sh --engine go`. Its `internal/agentruntime/Runner` can select the Pi worker or the Rust `agent-host --stdio-bridge`; `agent_runtime.engine` is read only by this legacy host. It uses the same SQLite and YAML configuration as a compatibility and rollback path. The default Rust service does not run a Go process.
 
 ## Request path
 

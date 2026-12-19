@@ -21,7 +21,7 @@ ARG SLIM_BASE_IMAGE=debian:bookworm-slim
 ARG KALI_BASE_IMAGE=kalilinux/kali-rolling
 
 # ------------------------------------------------------------------------------
-# Stage 1: Node.js 22 runtime provider (>= 22.19 required by Pi 1.10.0)
+# Stage 1: Node.js 22 frontend build toolchain
 # ------------------------------------------------------------------------------
 FROM ${NODE_IMAGE} AS node-runtime
 
@@ -62,7 +62,6 @@ ARG VCS_REF=""
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Shanghai \
-    GIN_MODE=release \
     CYBERSTRIKE_CONTAINER=docker \
     CYBERSTRIKE_BUILD_REVISION=${VCS_REF} \
     CYBERSTRIKE_ROOT=/app \
@@ -142,7 +141,6 @@ ARG VCS_REF=""
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Shanghai \
-    GIN_MODE=release \
     CYBERSTRIKE_CONTAINER=docker \
     CYBERSTRIKE_BUILD_REVISION=${VCS_REF} \
     CYBERSTRIKE_ROOT=/app \

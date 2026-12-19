@@ -394,13 +394,12 @@ curl -k https://127.0.0.1:8080/api/agent \
 
 ## 源码锚点
 
-- 路由：`internal/app/app.go`
-- 认证：`internal/security/auth_middleware.go`
-- OpenAPI：`internal/handler/openapi.go`
-- 单代理：`internal/handler/single_agent.go`
-- 多代理：`internal/handler/multi_agent.go`
-- 资产接口：`internal/handler/asset.go`
-- 资产存储与去重：`internal/database/asset.go`
+- 路由：`rust/crates/csai-server/src/server.rs`
+- 认证与 RBAC：`rust/crates/csai-server/src/auth.rs`、`rbac.rs`
+- OpenAPI：`rust/crates/csai-server/src/openapi.rs`
+- Agent 接口：`rust/crates/csai-server/src/runtime.rs`、`server.rs`
+- 资产接口：`rust/crates/csai-server/src/assets.rs`
+- 资产存储与去重：`rust/crates/csai-server/src/db.rs`、`projects.rs`
 
 ## 删除与空列表响应约定
 

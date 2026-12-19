@@ -255,13 +255,12 @@ curl -k https://127.0.0.1:8080/api/agent \
 
 ## Source Anchors
 
-- Routes: `internal/app/app.go`
-- Auth middleware: `internal/security/auth_middleware.go`
-- OpenAPI: `internal/handler/openapi.go`
-- Single-agent: `internal/handler/single_agent.go`
-- Multi-agent: `internal/handler/multi_agent.go`
-- Asset endpoints: `internal/handler/asset.go`
-- Asset storage and deduplication: `internal/database/asset.go`
+- Routes: `rust/crates/csai-server/src/server.rs`
+- Auth and RBAC: `rust/crates/csai-server/src/auth.rs`, `rbac.rs`
+- OpenAPI: `rust/crates/csai-server/src/openapi.rs`
+- Agent endpoints: `rust/crates/csai-server/src/runtime.rs`, `server.rs`
+- Asset endpoints: `rust/crates/csai-server/src/assets.rs`
+- Asset storage and deduplication: `rust/crates/csai-server/src/db.rs`, `projects.rs`
 
 ## Missing deletes and empty lists
 

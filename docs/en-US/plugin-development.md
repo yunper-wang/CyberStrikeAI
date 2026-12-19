@@ -115,6 +115,6 @@ Plugins should not bypass platform controls:
   - Auth: `lib/auth-session.js`, `lib/api.js`, `lib/storage.js`
   - UI: `panel/panel.js`
   - Capture: `devtools.js`, `background/service-worker.js`
-- OpenAPI: `internal/handler/openapi.go`
-- External MCP: `internal/handler/external_mcp.go`
+- OpenAPI: `rust/crates/csai-server/src/openapi.rs`
+- External MCP: `rust/crates/csai-server/src/external_mcp.rs`, `server.rs`
 - Web auth reference: `web/frontend/src/lib/auth.jsx`

@@ -2,77 +2,86 @@
 
 [中文](../zh-CN/testing.md)
 
-Testing CyberStrikeAI means more than running Go tests. Agent, MCP, HITL, C2, WebShell, and frontend streaming all have different failure modes.
+Automated testing centers on the Rust workspace; frontend and container configuration are verified separately.
 
-## Commands
-
-```bash
-go test ./internal/...
-go test ./cmd/...
-go build -o cyberstrike-ai ./cmd/server
-```
-
-Run focused packages when working locally:
+## Required checks
 
 ```bash
-go test ./internal/multiagent
-go test ./internal/handler
-go test ./internal/security
+cd rust
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cd ..
+bash -n run.sh upgrade.sh
+docker compose config --quiet
 ```
 
-## Test Pyramid
+For one crate:
 
-| Layer | Goal | Example |
-| --- | --- | --- |
-| Unit | pure logic | expressions, chunking, sanitization |
-| Handler | HTTP behavior | validation, auth, status codes |
-| Integration | module cooperation | external MCP, KB indexing, HITL |
-| Smoke | user path | login, chat, tools, settings |
-| Authorized lab | high-risk features | C2, WebShell, terminal |
+```bash
+cargo test --locked -p csai-server
+cargo test --locked -p agent-runtime
+cargo test --locked -p agent-tool-recipes
+```
 
-Do not use end-to-end manual testing as a substitute for unit tests, or unit tests as a substitute for high-risk lab validation.
+## Layers
 
-## Regression Focus
+- `agent-core`: messages, Run types, and serialization.
+- `agent-provider`: SSE parsing, tool-call assembly, images, retries, and failover.
+- `agent-tools`: registry, approval policy, schema validation, receipts, and recovery.
+- `agent-runtime`: tool loop, cancellation, steering, compaction, virtual tools, subagents, and workflows.
+- `agent-tool-recipes`: repository recipe loading, argument construction, timeout, cancellation, and exit codes.
+- `agent-host`: stdio and HTTP lifecycle.
+- `csai-server`: real SQLite, routes, authentication, RBAC, product APIs, and restart recovery.
 
-Expand testing when changing:
+Service-level integration coverage lives in `rust/crates/csai-server/tests/server_api.rs`.
 
-- `internal/handler/config.go`: model, KB, MCP, C2, robot apply paths;
-- `internal/multiagent/`: streaming, tool calls, summarization, retry, HITL;
-- `internal/security/`: auth, shell, timeout, no-output;
-- `internal/database/`: old data compatibility;
-- `web/frontend/src/pages/chat/`: chat, process details, attack chain, groups.
+## High-risk regression
 
-## Test Data
+Changes in these areas must cover authorization, failures, and recovery:
 
-Avoid real customer data. Prepare:
+- HITL approval, denial, timeout, cancellation, and idempotency.
+- Schema rejection, non-zero exits, timeouts, truncation, receipt recovery, and no replay.
+- Run idempotency conflicts, restart to `interrupted`, and event replay.
+- C2 authentication, identity binding, encrypted payloads, task/file flow, and graceful stop.
+- WebShell encoding, execution, file operations, and resource authorization.
+- Robot signature checks, replay windows, AES, and permission isolation.
+- Plugin Hub path safety, persistent Embed sessions, proxy auth, and operation idempotency.
+- Backup encryption, manifest verification, path rejection, SQLite consistency, and restore checks.
 
-- small Markdown KB sample;
-- fake local MCP server;
-- controlled local HTTP target;
-- harmless WebShell simulator;
-- temporary SQLite DB.
+## Frontend
 
-## Failure Cases
+```bash
+npm ci --prefix web/frontend
+npm run --prefix web/frontend build
+node --test web/frontend/tests/*.test.mjs
+npm run --prefix web/frontend test:ui -- --reporter=line
+```
 
-Cover:
+Install Chromium before browser tests:
 
-- model API 401/429/500;
-- MCP startup failure;
-- tool timeout;
-- HITL rejection;
-- interrupted KB indexing;
-- unwritable database;
-- WebShell non-200 response;
-- C2 disabled endpoint access.
+```bash
+cd web/frontend
+npx playwright install chromium
+```
 
-## Source Anchors
+## Containers
 
-Existing tests live across:
+```bash
+bash -n docker/entrypoint.sh
+bash -n docker/healthcheck.sh
+docker compose config --quiet
+docker compose build
+```
 
-- `internal/handler/*_test.go`
-- `internal/multiagent/*_test.go`
-- `internal/workflow/*_test.go`
-- `internal/knowledge/*_test.go`
-- `internal/security/*_test.go`
-- `internal/mcp/*_test.go`
-- `internal/c2/*_test.go`
+Container changes also require checking health, config initialization, volume permissions, and graceful shutdown.
+
+## Data and artifacts
+
+- Use temporary directories and temporary SQLite databases; never mutate real `data/`.
+- Do not commit databases, uploads, logs, or API keys.
+- Remove `rust/target/debug` after tests; never commit debug build artifacts.
+- Release builds use `--release --locked` and the committed lockfile.
+
+## Failure isolation
+
+Run the narrowest failing test first, inspect input, migrations, and async timing, then expand to crate and workspace tests. Do not hide resource leaks, deadlocks, or state-machine bugs by ignoring tests or increasing timeouts.

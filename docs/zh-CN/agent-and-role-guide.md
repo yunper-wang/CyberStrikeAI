@@ -190,8 +190,7 @@ max_iterations: 300
 
 ## 源码锚点
 
-- Markdown Agent 解析：`internal/agents/markdown.go`
-- 多代理准备：`internal/handler/multi_agent_prepare.go`
-- 编排实现：`internal/multiagent/pi_runner.go`
-- 工具搜索中间件：`internal/multiagent/pi_runner.go`
-- 子代理上下文：`internal/multiagent/sub_agent_context_test.go`
+- Markdown Agent 解析：`rust/crates/csai-server/src/markdown_agents.rs`
+- Agent 准备与 HTTP API：`rust/crates/csai-server/src/server.rs`
+- 编排实现：`rust/crates/agent-runtime/src/runtime.rs`、`subagent.rs`
+- 工具搜索与虚拟工具：`rust/crates/agent-runtime/src/virtual_tools.rs`

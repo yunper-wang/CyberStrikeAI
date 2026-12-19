@@ -70,7 +70,7 @@ ai:
 | `ai.default_channel` | Default channel ID for new conversations and requests without an explicit channel. |
 | `ai.channels.<id>` | Channel config. IDs are normalized to lowercase letters, digits, and hyphens. |
 | `name` | Display name in the Web UI; falls back to the ID. |
-| `provider` | `openai_compatible` or `claude`. OpenAI-compatible channels map to runtime `openai`; Claude channels use Pi's native Anthropic Messages API component. |
+| `provider` | `openai_compatible` or `claude`. OpenAI-compatible channels map to runtime `openai`; Claude channels use the Rust native Anthropic Messages API provider. |
 | `base_url/api_key/model` | Required. Base URL usually includes a version path such as `/v1`. |
 | `max_total_tokens` | Shared context budget for compression, attack-chain generation, multi-agent summaries, and similar paths. |
 | `max_completion_tokens` | Per-response output cap; default is used when empty. |
@@ -198,11 +198,10 @@ After changing, validate the specific subsystem rather than trusting the save me
 
 ## Source Anchors
 
-- Config structs: `internal/config/config.go`
-- Env expansion: `internal/config/envexpand.go`
-- Config API and apply: `internal/handler/config.go`
-- Route registration: `internal/app/app.go`
-- C2 reconciliation: `internal/app/c2_lifecycle.go`
+- Config structs and environment expansion: `rust/crates/csai-server/src/config.rs`
+- Config API and apply: `rust/crates/csai-server/src/server.rs`
+- Route registration: `rust/crates/csai-server/src/server.rs`
+- C2 runtime reconciliation: `rust/crates/csai-server/src/c2.rs`
 
 ## Diagnostic logs
 

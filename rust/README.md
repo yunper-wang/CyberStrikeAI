@@ -1,6 +1,6 @@
 # CyberStrikeAI Rust Runtime 与后端迁移
 
-这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，已覆盖 Go 主路由表以及独立的 Plugin Hub 路由，并提供 C2、WebShell、机器人、凭据加密、终端、静态前端和系统更新等产品接口。`run.sh` 与 Docker 镜像默认启动 Rust 服务；Go/Pi 实现保留为 `--engine go` 的兼容启动路径与迁移回滚参考。
+这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，提供主业务 API、Plugin Hub、C2、WebShell、机器人、凭据加密、终端、静态前端和系统更新等产品接口。`run.sh`、`upgrade.sh` 与 Docker 镜像均使用 Rust 实现，仓库不再包含 Go 或 Pi 运行路径。
 
 ## 结构
 
@@ -13,25 +13,18 @@
 | `agent-runtime` | Run 状态机、工具循环、取消、steering、压缩、虚拟工具、子代理与 Workflow |
 | `agent-host` | JSONL stdio 与 HTTP 宿主适配层 |
 | `agent-builtin-tools` | 受工作区约束的文件读写、目录枚举、正则检索，以及可选 shell / HTTP 工具 |
+| `agent-tool-recipes` | `tools/*.yaml` 本地安全工具配方加载、Schema 生成与原生进程执行 |
 | `csai-server` | 产品 HTTP 服务、SQLite 兼容数据层、认证/RBAC、会话与 Rust Runtime 执行闭环 |
 
-## Go 宿主接入
+## 外部宿主接入
 
-Go 宿主通过 `internal/agentruntime/Runner` 在 `pi` 与 `rust` 之间切换，配置项为 `agent_runtime.engine`：
-
-```yaml
-agent_runtime:
-  engine: rust
-  rust_binary: "" # 留空自动探测 rust/target/{release,debug}/agent-host 或 runtime/rust/agent-host
-```
-
-构建：
+`agent-host` 可作为独立进程或嵌入式 Rust 组件使用。独立进程支持 stdio JSONL 与 HTTP：
 
 ```sh
 bash scripts/build-rust-runtime.sh
 ```
 
-这是 Go 宿主的兼容嵌入模式：Go 侧把 `RunRequest`、模型配置、历史消息与工具定义写入 Rust `agent-host --stdio-bridge`，Rust 运行时通过 `tool_call` / `tool_result` 记录把工具执行回调给 Go。独立运行 `csai-server` 时不经过 Go，Rust 服务直接持有内置工具注册表、HITL、执行回执、沙箱边界和模型渠道配置。
+外部宿主可把 `RunRequest`、模型配置、历史消息与工具定义写入 `agent-host --stdio-bridge`，Rust 运行时通过 `tool_call` / `tool_result` 记录回传工具执行请求。独立运行 `csai-server` 时不经过外部桥接进程，Rust 服务直接持有 YAML 配方、内置工具注册表、HITL、执行回执、沙箱边界和模型渠道配置。
 
 ## 已实现
 
@@ -65,6 +58,8 @@ bash scripts/build-rust-runtime.sh
 - 认证会话持久化：登录令牌仅以 SHA-256 摘要保存到 SQLite，服务重启和系统更新后保持有效；登出、改密、禁用用户与角色变更会立即撤销
 - 系统更新闭环：Git 检查/快进、构建 Rust release、原子替换当前二进制、保留 `.previous` 回滚副本，以及源码与二进制双向回滚
 - `run_id + call_id` 生成确定性 `execution_id`
+- 本地工具配方：`agent-tool-recipes` 读取 `security.tools_dir` 下的 YAML 与 `security.tools` 内联配方，支持位置参数、flag、template、additional_args、allowed exit codes、超时、取消与输出截断；`query_execution_result` 直接查询持久化工具执行记录
+- Run 持久化：异步 Run 写入 `agent_async_runs`，每个事件按序写入 `agent_run_events`；支持 `Idempotency-Key` 重放与请求指纹冲突检测，服务重启后将未完成 Run 标记为 `interrupted`，状态与事件接口可从 SQLite 回放
 
 ## Rust 主服务
 
@@ -74,7 +69,7 @@ bash scripts/build-rust-runtime.sh
 cargo run -p csai-server -- --config config.yaml
 ```
 
-也可用 `--host`、`--port` 覆盖监听地址。`run.sh` 默认执行 release 构建并传 `--https`；`./run.sh --http` 强制明文 HTTP，`./run.sh --engine go` 才启动旧 Go 实现。首次创建空数据库时，可通过 `CSAI_ADMIN_PASSWORD` 指定初始管理员密码；未设置时会生成一次性密码并输出到 stderr。忘记密码时可执行 `./run.sh --reset-admin-password`（或 `csai-server --reset-admin-password`）。密码哈希兼容现有 bcrypt 与旧版 `sha256` 格式。
+也可用 `--host`、`--port` 覆盖监听地址。`run.sh` 执行 release 构建并默认传入 `--https`；`./run.sh --http` 强制明文 HTTP。首次创建空数据库时，可通过 `CSAI_ADMIN_PASSWORD` 指定初始管理员密码；未设置时会生成一次性密码并输出到 stderr。忘记密码时可执行 `./run.sh --reset-admin-password`（或 `csai-server --reset-admin-password`）。密码哈希兼容现有 bcrypt 与旧版 `sha256` 格式。
 
 已迁移的核心能力：
 
@@ -126,7 +121,7 @@ cargo run -p csai-server -- --config config.yaml
 - 静态前端：从 `server.static_dir` 托管现有前端资源，支持 SPA fallback、`/api-docs` 跳转和 API 404 JSON 响应
 - 健康检查：`GET /health`、`GET /healthz`
 
-Runtime 直接持有 Rust `agent-builtin-tools` 注册表，不再依赖 Go 工具回调。默认工具为 `read_file`、`write_file`、`list_files`、`grep`，全部限制在 `agent.workspace_root_dir` 内并阻止路径穿越与符号链接逃逸：
+Runtime 直接持有 Rust `agent-builtin-tools` 注册表及 `agent-tool-recipes` 配方工具。默认内置工具为 `read_file`、`write_file`、`list_files`、`grep`，全部限制在 `agent.workspace_root_dir` 内并阻止路径穿越与符号链接逃逸：
 
 ```yaml
 agent:
@@ -143,7 +138,7 @@ agent:
 
 ### 迁移状态与边界
 
-`csai-server` 已覆盖认证、RBAC、资源隔离、对话、项目/资产/漏洞、工作流、深度测评、ASM、C2、WebShell、机器人、深度测评报告接口、知识库、文件工作区、配置目录、通知、MCP、攻击链、终端、系统更新、审计监控、Plugin Hub、静态前端和原生 Agent 执行主链路。对 Go 主路由表及 Plugin Hub 路由做静态核对后，均已有对应 Rust 实现。
+`csai-server` 已覆盖认证、RBAC、资源隔离、对话、项目/资产/漏洞、工作流、深度测评、ASM、C2、WebShell、机器人、深度测评报告接口、知识库、文件工作区、配置目录、通知、MCP、攻击链、终端、系统更新、审计监控、Plugin Hub、静态前端和原生 Agent 执行主链路。Go/Pi 运行代码、启动分支与专属脚本已从仓库移除。
 
 以下能力保留明确的运行环境边界：
 
@@ -155,7 +150,7 @@ agent:
 - 机器人长连接依赖各平台外网、应用凭据与订阅配置；主动漏洞告警只会向已启用且已绑定接收方的机器人平台投递。
 - 备份接口只负责加密导出与中文校验/暂存，不在线替换数据库；恢复需停止服务后按备份清单离线执行，且不包含外部 ASM、远端 MCP、第三方插件独立数据库或容器卷、MITM CA 及网卡级自动抓包。
 
-因此，Rust 服务现在可以承担完整后端 API、Agent 主链路、Plugin Hub 与 C2 运行时；`run.sh` 默认启动 Rust 服务，Go/Pi 实现仅作为 `--engine go` 的兼容路径和迁移回滚参考保留。
+因此，Rust 服务现在是完整后端 API、Agent 主链路、Plugin Hub 与 C2 的唯一运行时实现。
 
 ## 宿主协议
 
@@ -165,7 +160,7 @@ agent:
 cargo run -p agent-host -- --stdio
 ```
 
-`--stdio-bridge` 是 Go 宿主使用的模式：模型选择、凭据和网关地址随每次 Run 传入（`AGENT_PROVIDER=auto` 按 `model.provider` 路由到 DeepSeek / OpenAI / Anthropic），所有工具调用回传给嵌入进程执行，Rust 进程不直接执行工具。
+`--stdio-bridge` 是供外部宿主嵌入的模式：模型选择、凭据和网关地址随每次 Run 传入（`AGENT_PROVIDER=auto` 按 `model.provider` 路由到 DeepSeek / OpenAI / Anthropic），所有工具调用回传给嵌入进程执行，Rust 进程不直接执行工具。
 
 stdin 接受两类记录：
 
@@ -219,8 +214,6 @@ cargo run -p agent-host -- --http 127.0.0.1:8787
 | `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` |
 
 设置 `AGENT_SESSION_DIR` 后，宿主使用 `JsonlSessionStore`；否则使用内存会话。宿主二进制默认挂载空工具注册表，嵌入方可通过 `Host::new` 注入带工具、审批策略和执行回执存储的 `AgentRuntime`。
-
-Go 的历史消息结构目前只保存文本与推理内容，不保存工具结果图片，因此跨 Run 续跑时不能从 Go 数据库恢复历史图片；同一 Run 内的图片回传不受影响。
 
 ## 验证
 

@@ -4,16 +4,14 @@
   <p><strong>描述目标或任务，驱动安全智能体调用工具并沉淀可核查的执行证据。</strong></p>
   <p><strong>中文</strong> · <a href="README.md">English</a></p>
   <p>
-    <a href="https://github.com/Sycun/CyberStrikeAI/actions/workflows/pi-runtime.yml"><img src="https://github.com/Sycun/CyberStrikeAI/actions/workflows/pi-runtime.yml/badge.svg?branch=main" alt="Pi runtime CI"></a>
-    <a href="https://github.com/Sycun/CyberStrikeAI/actions/workflows/deep-assessments.yml"><img src="https://github.com/Sycun/CyberStrikeAI/actions/workflows/deep-assessments.yml/badge.svg?branch=main" alt="Deep assessments CI"></a>
+    <a href="https://github.com/Sycun/CyberStrikeAI/actions/workflows/rust.yml"><img src="https://github.com/Sycun/CyberStrikeAI/actions/workflows/rust.yml/badge.svg?branch=main" alt="Rust quality CI"></a>
     <a href="https://github.com/Sycun/CyberStrikeAI/actions/workflows/frontend-build.yml"><img src="https://github.com/Sycun/CyberStrikeAI/actions/workflows/frontend-build.yml/badge.svg?branch=main" alt="Frontend build CI"></a>
-    <a href="https://github.com/Sycun/CyberStrikeAI/actions/workflows/self-update.yml"><img src="https://github.com/Sycun/CyberStrikeAI/actions/workflows/self-update.yml/badge.svg?branch=main" alt="Self-update CI"></a>
   </p>
 </div>
 
-CyberStrikeAI 是基于 **Rust 原生后端与 Agent Runtime**（`csai-server`）以及 React / Semi Design 前端构建的开源网络安全智能体工作台，统一承载交互式安全对话、目标驱动的**深度测评**与清单驱动的**批量任务**，由智能体编排调用安全工具并沉淀结构化执行证据。旧 Go + Pi 实现保留用于兼容和回滚。
+CyberStrikeAI 是基于 **Rust 原生后端与 Agent Runtime**（`csai-server`）以及 React / Semi Design 前端构建的开源网络安全智能体工作台，统一承载交互式安全对话、目标驱动的**深度测评**与清单驱动的**批量任务**，由智能体编排调用安全工具并沉淀结构化执行证据。
 
-> [`run.sh`](run.sh) 与 Docker 镜像现在默认启动 Rust `csai-server`。如需旧 Go + Pi 路径，请运行 `run.sh --engine go`。架构、协议与部署边界见 [`rust/README.md`](rust/README.md)。
+> [`run.sh`](run.sh)、[`upgrade.sh`](upgrade.sh) 与 Docker 镜像均使用 Rust `csai-server`。架构、协议与部署边界见 [`rust/README.md`](rust/README.md)。
 
 > 本仓库（[Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI)）Fork 自原开源仓库 [AIPentest/CyberStrikeAI](https://github.com/AIPentest/CyberStrikeAI)，完整保留原始提交历史、版权声明与 [Apache-2.0 许可证](LICENSE)。在原官方项目转向闭源后，本仓库由原官方核心维护者 **[Sycun](https://github.com/Sycun)** 作为独立开源分支继续维护与演进。
 
@@ -23,7 +21,7 @@ CyberStrikeAI 是基于 **Rust 原生后端与 Agent Runtime**（`csai-server`�
 
 ## 核心特性
 
-- **Pi 1.10.0 原生智能体运行时**：全面采用原生 Pi 会话持久化、自动上下文压缩（Compaction）、执行中实时「中断并继续（Steering）」以及推理强度（Reasoning Effort）档位调节，已彻底移除早期 Eino 引擎依赖。
+- **Rust 原生智能体运行时**：内置会话持久化、自动上下文压缩（Compaction）、执行中实时「中断并继续（Steering）」、推理强度（Reasoning Effort）档位调节、工具配方、Run 级持久化与重启恢复。
 - **目标驱动的「深度测评」持久工作台**：围绕测评目标与验收条件长周期推进，内置项目级共享**攻击面图**、支持冷热分支归档的**探索图谱**、优先级**意图队列**，以及强制绑定真实工具回执的**事实记录与验收证据矩阵**。
 - **React 19 + Semi Design 统一工作台**：采用现代化单页架构，支持抽屉式详情查阅、按项目分组管理对话、紧凑模型与角色切换，以及按域名、主机、任务多维聚合的漏洞管理与**一键复测**。
 - **多网关兼容与上下文自适应**：支持渠道自定义鉴权请求头（适配各类第三方聚合网关，限制同源重定向防泄露）、运行时上下文窗口自动探测、本地推理服务（oMLX / Ollama 等）`local_auto` 画像、DeepSeek 经济上下文画像及独立 HITL 审计模型配置。
@@ -53,13 +51,12 @@ CyberStrikeAI 是基于 **Rust 原生后端与 Agent Runtime**（`csai-server`�
 
 | 依赖 | 要求 | 用途 |
 | --- | --- | --- |
-| Rust | 1.90+ | 编译并运行默认 Rust 后端与 Agent Runtime |
-| Go | 1.26.11+（[go.mod](go.mod)） | 可选旧版 `--engine go` 后端 |
-| Node.js 与 npm | Node.js 22.19+ | 可选前端二次构建与旧 Pi Worker |
-| Python | 3.10+，支持 `venv` | Python 工具依赖与旧启动链兼容 |
+| Rust | 1.90+ | 编译并运行后端与 Agent Runtime |
+| Node.js 与 npm | Node.js 22+ | 可选前端二次构建 |
+| Python | 3.10+，支持 `venv` | Python 工具依赖 |
 | Git | 已加入 `PATH` | 克隆源码与 Web 端一键更新 |
 
-运行前还需准备支持工具调用（Tool Calling）的模型渠道，以及任务实际所需的本地安全工具或外部 MCP 服务。仓库内置工具配方，但**不会自动安装所有第三方安全工具**。可通过环境变量 `PIP_INDEX_URL`（旧 Go 路径还需 `GOPROXY`）覆盖 `run.sh` 使用的临时镜像。
+运行前还需准备支持工具调用（Tool Calling）的模型渠道，以及任务实际所需的本地安全工具或外部 MCP 服务。仓库内置工具配方，但**不会自动安装所有第三方安全工具**。可通过环境变量 `PIP_INDEX_URL` 覆盖 `run.sh` 使用的临时镜像。
 
 ### 2. 获取源码并启动
 
@@ -101,7 +98,7 @@ docker compose up -d --build
 docker compose logs -f cyberstrike-ai
 ```
 
-默认监听 `https://localhost:8080/`（若前置反向代理或仅需明文 HTTP，可在 `.env` 中设置 `CYBERSTRIKE_HTTP=true`）。配置、SQLite 数据库、Pi 会话、上传附件与日志均持久化在 `./docker-data/` 下；容器升级直接执行 `docker compose pull && docker compose up -d` 即可。完整说明见[部署指南 · Docker 部署](docs/zh-CN/deployment.md#docker-部署)。
+默认监听 `https://localhost:8080/`（若前置反向代理或仅需明文 HTTP，可在 `.env` 中设置 `CYBERSTRIKE_HTTP=true`）。配置、SQLite 数据库、会话、上传附件与日志均持久化在 `./docker-data/` 下；容器升级直接执行 `docker compose pull && docker compose up -d` 即可。完整说明见[部署指南 · Docker 部署](docs/zh-CN/deployment.md#docker-部署)。
 
 </details>
 
@@ -124,21 +121,13 @@ cargo build --release --manifest-path rust/Cargo.toml -p csai-server
 ./rust/target/release/csai-server --config config.yaml --http
 ```
 
-如确需旧 Go + Pi 路径，可继续使用：
-
-```bash
-bash scripts/build-pi-runtime.sh
-go build -o cyberstrike-ai ./cmd/server
-./cyberstrike-ai -config config.yaml --http
-```
-
 若修改了 `web/frontend/` 下的前端源码，重新构建静态产物后再启动服务即可：
 
 ```bash
 cd web/frontend && npm ci && npm run build
 ```
 
-Rust 部署需要 `csai-server` 二进制、`config.yaml`、匹配的配置/数据目录与 `web/static/`，Python 工具依赖需另行准备；旧 Go 路径还需要运行时目录与匹配的 Pi Worker 构建产物。旧实现详见 [Pi 运行时说明](docs/zh-CN/pi-runtime.md)，Rust Runtime 详见 [`rust/README.md`](rust/README.md)。
+Rust 部署需要 `csai-server` 二进制、`config.yaml`、匹配的配置/数据目录与 `web/static/`，Python 工具依赖需另行准备。Runtime 说明见 [Agent Runtime](docs/zh-CN/agent-runtime.md) 与 [`rust/README.md`](rust/README.md)。
 
 </details>
 
@@ -149,7 +138,7 @@ Rust 部署需要 `csai-server` 二进制、`config.yaml`、匹配的配置/数�
 平台提供三种互补的执行入口，共享同一套项目资产库、工具权限与漏洞记录：
 
 - **对话（Chat）**：面向交互式研判与即时操作，支持单智能体、Deep、Plan-Execute、Supervisor 模式，支持按项目分组管理会话，并可在执行中通过「中断并继续」实时补充人工指令。
-- **深度测评（Deep Assessments）**：面向目标驱动的持续安全测评。围绕测评目标与验收条件，基于 Pi 原生会话维护攻击面图、探索图、优先级意图队列与原始执行回执，支持长周期暂停、恢复、任务内追问与验收证据核对。详见[深度测评说明](docs/zh-CN/deep-assessments.md)。
+- **深度测评（Deep Assessments）**：面向目标驱动的持续安全测评。围绕测评目标与验收条件，基于 Rust 原生会话维护攻击面图、探索图、优先级意图队列与原始执行回执，支持长周期暂停、恢复、任务内追问与验收证据核对。详见[深度测评说明](docs/zh-CN/deep-assessments.md)。
 - **任务管理（Batch Tasks）**：面向清单驱动的批量队列执行。在 **任务管理 → 新建任务** 中每行填写一项任务，配置项目、角色、代理模式、工具审批、并发数与可选 Cron 定时规则，在队列详情中查看子任务结果与执行会话，并按状态暂停、继续或编辑子任务。详见[批量任务管理](docs/zh-CN/task-management.md)。
 
 <a id="capabilities"></a>
@@ -158,7 +147,7 @@ Rust 部署需要 `csai-server` 二进制、`config.yaml`、匹配的配置/数�
 
 | 能力 | 功能概述 | 参考文档 |
 | --- | --- | --- |
-| Pi 智能体编排 | 单智能体、Deep、Plan-Execute、Supervisor 多模式执行、中途引导与推理档位控制 | [智能体与角色](docs/zh-CN/agent-and-role-guide.md) |
+| Rust 智能体编排 | 单智能体、Deep、Plan-Execute、Supervisor 多模式执行、中途引导与推理档位控制 | [智能体与角色](docs/zh-CN/agent-and-role-guide.md) |
 | 深度测评 | 目标驱动规划、共享攻击面图、探索图冷热记忆、意图队列与验收证据矩阵 | [深度测评](docs/zh-CN/deep-assessments.md) |
 | 批量任务队列 | 清单并发执行、Cron 定时调度、暂停/继续与子任务会话追溯 | [批量任务管理](docs/zh-CN/task-management.md) |
 | 工具、Skills 与代理池 | YAML 工具配方、外部 MCP 接入、按需技能加载与独立 HTTP 出站代理池 | [工具](tools/README.md) · [Skills](skills/README.md) · [代理池](docs/zh-CN/http-proxy-pool.md) |
@@ -202,11 +191,11 @@ update:
 
 若从旧版安装迁移而来，请在 `config.yaml` 或 **系统设置 → 一键更新** 中确认更新源已设为 `https://github.com/Sycun/CyberStrikeAI`（`update.repo` 留空仍指向已停止开源更新的旧仓库地址）。Rust 更新链路会拉取源码、构建并原子替换 release 二进制，保留上一版本用于回滚，同时保留现有自签 TLS 证书与登录会话；详细步骤见[部署指南](docs/zh-CN/deployment.md)与 [`rust/README.md`](rust/README.md)。
 
-若从早期 Eino 版本升级，请先备份运行配置与数据库，并结束或导出旧工作流任务：**旧版 Eino 二进制工作流检查点无法在当前版本直接续跑**。历史数据记录、常用配置键与兼容路由仍保持可读，但不提供旧引擎切换开关。详见 [Pi 运行时与迁移说明](docs/zh-CN/pi-runtime.md)。
+历史数据库、配置键与兼容 API 仍可读取；旧版 Go/Pi 二进制已从仓库移除，升级前请备份配置与数据库，并结束活跃任务。详见 [Agent Runtime](docs/zh-CN/agent-runtime.md)。
 
 ## 验证与质量边界
 
-持续集成覆盖 Rust workspace 测试与 Clippy、前端构建以及旧 Go/Pi 兼容路径检查，最新状态见 [GitHub Actions](https://github.com/Sycun/CyberStrikeAI/actions)。自动化回归不替代真实环境验收；具体模型渠道的兼容性、Token 成本与真实目标测试效果需结合实际环境评估。
+持续集成覆盖 Rust workspace 测试与 Clippy、前端构建、容器配置与依赖安全检查，最新状态见 [GitHub Actions](https://github.com/Sycun/CyberStrikeAI/actions)。自动化回归不替代真实环境验收；具体模型渠道的兼容性、Token 成本与真实目标测试效果需结合实际环境评估。
 
 <a id="documentation"></a>
 
@@ -216,7 +205,7 @@ update:
 | --- | --- |
 | 部署服务与配置模型 | [部署指南](docs/zh-CN/deployment.md) · [配置参考](docs/zh-CN/configuration.md) · [配置画像](docs/zh-CN/configuration-profiles.md) · [故障排查](docs/zh-CN/troubleshooting.md) |
 | 运行深度测评与批量任务 | [深度测评](docs/zh-CN/deep-assessments.md) · [批量任务管理](docs/zh-CN/task-management.md) |
-| 定制智能体、工具与代理 | [Pi 运行时](docs/zh-CN/pi-runtime.md) · [智能体与角色](docs/zh-CN/agent-and-role-guide.md) · [工具配方](tools/README.md) · [HTTP 代理池](docs/zh-CN/http-proxy-pool.md) |
+| 定制智能体、工具与代理 | [Agent Runtime](docs/zh-CN/agent-runtime.md) · [智能体与角色](docs/zh-CN/agent-and-role-guide.md) · [工具配方](tools/README.md) · [HTTP 代理池](docs/zh-CN/http-proxy-pool.md) |
 | 对接外部系统与自动化 | [API 参考](docs/zh-CN/api-reference.md) · [API 示例](docs/zh-CN/api-recipes.md) · [MCP 联邦](docs/zh-CN/mcp-federation.md) |
 | 团队运维与安全加固 | [安全加固](docs/zh-CN/security-hardening.md) · [工具执行治理](docs/zh-CN/tool-execution-governance.md) · [运维手册](docs/zh-CN/runbooks.md) |
 | 参与开发与了解仓库结构 | [开发者指南](docs/zh-CN/developer-guide.md) · [测试说明](docs/zh-CN/testing.md) · [仓库说明](docs/REPOSITORY_GUIDE.md) |
@@ -229,7 +218,7 @@ update:
 
 本仓库作为独立开源分支持续演进，欢迎在 [Issues](https://github.com/Sycun/CyberStrikeAI/issues) 提交问题反馈与功能建议，也欢迎围绕工具配方适配、交互体验优化与回归测试提交 Pull Request。反馈问题时请附上 Commit 版本、操作系统、模型协议类型、复现步骤与脱敏日志，切勿上传真实 API Key、登录凭据或敏感目标数据。
 
-感谢早期开源阶段 [AIPentest/CyberStrikeAI](https://github.com/AIPentest/CyberStrikeAI) 的原作者与历任贡献者，以及 Pi、MCP 等开源社区项目。
+感谢早期开源阶段 [AIPentest/CyberStrikeAI](https://github.com/AIPentest/CyberStrikeAI) 的原作者与历任贡献者，以及 MCP 等开源社区项目。
 
 ## 许可证与使用声明
 

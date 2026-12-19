@@ -2,8 +2,10 @@ use std::sync::{Arc, RwLock};
 
 use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec};
 use agent_tools::{ToolError, ToolExecutor, ToolRegistry};
+use agent_tool_recipes::RecipeExecutor;
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sqlx::Row;
 
 use crate::db::Database;
 use crate::external_mcp::ExternalMcpManager;
@@ -13,6 +15,7 @@ use crate::web_search::WebSearchState;
 #[derive(Clone)]
 pub struct RuntimeToolset {
     builtin: Arc<ToolRegistry>,
+    recipes: Arc<RecipeExecutor>,
     guard: ToolGuardState,
     web_search: WebSearchState,
     external_mcp: ExternalMcpManager,
@@ -23,6 +26,7 @@ pub struct RuntimeToolset {
 impl RuntimeToolset {
     pub fn new(
         builtin: ToolRegistry,
+        recipes: Arc<RecipeExecutor>,
         guard: ToolGuardState,
         web_search: WebSearchState,
         external_mcp: ExternalMcpManager,
@@ -31,6 +35,7 @@ impl RuntimeToolset {
     ) -> Self {
         Self {
             builtin: Arc::new(builtin),
+            recipes,
             guard,
             web_search,
             external_mcp,
@@ -68,6 +73,10 @@ impl RuntimeToolset {
         match call.name.as_str() {
             "web_search" => self.execute_web_search(&call.arguments).await,
             "asset_search" => self.execute_asset_search(&call.arguments).await,
+            "query_execution_result" => {
+                self.execute_query_execution_result(&call.arguments, &context)
+                    .await
+            }
             name if name.starts_with("mcp__") => {
                 match crate::external_mcp::call_connected_tool(
                     &self.external_mcp,
@@ -80,6 +89,12 @@ impl RuntimeToolset {
                 {
                     Ok(result) => result,
                     Err(error) => ToolResult::error(error),
+                }
+            }
+            _ if self.recipes.contains(&call.name) => {
+                match ToolExecutor::execute(self.recipes.as_ref(), call, context).await {
+                    Ok(result) => result,
+                    Err(error) => ToolResult::error(error.to_string()),
                 }
             }
             _ => self.builtin.execute(call, context).await,
@@ -128,6 +143,79 @@ impl RuntimeToolset {
             Ok(value) => json_result(value),
             Err(error) => ToolResult::error(error),
         }
+    }
+
+    async fn execute_query_execution_result(
+        &self,
+        arguments: &Value,
+        context: &ToolContext,
+    ) -> ToolResult {
+        let Some(execution_id) = arguments.get("execution_id").and_then(Value::as_str) else {
+            return ToolResult::error("query_execution_result requires execution_id");
+        };
+        let row = sqlx::query(
+            r#"
+            SELECT COALESCE(result, ''), COALESCE(partial_output, ''), COALESCE(error, '')
+            FROM tool_executions
+            WHERE id = ? AND conversation_id = ?
+            "#,
+        )
+        .bind(execution_id)
+        .bind(&context.conversation_id)
+        .fetch_optional(self.db.pool())
+        .await;
+        let row = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => return ToolResult::error("execution result was not found"),
+            Err(error) => return ToolResult::error(format!("failed to query execution: {error}")),
+        };
+        let result = row.get::<String, _>(0);
+        let partial = row.get::<String, _>(1);
+        let error = row.get::<String, _>(2);
+        let raw = if result.trim().is_empty() {
+            if partial.trim().is_empty() {
+                error
+            } else {
+                partial
+            }
+        } else {
+            result
+        };
+        let filter = arguments
+            .get("filter")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let search = arguments
+            .get("search")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let lines = raw
+            .lines()
+            .filter(|line| filter.is_empty() || line.contains(filter))
+            .filter(|line| search.is_empty() || line.contains(search))
+            .collect::<Vec<_>>();
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(1, 1000) as usize;
+        let page = arguments
+            .get("page")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let total_lines = lines.len();
+        let total_pages = total_lines.div_ceil(limit);
+        let offset = page.saturating_sub(1).saturating_mul(limit);
+        let page_lines = lines.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+        json_result(json!({
+            "execution_id": execution_id,
+            "total_lines": total_lines,
+            "page": page,
+            "limit": limit,
+            "total_pages": total_pages,
+            "lines": page_lines,
+        }))
     }
 }
 
@@ -204,6 +292,7 @@ mod tests {
         .expect("builtin tools");
         RuntimeToolset::new(
             builtin.registry,
+            Arc::new(RecipeExecutor::new(Vec::new(), "", None)),
             ToolGuardState::new(crate::tool_guard::ToolGuardConfig::default_policy()),
             WebSearchState::new(crate::web_search::WebSearchConfig::default()),
             ExternalMcpManager::default(),

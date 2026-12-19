@@ -139,10 +139,7 @@ HITL 决策日志独立管理：
 
 ## 源码锚点
 
-- 审计服务：`internal/audit/service.go`
-- 审计脱敏：`internal/audit/sanitize.go`
-- 审计保留：`internal/audit/retention.go`
-- 审计接口：`internal/handler/audit.go`
-- 监控 reconcile：`internal/monitor/reconcile.go`
-- 监控接口：`internal/handler/monitor.go`
-- HITL 日志：`internal/handler/hitl_logs.go`
+- 审计与监控逻辑：`rust/crates/csai-server/src/operations.rs`
+- 持久化记录与保留策略：`rust/crates/csai-server/src/db.rs`
+- HTTP 接口：`rust/crates/csai-server/src/server.rs`
+- HITL 记录：`rust/crates/csai-server/src/hitl.rs`

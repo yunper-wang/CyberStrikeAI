@@ -169,8 +169,7 @@ AI 和人类审批都依赖上下文，连接名称含糊会直接放大误操�
 
 ## 源码锚点
 
-- Handler：`internal/handler/webshell.go`
-- 连接上下文：`internal/handler/webshell_context.go`
-- 探测逻辑：`internal/handler/webshell_probe.go`
-- OS/编码处理测试：`internal/handler/webshell_os_test.go`、`internal/handler/webshell_encoding_test.go`
-- MCP 工具注册：`internal/app/app.go` 中 `registerWebshellTools`
+- WebShell Handler、编码与执行：`rust/crates/csai-server/src/webshell.rs`
+- 持久化：`rust/crates/csai-server/src/db.rs`
+- Runtime 工具：`rust/crates/csai-server/src/runtime_tools.rs`
+- HTTP 路由：`rust/crates/csai-server/src/server.rs`

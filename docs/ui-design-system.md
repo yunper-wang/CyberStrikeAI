@@ -8,7 +8,7 @@
 - 页面：`web/frontend/src/pages/<页面 id>/index.jsx`，路由 `#/<页面 id>`。
 - 共享组件：`web/frontend/src/components/ui.jsx`（PageHeader、SectionCard、DataTable、StatGrid、ErrorBanner、MarkdownView、JsonViewer、Drawer 等）。
 - 外壳样式：`web/frontend/src/styles/app.css`，只放布局与共享排版；颜色一律用 Semi 变量。
-- 构建产物：`web/static/app/`，由 Go 直接提供。
+- 构建产物：`web/static/app/`，由 Rust 服务直接提供。
 
 ## 颜色与主题
 
@@ -27,8 +27,8 @@
 ```sh
 npm ci --prefix web/frontend
 npm run --prefix web/frontend build
-go test ./internal/app -run TestSPA -count=1
+cargo test --manifest-path rust/Cargo.toml -p csai-server --locked serves_static_frontend_and_requests_graceful_restart -- --nocapture
 ```
 
-`internal/app/spa_test.go` 会检查 `web/static/app/index.html` 引用的哈希资源是否存在，
+`rust/crates/csai-server/tests/server_api.rs` 会检查 `web/static/app/index.html` 引用的哈希资源是否存在，
 防止构建产物缺失或未提交。页面开发契约见 `web/frontend/CONTRACT.md`。

@@ -211,6 +211,6 @@ schema 越具体，HITL 越容易判断风险，Agent 也越不容易发散。
   - 认证：`lib/auth-session.js`、`lib/api.js`、`lib/storage.js`
   - 主 UI：`panel/panel.js`
   - 捕获：`devtools.js`、`background/service-worker.js`
-- OpenAPI：`internal/handler/openapi.go`
-- 外部 MCP：`internal/handler/external_mcp.go`
+- OpenAPI：`rust/crates/csai-server/src/openapi.rs`
+- 外部 MCP：`rust/crates/csai-server/src/external_mcp.rs`、`server.rs`
 - Web 端认证参考：`web/frontend/src/lib/auth.jsx`

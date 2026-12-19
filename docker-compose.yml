@@ -6,7 +6,6 @@ services:
       dockerfile: Dockerfile
       target: ${CSAI_DOCKER_TARGET:-slim}
       args:
-        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
         BUILD_FRONTEND: ${BUILD_FRONTEND:-false}

@@ -51,13 +51,9 @@ __pycache__/
 # Node caches & local build artifacts (rebuilt cleanly inside Docker)
 node_modules/
 rust/target/
-runtime/pi/node_modules/
-runtime/pi/.builds/
-runtime/pi/dist/
 web/frontend/node_modules/
 web/frontend/test-results/
 web/frontend/playwright-report/
-skills/.eino/
 skills/.pi/
 
 # Documentation, screenshots & desktop plugins not needed in runtime image

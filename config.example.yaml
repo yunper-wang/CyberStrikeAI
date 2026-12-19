@@ -131,7 +131,7 @@ storage:
 #   - DeepSeek: https://api.deepseek.com/v1
 #   - 其他兼容 OpenAI 协议的 API
 # 常用模型: gpt-4, gpt-3.5-turbo, deepseek-chat, claude-3-opus 等
-# provider: 可选值 openai_compatible(默认) | claude(Pi 原生 Anthropic Messages API)
+# provider: 可选值 openai_compatible(默认) | claude(Anthropic Messages API)
 ai:
   default_channel: qwen-max
   channels:
@@ -158,7 +158,7 @@ ai:
       # 空 headers 与未配置等价；所有自定义头值在设置接口中均按敏感值脱敏。
       context_window: 0 # 0=未知；保存通道时按服务元数据自动检测
       context_profile: auto # 默认自动优化；识别本地服务后保存为 local_auto；custom 可使用手动运行时参数
-      # Pi 原生模型推理：由 Pi 按协议与 thinkingFormat 生成推理控制字段（如 DeepSeek/Z.ai 的 thinking、Qwen 的 enable_thinking、OpenRouter 的 reasoning.effort、OpenAI 的 reasoning_effort）；Claude 4.6+ 为 adaptive + output_config.effort
+      # 模型推理：由 Rust Provider 按协议生成推理控制字段（如 DeepSeek/Z.ai 的 thinking、Qwen 的 enable_thinking、OpenRouter 的 reasoning.effort、OpenAI 的 reasoning_effort）
       reasoning:
         mode: on # auto | on | off；auto（且 effort 为空）：不附加推理参数，沿用服务端默认；off：DeepSeek/Qwen/Z.ai/OpenRouter 等按格式显式关闭，已知支持 none 的官方 OpenAI 模型发送 reasoning_effort=none，其余省略推理字段
         effort: high # minimal | low | medium | high | max | xhigh（最高档：OpenAI 常用 xhigh，部分网关用 max，原样下发）；空表示不指定
@@ -166,7 +166,7 @@ ai:
         profile: openai_compat # auto | deepseek_compat | openai_compat | qwen_compat | qwen_chat_template | chat_template | zai_compat | openrouter | together | string_thinking | output_config_effort
         # extra_request_fields: {} # 可选：管理员自定义根级 JSON 片段（高级）
         # 仅当 Chat Completions 网关明确拒绝 store 字段时，设置 {store: null} 省略该字段。
-        # 未配置时保留 Pi 默认行为；store: false/true 仍原样发送。
+        # 未配置时保留 Provider 默认行为；store: false/true 仍原样发送。
     # qwen-plus:
     #   name: Qwen Plus Fallback
     #   provider: openai_compatible
@@ -187,7 +187,7 @@ vision:
   jpeg_quality: 82
   max_payload_bytes: 524288 # 编码后送 VL API 上限，默认 512KB
   skip_preprocess_below_bytes: 2097152 # 低于 2MB 且长边<=max_dimension 且<=max_payload 时原图直传；0=始终压缩
-  detail: auto # low | high | auto（Pi ImageURLDetail）
+  detail: auto # low | high | auto（Provider 图片细节级别）
   timeout_seconds: 60
 # ============================================
 # 资产管理（网络空间测绘搜索）配置（可选）
@@ -208,15 +208,6 @@ shodan:
   api_key: "" # Shodan API Key；也可通过 SHODAN_API_KEY 环境变量配置
 # Agent 配置
 # 达到最大迭代次数时，AI 会自动总结测试结果
-# Legacy Go/Pi compatibility path (run with --engine go).
-# The default Rust csai-server owns its native runtime and ignores these Pi worker fields.
-agent_runtime:
-  engine: pi # legacy Go path: pi (default) or rust
-  node_path: node
-  worker_path: "" # empty: use the source-addressed runtime bundle
-  rust_binary: "" # engine=rust: empty auto-detects rust/target/{release,debug}/agent-host or runtime/rust/agent-host
-  session_dir: data/pi-sessions
-
 agent:
   # 修改后重启服务，对新任务生效；例如 1440 = 24 小时，单次工具超时独立生效。
   task_timeout_minutes: 600 # 任务执行超时（分钟）；未配置=600，0=不限时，负数无效；续跑重新计时
@@ -240,7 +231,7 @@ tool_guard:
     - id: government-domains
       name: 政府网站保护
       enabled: true
-      # Go/RE2 正则；命名捕获组 match 用于提醒中的 {match}。
+      # Rust regex 正则；命名捕获组 match 用于提醒中的 {match}。
       pattern: '(?i)(?:^|[^\p{L}\p{M}\p{N}_.-])(?P<match>(?:(?:[\p{L}\p{M}\p{N}_*-]+\.)+gov(?:\.[\p{L}\p{M}\p{N}_*-]+)*|gov(?:\.[\p{L}\p{M}\p{N}_*-]+)+|\.gov(?:\.[\p{L}\p{M}\p{N}_*-]+)*)\.?)(?:$|[^\p{L}\p{M}\p{N}_.-])'
       # 支持 {match}、{tool}、{rule}；留空使用通用提醒。
       message: '识别到 {match}，禁止攻击政府网站。请检查目标与授权范围，并更换为已获授权的非政府目标。'
@@ -379,13 +370,12 @@ hitl:
     - 只做最小必要修改以收窄范围、消除风险（如限制 path、去掉危险 flag）
     - 禁止扩大攻击面：不得扩大目标范围、提升权限或引入破坏性参数
     - 无法安全改参且存在上述高危情形时应 reject，不要勉强 approve
-# 多代理与 Pi 单代理（Pi SDK；单代理入口 /api/agent*，多代理 /api/multi-agent*）
-# 依赖在 go.mod 中拉取；若下载失败可设置: go env -w GOPROXY=https://goproxy.cn,direct
+# 多代理与单代理（单代理入口 /api/agent*，多代理 /api/multi-agent*）
 # Deep / Plan-Execute / Supervisor 由对话页与 WebShell 所选模式在请求体 orchestration 中指定；机器人按 robot_default_agent_mode
 multi_agent:
   enabled: true
   robot_default_agent_mode: single # 企微/钉钉/飞书机器人默认：single | deep | plan_execute | supervisor
-  batch_use_multi_agent: false # true 时「批量任务」队列中每个子任务也走 Pi 多代理（成本更高）
+  batch_use_multi_agent: false # true 时「批量任务」队列中每个子任务也走多代理（成本更高）
   # plan_execute 专用：向 executor 委派的外层步数预算上限；0 表示不单独限制（主/子代理 ReAct 轮次统一由 agent.max_iterations 控制）。
   plan_execute_loop_max_iterations: 0
   sub_agent_user_context_max_runes: 0 # 子代理 task 描述中注入用户原文；0=不截断（默认），>0=总字符上限，负数=禁用
@@ -394,30 +384,29 @@ multi_agent:
   orchestrator_instruction: "" # Deep 主代理：agents/orchestrator.md（或 kind: orchestrator 的单个 .md）正文优先；正文为空时用此处；皆空则 原生默认
   orchestrator_instruction_plan_execute: "" # plan_execute 主代理：agents/orchestrator-plan-execute.md 正文优先；正文为空时用此处；皆空则用内置 plan_execute 提示（不使用 Deep 的 orchestrator_instruction）
   orchestrator_instruction_supervisor: "" # supervisor 主代理：agents/orchestrator-supervisor.md 正文优先；正文为空时用此处；皆空则用内置 supervisor 提示（transfer/exit 说明仍由运行追加；不使用 Deep 的 orchestrator_instruction）
-  # Pi 官方 Skills：渐进式披露 + 可选本机文件/Shell（原生 Go 工具）。Skills 目录见 skills_dir。
+  # Skills：渐进式披露 + 可选本机文件/Shell 工具。Skills 目录见 skills_dir。
   skills:
     disable: false # true：不注册 skill 渐进式披露中间件，也不挂本机 FS/Shell 工具；false：按下方开关加载
     filesystem_tools: true # true：注册 read_file/glob/grep/write/edit/execute（授权环境慎用）；false：仅 skill，不暴露本机读写与 Shell
     skill_tool_name: skill # 模型侧可调用的「加载技能」工具名，一般保持 skill；与技能包文档中的调用名一致即可
-  # Pi 原生 中间件与 Deep/Supervisor/plan_execute Executor 调参（结构体见 internal/config/config.go → MultiAgentPiMiddlewareConfig）
-  # plan_execute：下列 patch/reduction/tool_search/plantask 等同样作用于 Executor（经 ExecPreMiddlewares）；Planner/Replanner 不挂 MCP 前置中间件。
+  # Deep/Supervisor/plan_execute Executor 调参
   runtime:
-    prompt_cache_prefix_split: false # keep the Pi role prompt separate from per-run context
+    prompt_cache_prefix_split: false # keep the role prompt separate from per-run context
     tool_search_enable: true
     tool_search_min_tools: 20
     tool_search_always_visible: 12
     tool_search_always_visible_tools: [get_tool_execution, wait_tool_execution, cancel_tool_execution, search_knowledge_base]
     tool_search_include_builtins: true # true：后端内置工具始终常驻，绕过 tool_search
-    codemode_enable: false # true：启用 Pi 原生 QuickJS-WASI codemode 沙箱，模型可用一段 JS 批量编排/过滤多步工具调用
-    codemode_mode: on # codemode 工具面板形态：留空/on（默认，常规工具并存）或 only（脚本优先）；其他值拒绝加载
-    codemode_inline_budget: 0 # 0 使用 Pi 1.10 默认（不在 codemode 工具描述中内联声明，改由 codemode 提示段列举并通过 api() 按需查询）；>0 时按估算 token 预算内联工具声明（例如 3000）
+    codemode_enable: false # true：启用 Rust codemode 顺序工具批处理
+    codemode_mode: on # 兼容字段；常规模式保留独立工具
+    codemode_inline_budget: 0 # 兼容字段；由 Runtime 控制工具目录预算
     plantask_enable: true
     plantask_rel_dir: .pi/plantask
     reduction_enable: true
     reduction_root_dir: tmp/reduction
     reduction_max_length_for_trunc: 12000
-    model_retry_max_retries: 0 # 0 uses Pi SDK defaults
-    model_retry_max_backoff_sec: 0 # 0 uses Pi SDK defaults
+    model_retry_max_retries: 0 # 0 uses Runtime defaults
+    model_retry_max_backoff_sec: 0 # 0 uses Runtime defaults
     model_failover_channels: []
     model_failover_max_retries: 0
     empty_response_continue_max_attempts: 5
@@ -488,7 +477,7 @@ knowledge:
   retrieval:
     top_k: 5 # 检索返回的Top-K结果数量
     similarity_threshold: 0.4 # 余弦相似度阈值（0-1），低于此值的结果将被过滤
-    # Pi MultiQuery：LLM 改写查询后多路向量检索再融合
+    # Rust MultiQuery：LLM 改写查询后多路向量检索再融合
     multi_query:
       max_queries: 4 # 含原查询的检索次数上限，设为 1 时直接向量检索
     # 精排（始终启用）：dashscope 用 gte-rerank；其他 OpenAI 兼容端点走 /v1/rerank
@@ -518,15 +507,15 @@ knowledge:
     # 重试配置
     max_retries: 3 # 最大重试次数（默认 3），遇到速率限制或服务器错误时自动重试
     retry_delay_ms: 1000 # 重试间隔毫秒数（默认 1000），每次重试会递增延迟
-    # 分块策略（Pi）：markdown_then_recursive = 先按 Markdown 标题切再递归；recursive = 仅递归切分。留空时程序内默认 markdown_then_recursive
+    # 分块策略（Rust 索引器）：markdown_then_recursive = 先按 Markdown 标题切再递归；recursive = 仅递归切分。留空时程序内默认 markdown_then_recursive
     chunk_strategy: markdown_then_recursive
     # 嵌入 HTTP 请求超时（秒）。0 表示使用内置默认（一般为 120），与向量化 API 客户端一致
     request_timeout_seconds: 120
-    # true：索引时优先用知识项 file_path 指向的磁盘文件内容（Pi FileLoader）；false：用数据库里存的正文。读盘失败会回退 DB
+    # true：索引时优先用知识项 file_path 指向的磁盘文件内容；false：用数据库里存的正文。读盘失败会回退 DB
     prefer_source_file: false
     # 单次嵌入 API 请求的文本条数上限（索引写入按此分批）。须 ≤ 服务商限制（如部分兼容接口最多 10）；过大易 400
     batch_size: 10
-    # Pi indexer.WithSubIndexes：逻辑分区标签列表，会写入向量表 sub_indexes，检索可用 sub_index_filter 过滤；无需求可 []
+    # Rust 索引器：逻辑分区标签列表，会写入向量表 sub_indexes，检索可用 sub_index_filter 过滤；无需求可 []
     sub_indexes: []
 # ============================================
 # 机器人配置（企业微信、钉钉、飞书）
@@ -659,7 +648,7 @@ proxy:
   cooldown: 60
   min_switch_interval: 60 # 间隔内即使失败也不提前切换；0 表示不限制
 
-# 全局联网搜索：系统设置 → 联网搜索；普通对话、Pi 多代理及深度测评共用。
+# 全局联网搜索：系统设置 → 联网搜索；普通对话、多代理及深度测评共用。
 # 独立于 LLM 与流量捕获代理，默认关闭；密钥仅存放在部署环境的 config.yaml。
 web_search:
   enabled: false
@@ -677,7 +666,7 @@ operations:
   fetch_enabled: false # web_fetch：公开网页正文与来源快照
   http_enabled: false # http_request / read_http_evidence / bind_http_evidence
   record_http: false # 内置 HTTP 请求和网页读取的加密证据记录
-  record_llm: false # Pi 原生 provider 钩子 + Go 模型 HTTP 诊断
+  record_llm: false # 模型 HTTP 诊断
   script_review: false # HITL 审批展示脚本快照；可静态识别的脚本执行已审查副本
   allow_private_http: false # 仅 HTTP 请求工具；WebFetch 始终禁止私网
   retention_days: 7 # 已绑定漏洞的证据不自动过期

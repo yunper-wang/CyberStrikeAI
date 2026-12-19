@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use agent_tool_recipes::ToolRecipe;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -13,6 +14,7 @@ pub struct AppConfig {
     pub ai: AiConfig,
     pub openai: OpenAiConfig,
     pub agent: AgentConfig,
+    pub security: SecurityConfig,
     pub agent_runtime: AgentRuntimeConfig,
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
@@ -113,6 +115,7 @@ pub struct OpenAiConfig {
 pub struct AgentConfig {
     pub max_iterations: u32,
     pub task_timeout_minutes: Option<u64>,
+    pub tool_timeout_minutes: Option<u64>,
     pub workspace_root_dir: String,
     pub enable_shell: bool,
     pub enable_network_tools: bool,
@@ -123,11 +126,20 @@ impl Default for AgentConfig {
         Self {
             max_iterations: 32,
             task_timeout_minutes: Some(10),
+            tool_timeout_minutes: Some(60),
             workspace_root_dir: "tmp/rust-agent-workspace".into(),
             enable_shell: false,
             enable_network_tools: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    pub tools_dir: String,
+    pub tool_description_mode: String,
+    pub tools: Vec<ToolRecipe>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

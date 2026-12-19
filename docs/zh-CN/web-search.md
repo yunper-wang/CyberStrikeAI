@@ -2,11 +2,11 @@
 
 在「系统设置 → 联网搜索」中选择搜索来源、填写密钥并开启全局开关。保存后立即注册 `web_search` 工具，无需重启。新建或下一轮 Agent 运行读取最新工具目录；已有工具调用也会检查最新总开关，关闭后不再接受新的搜索请求，已发出的请求可能继续完成。
 
-普通对话、角色 Agent、Pi 主代理与子代理、批量任务、深度测评候选执行共用同一个服务。搜索作为全局研究能力加入角色工具目录，仍受 `agent:execute` 权限及现有工具审批、执行监控控制。搜索来源不取决于当前使用的对话模型。
+普通对话、角色 Agent、Rust Runtime 主代理与子代理、批量任务、深度测评候选执行共用同一个服务。搜索作为全局研究能力加入角色工具目录，仍受 `agent:execute` 权限及现有工具审批、执行监控控制。搜索来源不取决于当前使用的对话模型。
 
 | 来源 | 接口 | 凭证 |
 | --- | --- | --- |
-| DuckDuckGo | HTML 搜索端点，Go 原生解析，无 Python/ddgs 依赖 | 无需密钥；可能被限流或要求验证码 |
+| DuckDuckGo | HTML 搜索端点，Rust 原生解析，无 Python/ddgs 依赖 | 无需密钥；可能被限流或要求验证码 |
 | Brave | `GET https://api.search.brave.com/res/v1/web/search` | Brave Search API Key |
 | Tavily | `POST https://api.tavily.com/search` | Tavily API Key |
 | DeepSeek | `POST https://api.deepseek.com/v1/tools/search` | 独立配置的 DeepSeek Search API Key |
@@ -26,4 +26,4 @@
 
 API：`GET/PUT /api/config/web-search`，`POST /api/config/web-search/test`。PUT 与测试请求字段为 `enabled`、`provider`、`max_results`、`timeout_seconds`、`proxy_url`、各来源的 `*_api_key` 和 `clear_keys`（来源名称数组）。测试另接受 `query`。未提交或空密钥保留当前值，代理未提交或传 `********` 保留当前值。PUT 是完整表单提交，通用字段应一并提交。设置返回 `*_key_set` 状态，不返回密钥。
 
-接口参考：[ARTEX 搜索实现](https://github.com/RuoJi6/ARTEX/blob/74bdd6d9084a03043d9557963f573817685ccd13/agent/deepseek_search.go)、[DeepSeek Search 文档](https://api-docs.deepseek.com/api/search/)、[Tavily Search 文档](https://docs.tavily.com/documentation/api-reference/endpoint/search)、[Keenable 文档](https://docs.keenable.ai/llms.txt)。CSAI 使用自身的 Go MCP 服务、权限、监控和 Semi Design 设置页。
+接口参考：[ARTEX 搜索实现](https://github.com/RuoJi6/ARTEX/blob/74bdd6d9084a03043d9557963f573817685ccd13/agent/deepseek_search.go)、[DeepSeek Search 文档](https://api-docs.deepseek.com/api/search/)、[Tavily Search 文档](https://docs.tavily.com/documentation/api-reference/endpoint/search)、[Keenable 文档](https://docs.keenable.ai/llms.txt)。CSAI 使用自身的 Rust 服务、权限、监控和 Semi Design 设置页。

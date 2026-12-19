@@ -1,9 +1,9 @@
-# Native Agent finalization and task acceptance
+# Rust Agent finalization and task acceptance
 
-Pi `agent_settled` ends automatic model work for the current run. Go still decides whether the business result can be finalized.
+The Rust Runtime emits an explicit terminal event for each Run. Assistant text is a candidate result and never overwrites `RunFailed` or `Cancelled`.
 
-`internal/agentfinalizer` keeps runtime failure, cancellation and iteration-limit outcomes separate from candidate assistant text. Pending tool executions, empty responses and missing required execution evidence prevent completion. Specialist output must be checked against execution receipts; `exit.final_result` does not bypass finalization.
+Unfinished tool calls keep their persisted execution receipt in `in_flight` or `uncertain` state. A restart reports interrupted runs instead of silently replaying them, and execution evidence remains the source of truth for task acceptance.
 
 A completed model run is distinct from a completed long-running objective.
 
-Implementation: `internal/agentfinalizer/decision.go` and `internal/multiagent/pi_runner.go`.
+Implementation: `rust/crates/agent-runtime/src/runtime.rs`, `rust/crates/agent-core/src/event.rs`, and `rust/crates/csai-server/src/runtime.rs`.

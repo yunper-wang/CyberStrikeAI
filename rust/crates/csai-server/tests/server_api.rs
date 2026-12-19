@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
+use csai_server::db::{AgentRunRecord, Database};
 use csai_server::{AppConfig, AppState, router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -33,6 +34,28 @@ async fn test_app() -> TestApp {
     let database_path = temp.path().join("conversations.db").display().to_string();
     let knowledge_path = temp.path().join("knowledge").display().to_string();
     let workspace_path = temp.path().join("workspace").display().to_string();
+    let tools_path = temp.path().join("tools");
+    std::fs::create_dir_all(&tools_path).expect("tools dir");
+    std::fs::write(
+        tools_path.join("recipe_echo.yaml"),
+        r#"name: "recipe_echo"
+command: "sh"
+args: ["-c", "printf '%s' \"$1\"", "recipe_echo"]
+enabled: true
+short_description: "test recipe"
+description: "test recipe"
+parameters:
+  - name: "text"
+    type: "string"
+    description: "text"
+    required: true
+    format: "positional"
+    position: 0
+"#,
+    )
+    .expect("write recipe");
+    let quoted_tools = serde_json::to_string(&tools_path.display().to_string())
+        .expect("quoted tools path");
     let plugin_path = temp.path().join("plugins").display().to_string();
     let static_path = temp.path().join("static");
     std::fs::create_dir_all(static_path.join("app")).expect("static app dir");
@@ -58,6 +81,7 @@ async fn test_app() -> TestApp {
              ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"stored-secret\"\n      base_url: \"http://127.0.0.1:9/v1\"\n      model: echo\n\
              plugins:\n  directory: {quoted_plugins}\n\
              agent:\n  workspace_root_dir: {quoted_workspace}\n\
+             security:\n  tools_dir: {quoted_tools}\n  tool_description_mode: full\n\
              knowledge:\n  enabled: true\n  base_path: {quoted_knowledge}\n\
              unknown_legacy_module:\n  enabled: true\n"
         ),
@@ -611,6 +635,174 @@ async fn async_run_streams_events_and_lists_real_tools() {
         terminal["response"]["assistantMessage"]["content"],
         "异步运行"
     );
+}
+
+#[tokio::test]
+async fn rust_runtime_executes_yaml_tool_recipes() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, tools) = call(
+        &app,
+        Method::GET,
+        "/api/runtime/tools",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "recipe_echo")
+    );
+    let result = app
+        .state
+        .runtime
+        .execute_tool("recipe_echo", json!({ "text": "recipe-ok" }))
+        .await
+        .expect("recipe execution");
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(result.content, "recipe-ok");
+    let invalid = app
+        .state
+        .runtime
+        .execute_tool("recipe_echo", json!({}))
+        .await
+        .expect_err("missing required parameter");
+    assert!(invalid.contains("recipe_echo") || invalid.contains("text"));
+}
+
+#[tokio::test]
+async fn runtime_runs_are_idempotent_and_recover_interrupted_receipts() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let key = uuid::Uuid::new_v4().to_string();
+    let payload = json!({ "message": "持久化幂等运行" });
+    let (status, _, started) = call_with_headers(
+        &app,
+        Method::POST,
+        "/api/runtime/runs",
+        &token,
+        Some(payload.clone()),
+        &[("Idempotency-Key", key.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let run_id = started["runId"].as_str().unwrap().to_owned();
+    let conversation_id = started["conversationId"].as_str().unwrap().to_owned();
+    let (status, _, replayed) = call_with_headers(
+        &app,
+        Method::POST,
+        "/api/runtime/runs",
+        &token,
+        Some(payload),
+        &[("Idempotency-Key", key.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replayed}");
+    assert_eq!(replayed["runId"], run_id);
+
+    let (status, _, conflict) = call_with_headers(
+        &app,
+        Method::POST,
+        "/api/runtime/runs",
+        &token,
+        Some(json!({ "message": "不同请求" })),
+        &[("Idempotency-Key", key.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+
+    let (status, bytes) = call_bytes(
+        &app,
+        Method::GET,
+        &format!("/api/runtime/runs/{run_id}/events"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let terminal = String::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .last()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .unwrap();
+    assert_eq!(terminal["type"], "completed");
+    let persisted = app
+        .state
+        .db
+        .get_agent_run(&run_id)
+        .await
+        .unwrap()
+        .expect("persisted run");
+    assert_eq!(persisted.status, "completed");
+    assert!(
+        !app.state
+            .db
+            .list_agent_run_events(&run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let interrupted_id = format!("restart-{}", uuid::Uuid::new_v4());
+    app.state
+        .db
+        .create_agent_run(&AgentRunRecord {
+            run_id: interrupted_id.clone(),
+            user_id: "admin".into(),
+            idempotency_key: interrupted_id.clone(),
+            fingerprint: "restart-fingerprint".into(),
+            conversation_id: conversation_id.clone(),
+            assistant_message_id: String::new(),
+            status: "running".into(),
+            result: json!({}),
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await
+        .unwrap();
+    app.state
+        .db
+        .append_agent_run_event(
+            &interrupted_id,
+            1,
+            &json!({ "type": "run_started", "run_id": interrupted_id }),
+        )
+        .await
+        .unwrap();
+    let database_path = app._temp.path().join("conversations.db");
+    let _reopened = Database::connect(&database_path).await.unwrap();
+
+    let (status, run) = call(
+        &app,
+        Method::GET,
+        &format!("/api/agent/runs/{interrupted_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["status"], "interrupted");
+    assert_eq!(run["events"][0]["type"], "run_started");
+    let (status, _, body) = call_text(
+        &app,
+        Method::GET,
+        &format!("/api/runtime/runs/{interrupted_id}/events"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let records = body
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records[0]["type"], "event");
+    assert_eq!(records[0]["event"]["type"], "run_started");
+    assert_eq!(records.last().unwrap()["type"], "failed");
 }
 
 #[tokio::test]

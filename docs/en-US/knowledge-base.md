@@ -98,10 +98,7 @@ Use logs to improve content:
 
 ## Source Anchors
 
-- Manager: `internal/knowledge/manager.go`
-- Index pipeline: `internal/knowledge/index_pipeline.go`
-- Chunking: `internal/knowledge/splitter.go`
-- Retriever: `internal/knowledge/retriever.go`
-- Native retrieval pipeline: `internal/knowledge/retrieve_chain.go`
-- Rerank: `internal/knowledge/rerank_http.go`
-- MCP tools: `internal/knowledge/tool.go`
+- Knowledge indexing and retrieval: `rust/crates/csai-server/src/knowledge.rs`
+- Persistence: `rust/crates/csai-server/src/db.rs`
+- HTTP routes: `rust/crates/csai-server/src/server.rs`
+- Runtime tools: `rust/crates/csai-server/src/runtime_tools.rs`

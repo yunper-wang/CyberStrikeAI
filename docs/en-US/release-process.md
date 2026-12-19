@@ -2,67 +2,97 @@
 
 [中文](../zh-CN/release-process.md)
 
-Use this guide for maintainers and operators preparing upgrades or releases.
+Use this guide for releases, upgrades, and rollbacks.
 
-## Pre-Release Checklist
+## Preparation
 
-- README and docs updated.
-- `config.yaml` sample includes new fields.
-- OpenAPI includes new endpoints.
-- i18n updated when frontend text changed.
-- Security docs updated for high-risk capabilities.
+- Update `README.md`, `README_CN.md`, and `docs/`.
+- Document new fields in `config.example.yaml`.
+- Keep OpenAPI and bilingual frontend text aligned.
+- Document security and upgrade notes for high-risk changes.
+- Ensure the worktree has no keys, databases, logs, or debug build artifacts.
 
-## Release Risk Tiers
-
-| Change | Risk | Must test |
-| --- | --- | --- |
-| Docs/assets | low | links/rendering |
-| Frontend | medium | login, page states, API errors |
-| Handler/API | medium | OpenAPI, auth, errors |
-| Config struct | high | old config compatibility, ApplyConfig |
-| DB schema | high | old DB migration, rollback |
-| Agent/MCP/HITL | high | tools, approvals, streaming |
-| C2/WebShell/Terminal | critical | authorized lab, audit, disable switch |
-
-Release notes should call out risk, not just features.
-
-## Config Compatibility
-
-New fields should:
-
-- have safe defaults;
-- allow old configs to start;
-- be documented in sample `config.yaml`;
-- not cause Web settings to delete unknown fields;
-- be tested via restart and hot-apply paths.
-
-Avoid default-enabling high-risk capabilities.
-
-## Database Changes
-
-SQLite migrations must be:
-
-- compatible with old versions;
-- idempotent after interruption;
-- careful with nullable/default fields;
-- mindful of large indexes and locks;
-- documented with backup instructions.
-
-## Build and Test
+## Build and test
 
 ```bash
-go test ./internal/...
-go test ./cmd/...
-bash scripts/build-pi-runtime.sh
-go build -o cyberstrike-ai ./cmd/server
+cd rust
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --locked -p csai-server
+cd ..
+bash -n run.sh upgrade.sh
+docker compose config --quiet
 ```
 
-Manual smoke:
+Build the standalone host when needed:
 
-```text
-login -> model test -> new chat -> tools -> HITL -> KB -> external MCP -> C2 enable/disable
+```bash
+bash scripts/build-rust-runtime.sh
 ```
+
+For frontend changes:
+
+```bash
+npm ci --prefix web/frontend
+npm run --prefix web/frontend build
+node --test web/frontend/tests/*.test.mjs
+```
+
+## Release contents
+
+Include:
+
+- `csai-server` or source and lockfiles used by `run.sh`
+- `config.example.yaml`
+- `web/static/`
+- `tools/`, `roles/`, `skills/`, `agents/`, `knowledge_base/`
+- `docker/`, `Dockerfile`, `docker-compose.yml`
+- `docs/`, `README.md`, `README_CN.md`, `LICENSE`
+
+Exclude local `data/`, live `config.yaml`, keys, uploads, logs, and `rust/target/debug`.
+
+## Upgrade checks
+
+Before:
+
+1. Stop the service.
+2. Back up `config.yaml`, `data/`, and custom resources.
+3. Record the version and launch method.
+
+After:
+
+1. Start and check health.
+2. Verify login, model tests, and streaming chat.
+3. Verify tool discovery and YAML recipe execution.
+4. Verify knowledge base, external MCP, batch tasks, and deep assessments.
+5. Verify C2/WebShell/Terminal permissions and enable switches.
+6. Review logs, audit, and persisted Runs.
 
 ## Rollback
 
-Restore binary/code, `config.yaml`, and `data/` together. If a new version changed DB schema, replacing only the binary is not a reliable rollback.
+For Git installs:
+
+```bash
+./upgrade.sh --rollback
+```
+
+Otherwise restore code/binary, `config.yaml`, and `data/` together. If the new version changed the database schema, replacing only the binary is not a safe rollback.
+
+## Risk tiers
+
+| Change | Risk | Must test |
+| --- | --- | --- |
+| Docs/assets | low | links and rendering |
+| Frontend | medium | login, states, API errors |
+| HTTP APIs | medium | OpenAPI, permissions, errors |
+| Runtime/providers | high | streaming, tools, approvals, cancellation, retries |
+| Tool recipes | high | arguments, timeout, exit codes, cancellation |
+| Config/database | high | old data, idempotent migrations, backup restore |
+| C2/WebShell/Terminal | critical | authorization, audit, permission, disable switch |
+
+## Compatibility
+
+- New config fields require safe defaults and old-config startup.
+- SQLite migrations must be repeatable and preserve old data.
+- Persisted Run events and tool receipts remain backward-readable.
+- High-risk features default off, with explicit upgrade notes.

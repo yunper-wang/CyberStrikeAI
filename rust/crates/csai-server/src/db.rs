@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
@@ -155,6 +156,16 @@ CREATE TABLE IF NOT EXISTS agent_async_runs (
     updated_at TEXT NOT NULL,
     UNIQUE(user_id, idempotency_key)
 );
+CREATE TABLE IF NOT EXISTS agent_run_events (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    event_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq),
+    FOREIGN KEY (run_id) REFERENCES agent_async_runs(run_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agent_run_events_run
+    ON agent_run_events(run_id, seq);
 CREATE TABLE IF NOT EXISTS operation_evidence (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL,
@@ -238,6 +249,24 @@ pub struct Message {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunRecord {
+    pub run_id: String,
+    #[serde(skip)]
+    pub user_id: String,
+    #[serde(skip)]
+    pub idempotency_key: String,
+    #[serde(skip)]
+    pub fingerprint: String,
+    pub conversation_id: String,
+    pub assistant_message_id: String,
+    pub status: String,
+    pub result: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct UserAuthRow {
     pub id: String,
@@ -290,7 +319,156 @@ impl Database {
             .await?;
         self.ensure_c2_security_columns().await?;
         self.ensure_plugin_embed_sessions().await?;
+        self.recover_interrupted_agent_runs().await?;
         Ok(())
+    }
+
+    async fn recover_interrupted_agent_runs(&self) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let result = serde_json::json!({
+            "error": "server restarted before completion"
+        })
+        .to_string();
+        sqlx::query(
+            r#"
+            UPDATE agent_async_runs
+            SET status = 'interrupted', result = ?, updated_at = ?
+            WHERE status IN ('accepted', 'running', 'waiting')
+            "#,
+        )
+        .bind(result)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn create_agent_run(&self, record: &AgentRunRecord) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        sqlx::query(
+            r#"
+            INSERT INTO agent_async_runs(
+                run_id, user_id, idempotency_key, fingerprint, conversation_id,
+                assistant_message_id, status, result, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&record.run_id)
+        .bind(&record.user_id)
+        .bind(&record.idempotency_key)
+        .bind(&record.fingerprint)
+        .bind(&record.conversation_id)
+        .bind(&record.assistant_message_id)
+        .bind(&record.status)
+        .bind(record.result.to_string())
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn find_agent_run_by_key(
+        &self,
+        user_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<AgentRunRecord>, DatabaseError> {
+        let row = sqlx::query(
+            r#"
+            SELECT run_id, user_id, idempotency_key, fingerprint, conversation_id,
+                   assistant_message_id, status, result, created_at, updated_at
+            FROM agent_async_runs
+            WHERE user_id = ? AND idempotency_key = ?
+            "#,
+        )
+        .bind(user_id)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(agent_run_from_row))
+    }
+
+    pub async fn get_agent_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<AgentRunRecord>, DatabaseError> {
+        let row = sqlx::query(
+            r#"
+            SELECT run_id, user_id, idempotency_key, fingerprint, conversation_id,
+                   assistant_message_id, status, result, created_at, updated_at
+            FROM agent_async_runs
+            WHERE run_id = ?
+            "#,
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(agent_run_from_row))
+    }
+
+    pub async fn finish_agent_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        result: &Value,
+        assistant_message_id: Option<&str>,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        sqlx::query(
+            r#"
+            UPDATE agent_async_runs
+            SET status = ?, result = ?, updated_at = ?,
+                assistant_message_id = COALESCE(?, assistant_message_id)
+            WHERE run_id = ?
+            "#,
+        )
+        .bind(status)
+        .bind(result.to_string())
+        .bind(now)
+        .bind(assistant_message_id)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn append_agent_run_event(
+        &self,
+        run_id: &str,
+        sequence: u64,
+        event: &Value,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        sqlx::query(
+            r#"
+            INSERT INTO agent_run_events(run_id, seq, event_json, created_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(run_id, seq) DO UPDATE SET event_json = excluded.event_json
+            "#,
+        )
+        .bind(run_id)
+        .bind(sequence as i64)
+        .bind(event.to_string())
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_agent_run_events(&self, run_id: &str) -> Result<Vec<Value>, DatabaseError> {
+        let rows = sqlx::query(
+            "SELECT event_json FROM agent_run_events WHERE run_id = ? ORDER BY seq ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let raw: String = row.get("event_json");
+                serde_json::from_str(&raw).ok()
+            })
+            .collect())
     }
 
     async fn ensure_plugin_embed_sessions(&self) -> Result<(), DatabaseError> {
@@ -1040,6 +1218,24 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+}
+
+fn agent_run_from_row(row: sqlx::sqlite::SqliteRow) -> AgentRunRecord {
+    let raw_result: String = row.get("result");
+    let result = serde_json::from_str(&raw_result)
+        .unwrap_or_else(|_| serde_json::json!({ "raw": raw_result }));
+    AgentRunRecord {
+        run_id: row.get("run_id"),
+        user_id: row.get("user_id"),
+        idempotency_key: row.get("idempotency_key"),
+        fingerprint: row.get("fingerprint"),
+        conversation_id: row.get("conversation_id"),
+        assistant_message_id: row.get("assistant_message_id"),
+        status: row.get("status"),
+        result,
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
     }
 }
 

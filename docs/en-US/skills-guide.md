@@ -64,7 +64,6 @@ For SSRF, a Skill describes the test procedure; the KB stores metadata addresses
 
 ## Source Anchors
 
-- Validation: `internal/skillpackage/validate.go`
-- Service: `internal/skillpackage/service.go`
-- Pi Skills: `internal/multiagent/pi_local_tools.go`
-- Handler: `internal/handler/skills.go`
+- Validation, storage and packaging: `rust/crates/csai-server/src/skills.rs`
+- Runtime integration: `rust/crates/csai-server/src/runtime_tools.rs`
+- Handler and routes: `rust/crates/csai-server/src/server.rs`

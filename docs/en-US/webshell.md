@@ -61,8 +61,7 @@ Do not put write/execute tools in a global allowlist.
 
 ## Source Anchors
 
-- Handler: `internal/handler/webshell.go`
-- Context: `internal/handler/webshell_context.go`
-- Probe: `internal/handler/webshell_probe.go`
-- Encoding/OS tests: `internal/handler/webshell_encoding_test.go`, `internal/handler/webshell_os_test.go`
-- Tool registration: `internal/app/app.go`
+- WebShell handlers, encoding and execution: `rust/crates/csai-server/src/webshell.rs`
+- Persistence: `rust/crates/csai-server/src/db.rs`
+- Runtime tools: `rust/crates/csai-server/src/runtime_tools.rs`
+- HTTP routes: `rust/crates/csai-server/src/server.rs`

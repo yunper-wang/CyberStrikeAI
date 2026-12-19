@@ -25,8 +25,7 @@ config.yaml.backup
 # Upgrade / settings backups
 .upgrade-backup/
 
-# Agent runtime task boards (including legacy data, under skills_dir)
-skills/.eino/
+# Agent runtime task boards under skills_dir
 skills/.pi/
 
 # Build outputs
@@ -69,9 +68,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# Go
-/vendor/
-
 # Node / browser extension
 node_modules/
 /web/frontend/test-results/
@@ -84,6 +80,4 @@ desktop.ini
 .idea/
 .vscode/
 
-# Worktrees may reuse dependency directories through local symlinks.
-/runtime/pi/node_modules
 /web/frontend/node_modules
