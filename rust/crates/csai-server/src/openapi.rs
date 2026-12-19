@@ -78,9 +78,13 @@ fn routes() -> Vec<(&'static str, &'static str, &'static str)> {
 }
 
 pub async fn openapi_spec(
+    authenticated: Authenticated,
     headers: HeaderMap,
     uri: Uri,
-) -> Json<Value> {
+) -> Result<Json<Value>, ApiError> {
+    if !authenticated.0.has_permission("chat:read") {
+        return Err(ApiError::Forbidden("missing permission: chat:read".into()));
+    }
     let scheme = headers
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
@@ -106,7 +110,7 @@ pub async fn openapi_spec(
         }
     }
 
-    Json(json!({
+    Ok(Json(json!({
         "openapi": "3.0.0",
         "info": {
             "title": "CyberStrikeAI API",
@@ -142,7 +146,7 @@ pub async fn openapi_spec(
         },
         "security": [{ "bearerAuth": [] }],
         "paths": paths
-    }))
+    })))
 }
 
 pub async fn conversation_results(

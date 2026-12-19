@@ -3012,7 +3012,17 @@ async fn openapi_exposes_core_contract_and_conversation_results_are_scoped() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
 
-    let (status, spec) = call(&app, Method::GET, "/api/openapi/spec", None, None).await;
+    let (status, unauthorized) = call(&app, Method::GET, "/api/openapi/spec", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauthorized}");
+
+    let (status, spec) = call(
+        &app,
+        Method::GET,
+        "/api/openapi/spec",
+        Some(&token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{spec}");
     assert_eq!(spec["openapi"], "3.0.0");
     assert_eq!(spec["info"]["title"], "CyberStrikeAI API");
