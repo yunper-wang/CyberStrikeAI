@@ -3482,3 +3482,110 @@ async fn workflow_executes_real_nodes_and_resumes_after_hitl_approval() {
         .iter()
         .any(|node| node == "Answer"));
 }
+
+#[tokio::test]
+async fn asm_manages_resources_tasks_results_and_imports() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, resource) = call(
+        &app,
+        Method::POST,
+        "/api/asm/resources",
+        Some(&token),
+        Some(json!({
+            "name": "Primary FOFA",
+            "provider": "fofa",
+            "base_url": "http://127.0.0.1:9",
+            "credential": "secret-value"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{resource}");
+    assert_eq!(resource["secret_set"], true);
+    assert!(resource.get("credential").is_none());
+    let resource_id = resource["id"].as_str().expect("resource id");
+
+    let (status, profile) = call(
+        &app,
+        Method::GET,
+        &format!("/api/asm/resources/{resource_id}/task-profile"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(profile["supports_templates"], true);
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/resources/{resource_id}/tasks"),
+        Some(&token),
+        Some(json!({
+            "name": "External benchmark",
+            "target": "example.com",
+            "options": { "ports": "80,443" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let task_id = created["task"]["id"].as_str().expect("task id");
+
+    let (status, synced) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/tasks/{task_id}/sync"),
+        Some(&token),
+        Some(json!({
+            "status": "completed",
+            "items": [
+                {
+                    "asset_type": "asset",
+                    "item_key": "example.com:443",
+                    "payload": { "host": "example.com", "port": 443, "protocol": "https", "title": "Example" }
+                },
+                {
+                    "asset_type": "vulnerability",
+                    "item_key": "tls-1",
+                    "payload": { "title": "Weak TLS policy", "severity": "medium", "target": "example.com:443" }
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{synced}");
+
+    let (status, assets) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/tasks/{task_id}/import-assets"),
+        Some(&token),
+        Some(json!({ "asset_types": ["asset"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assets}");
+    assert_eq!(assets["imported"], 1);
+
+    let (status, vulns) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/tasks/{task_id}/import-vulnerabilities"),
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{vulns}");
+    assert_eq!(vulns["imported"], 1);
+
+    let (status, results) = call(
+        &app,
+        Method::GET,
+        &format!("/api/asm/tasks/{task_id}/results?asset_type=asset"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{results}");
+    assert_eq!(results["items"].as_array().unwrap().len(), 1);
+    assert_eq!(results["items"][0]["payload"]["port"], 443);
+}

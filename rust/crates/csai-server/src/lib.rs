@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attack_chain;
+pub mod asm;
 pub mod auth;
 pub mod batch;
 pub mod chat_uploads;

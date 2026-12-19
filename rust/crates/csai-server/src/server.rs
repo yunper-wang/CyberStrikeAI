@@ -437,6 +437,70 @@ pub fn router(state: AppState) -> Router {
             post(crate::external_mcp::approve_external_mcp_trust),
         )
         .route(
+            "/api/asm/resources",
+            get(crate::asm::list_resources).post(crate::asm::create_resource),
+        )
+        .route(
+            "/api/asm/resources/{id}",
+            axum::routing::put(crate::asm::update_resource).delete(crate::asm::delete_resource),
+        )
+        .route(
+            "/api/asm/resources/{id}/test",
+            post(crate::asm::test_resource),
+        )
+        .route(
+            "/api/asm/resources/{id}/task-profile",
+            get(crate::asm::task_profile),
+        )
+        .route(
+            "/api/asm/resources/{id}/task-options",
+            get(crate::asm::task_options),
+        )
+        .route(
+            "/api/asm/resources/{id}/templates",
+            post(crate::asm::create_template),
+        )
+        .route(
+            "/api/asm/resources/{id}/tasks",
+            post(crate::asm::create_task),
+        )
+        .route(
+            "/api/asm/agent-continuations",
+            get(crate::asm::list_continuations),
+        )
+        .route("/api/asm/tasks", get(crate::asm::list_tasks))
+        .route("/api/asm/tasks/{id}", get(crate::asm::get_task))
+        .route("/api/asm/tasks/{id}/sync", post(crate::asm::sync_task))
+        .route("/api/asm/tasks/{id}/stop", post(crate::asm::stop_task))
+        .route(
+            "/api/asm/tasks/{id}/results",
+            get(crate::asm::task_results),
+        )
+        .route(
+            "/api/asm/tasks/{id}/results/detail",
+            get(crate::asm::task_result_detail),
+        )
+        .route(
+            "/api/asm/tasks/{id}/results/sync",
+            post(crate::asm::sync_task),
+        )
+        .route(
+            "/api/asm/tasks/{id}/screenshots/sync",
+            post(crate::asm::sync_screenshots),
+        )
+        .route(
+            "/api/asm/tasks/{id}/import-assets",
+            post(crate::asm::import_assets),
+        )
+        .route(
+            "/api/asm/tasks/{id}/import-vulnerabilities",
+            post(crate::asm::import_vulnerabilities),
+        )
+        .route(
+            "/api/asm/screenshots/{id}/content",
+            get(crate::asm::screenshot_content),
+        )
+        .route(
             "/api/attack-chain/{conversation_id}",
             get(crate::attack_chain::get_attack_chain),
         )
