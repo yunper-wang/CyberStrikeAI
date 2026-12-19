@@ -9,6 +9,7 @@ pub mod db;
 pub mod hitl;
 pub mod knowledge;
 pub mod markdown_agents;
+pub mod notifications;
 pub mod operations;
 pub mod projects;
 pub mod rbac;

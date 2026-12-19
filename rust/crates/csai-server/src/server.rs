@@ -307,6 +307,14 @@ pub fn router(state: AppState) -> Router {
                 .delete(crate::workflows::delete_workflow),
         )
         .route(
+            "/api/notifications/summary",
+            get(crate::notifications::notification_summary),
+        )
+        .route(
+            "/api/notifications/read",
+            post(crate::notifications::mark_notifications_read),
+        )
+        .route(
             "/api/projects/dashboard-summary",
             get(project_dashboard_summary),
         )

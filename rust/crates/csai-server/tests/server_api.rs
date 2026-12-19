@@ -2535,3 +2535,98 @@ async fn workflows_validate_dry_run_crud_and_resume_runs() {
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
 }
+
+#[tokio::test]
+async fn notifications_aggregate_events_and_persist_read_state() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let now = csai_server::db::sqlite_time_now();
+    sqlx::query(
+        r#"
+        INSERT INTO hitl_interrupts
+            (id, conversation_id, mode, tool_name, status, created_at)
+        VALUES ('hitl-1', 'conversation-1', 'ask', 'shell', 'pending', ?)
+        "#,
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO vulnerabilities
+            (id, title, severity, status, created_at, updated_at)
+        VALUES ('vuln-1', 'Critical RCE', 'critical', 'open', ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO tool_executions
+            (id, tool_name, arguments, status, start_time, created_at)
+        VALUES ('exec-1', 'nmap', '{}', 'failed', ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO c2_events
+            (id, level, category, session_id, message, created_at)
+        VALUES ('event-1', 'info', 'session_online', 'session-1', 'beacon online', ?)
+        "#,
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+
+    let (status, summary) = call(
+        &app,
+        Method::GET,
+        "/api/notifications/summary?limit=50",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["counts"]["hitlPending"], 1);
+    assert_eq!(summary["counts"]["newCriticalVulns"], 1);
+    assert_eq!(summary["counts"]["failedExecutions"], 1);
+    assert_eq!(summary["counts"]["c2SessionOnline"], 1);
+    assert_eq!(summary["items"].as_array().unwrap().len(), 4);
+    assert_eq!(summary["p0Count"], 4);
+
+    let (status, marked) = call(
+        &app,
+        Method::POST,
+        "/api/notifications/read",
+        Some(&token),
+        Some(json!({
+            "eventIds": ["vuln:vuln-1", "exec_failed:exec-1", "c2evt:event-1", "hitl:hitl-1"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(marked["marked"], 3);
+
+    let (status, summary) = call(
+        &app,
+        Method::GET,
+        "/api/notifications/summary?limit=50",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["items"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["items"][0]["id"], "hitl:hitl-1");
+    assert_eq!(summary["unreadCount"], 1);
+}
