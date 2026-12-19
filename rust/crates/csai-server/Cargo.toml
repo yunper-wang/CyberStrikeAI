@@ -12,6 +12,7 @@ agent-runtime = { path = "../agent-runtime" }
 agent-session = { path = "../agent-session" }
 agent-tools = { path = "../agent-tools" }
 axum.workspace = true
+base64 = "0.22"
 bcrypt.workspace = true
 chrono.workspace = true
 hex.workspace = true

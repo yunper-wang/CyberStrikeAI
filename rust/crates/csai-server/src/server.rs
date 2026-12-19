@@ -97,6 +97,7 @@ pub enum ApiError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    BadGateway(String),
     PreconditionRequired(String),
     ServiceUnavailable(String),
     Internal(String),
@@ -110,6 +111,7 @@ impl IntoResponse for ApiError {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::BadGateway(message) => (StatusCode::BAD_GATEWAY, message),
             Self::PreconditionRequired(message) => {
                 (StatusCode::PRECONDITION_REQUIRED, message)
             }
@@ -222,6 +224,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/config/web-search/test",
             post(crate::web_search::test_web_search),
+        )
+        .route("/api/fofa/search", post(crate::fofa::search))
+        .route(
+            "/api/fofa/parse",
+            post(crate::fofa::parse_natural_language),
         )
         .route("/api/config/tools", get(config_tools))
         .route("/api/config/tools/{name}/schema", get(config_tool_schema))

@@ -3144,3 +3144,85 @@ async fn web_search_settings_preserve_secrets_mask_views_and_clear_keys() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
 }
+
+async fn mock_fofa_search(
+    axum::extract::Query(query): axum::extract::Query<
+        std::collections::HashMap<String, String>,
+    >,
+) -> axum::Json<Value> {
+    axum::Json(json!({
+        "error": false,
+        "size": query.get("size").and_then(|value| value.parse::<i64>().ok()).unwrap_or(0),
+        "page": query.get("page").and_then(|value| value.parse::<i64>().ok()).unwrap_or(0),
+        "total": 1,
+        "results": [["https://service.example.test", "203.0.113.10", "443"]]
+    }))
+}
+
+#[tokio::test]
+async fn fofa_parse_and_proxy_search_use_configured_provider() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, parsed) = call(
+        &app,
+        Method::POST,
+        "/api/fofa/parse",
+        Some(&token),
+        Some(json!({
+            "provider": "fofa",
+            "text": "查找美国端口 443 的 nginx 服务"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{parsed}");
+    let query = parsed["query"].as_str().expect("parsed query");
+    assert!(query.contains("country=\"US\""), "{parsed}");
+    assert!(query.contains("port=443"), "{parsed}");
+    assert!(query.contains("app=\"nginx\""), "{parsed}");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock FOFA");
+    let address = listener.local_addr().expect("mock FOFA address");
+    let mock = Router::new().route("/fofa", axum::routing::get(mock_fofa_search));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock).await.expect("serve mock FOFA");
+    });
+    let (status, configured) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "fofa": {
+                "api_key": "test-fofa-key",
+                "base_url": format!("http://{address}/fofa")
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{configured}");
+
+    let (status, searched) = call(
+        &app,
+        Method::POST,
+        "/api/fofa/search",
+        Some(&token),
+        Some(json!({
+            "provider": "fofa",
+            "query": "app=\"nginx\"",
+            "fields": "host,ip,port",
+            "size": 5,
+            "page": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{searched}");
+    assert_eq!(searched["provider"], "fofa");
+    assert_eq!(searched["results_count"], 1);
+    assert_eq!(searched["results"][0]["host"], "https://service.example.test");
+    assert_eq!(searched["results"][0]["ip"], "203.0.113.10");
+    assert_eq!(searched["results"][0]["port"], "443");
+    server.abort();
+}

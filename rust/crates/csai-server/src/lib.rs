@@ -8,6 +8,7 @@ pub mod assets;
 pub mod config;
 pub mod db;
 pub mod external_mcp;
+pub mod fofa;
 pub mod hitl;
 pub mod knowledge;
 pub mod markdown_agents;

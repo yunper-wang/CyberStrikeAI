@@ -97,6 +97,7 @@ cargo run -p csai-server -- --config config.yaml
 - 攻击链：基于真实工具执行和漏洞记录构建目标/工具/漏洞节点及关系边，持久化缓存并按对话权限重放或重建
 - 工具守卫：可配置正则拦截规则、默认保护策略、嵌套参数与 URL 编码检查、ETag 并发版本控制、试匹配与配置持久化
 - 联网搜索：DuckDuckGo、Brave、Tavily、DeepSeek 与 Keenable 适配，密钥脱敏与清除、出口代理校验、受限重定向与响应大小
+- 资产测绘查询：FOFA、ZoomEye、Quake、Shodan 后端代理、分页与字段投影、环境变量密钥解析，以及自然语言到查询语法的确定性转换
 - HITL：会话级审批配置、全局默认模式/审批方/超时、免审批工具白名单、审计 Agent 提示词、待审批列表、决策/忽略与审计日志
 - 批量任务：队列与子任务持久化 CRUD、批量元数据/调度配置、按并发度调用 Rust Runtime 执行、暂停/重跑/单任务执行
 - 旧 Agent 入口兼容：`/api/agent`、`/api/eino-agent` 及 `runs` 提交/状态查询复用 Rust Runtime

@@ -345,6 +345,7 @@ fn definition_from_row(row: &sqlx::sqlite::SqliteRow) -> Value {
             ApiError::BadRequest(message)
             | ApiError::NotFound(message)
             | ApiError::Conflict(message)
+            | ApiError::BadGateway(message)
             | ApiError::PreconditionRequired(message)
             | ApiError::Forbidden(message)
             | ApiError::Unauthorized(message)
