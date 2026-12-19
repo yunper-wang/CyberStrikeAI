@@ -1,0 +1,120 @@
+apiVersion: plugins.csai.io/v1
+kind: WebPlugin
+metadata:
+  id: full-chain-sentinel
+  title: 全链哨兵 (Full-Chain-Sentinel)
+  summary: 知攻善防实验室出品的渗透测试 Agent 平台（覆盖 Web、小程序、Android/iOS 安全测试、流量重放与开源漏洞监测），支持自动复用 CSAI 模型设置。
+  version: "2.3.7"
+  repository: https://github.com/zgsfsec/Full-Chain-Sentinel-System
+  license: MIT
+distribution:
+  - type: release
+    assets:
+      - os: linux
+        arch: amd64
+        name: sentinel-web-linux-x64.tar.gz
+        format: tar_gz
+        stripComponents: 1
+        entrypoint: sentinel-web
+        sha256: 9f52af9106944241ac791f6f0dd8d9c5f86579df16663555eb6a4945494a6ea2
+        url: https://github.com/zgsfsec/Full-Chain-Sentinel-System/releases/download/v2.3.7/sentinel-web-linux-x64.tar.gz
+      - os: linux
+        arch: arm64
+        name: sentinel-web-linux-arm64.tar.gz
+        format: tar_gz
+        stripComponents: 1
+        entrypoint: sentinel-web
+        sha256: d74776ae3a412567b251321006284ed41b0d883878e372c80b5410fe3758ce5e
+        url: https://github.com/zgsfsec/Full-Chain-Sentinel-System/releases/download/v2.3.7/sentinel-web-linux-arm64.tar.gz
+      - os: darwin
+        arch: arm64
+        name: sentinel-web-darwin-arm64.tar.gz
+        format: tar_gz
+        stripComponents: 1
+        entrypoint: sentinel-web
+        sha256: 816687a8489a658a1ca93146492e71b8d20a4f783efe582a1c0c2fcdf0c199a0
+        url: https://github.com/zgsfsec/Full-Chain-Sentinel-System/releases/download/v2.3.7/sentinel-web-darwin-arm64.tar.gz
+      - os: darwin
+        arch: amd64
+        name: sentinel-web-darwin-x64.tar.gz
+        format: tar_gz
+        stripComponents: 1
+        entrypoint: sentinel-web
+        sha256: 8e39a41cd143a44e5234b310b604025a3129187f45e221601b6bc35bee72750f
+        url: https://github.com/zgsfsec/Full-Chain-Sentinel-System/releases/download/v2.3.7/sentinel-web-darwin-x64.tar.gz
+      - os: windows
+        arch: amd64
+        name: sentinel-web-windows-x64.zip
+        format: zip
+        stripComponents: 0
+        entrypoint: sentinel-web.exe
+        sha256: 96404b1dbaa62beb1a5be2d9b0e35fc734b4569c36f1536299ce4af617fa3d9d
+        url: https://github.com/zgsfsec/Full-Chain-Sentinel-System/releases/download/v2.3.7/sentinel-web-windows-x64.zip
+launch:
+  entrypoint: sentinel-web
+  args:
+    - --no-tls
+    - --no-gate
+  env:
+    SENTINEL_HOST: listen_host
+    SENTINEL_PORT: listen_port
+    SENTINEL_CODING_AGENT_DIR: data_dir
+web:
+  route: root
+  entryPath: /
+  healthPath: /api/auth/state
+  allowHealthRedirect: true
+  sse: true
+  websocket: true
+access:
+  mode: plugin_login
+llm:
+  selection: single_active
+  bindings:
+    - protocol: openai_chat
+      providerValue: openai-completions
+      env:
+        OPENAI_API_KEY: gateway_token
+        OPENAI_BASE_URL: gateway_v1_url
+      configTemplate:
+        path: models.json
+        targetDir: data
+        merge: true
+        format: json
+        defaults:
+          /providers/zg-endpoint/name: CSAI 模型网关
+          /providers/zg-endpoint/models/0/input:
+            - text
+            - image
+        values:
+          /providers/zg-endpoint/baseUrl: gateway_v1_url
+          /providers/zg-endpoint/apiKey: gateway_token
+          /providers/zg-endpoint/api: provider
+          /providers/zg-endpoint/models/0/id: model_alias
+          /providers/zg-endpoint/models/0/name: model_alias
+    - protocol: anthropic_messages
+      providerValue: anthropic-messages
+      env:
+        ANTHROPIC_API_KEY: gateway_token
+        ANTHROPIC_BASE_URL: gateway_root_url
+      configTemplate:
+        path: models.json
+        targetDir: data
+        merge: true
+        format: json
+        defaults:
+          /providers/zg-endpoint/name: CSAI 模型网关
+          /providers/zg-endpoint/models/0/input:
+            - text
+            - image
+        values:
+          /providers/zg-endpoint/baseUrl: gateway_root_url
+          /providers/zg-endpoint/apiKey: gateway_token
+          /providers/zg-endpoint/api: provider
+          /providers/zg-endpoint/models/0/id: model_alias
+          /providers/zg-endpoint/models/0/name: model_alias
+permissions:
+  persistentData: true
+  modelGateway: true
+  egress:
+    - managed_model_gateway

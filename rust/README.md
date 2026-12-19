@@ -1,6 +1,6 @@
 # CyberStrikeAI Rust Runtime 与后端迁移
 
-这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，已覆盖 Go 主路由表中的全部 HTTP API，并提供 C2、WebShell、机器人、凭据加密、终端和系统更新等产品接口；Go 实现继续作为 Plugin Hub 运行时、静态前端和兼容回滚路径保留。
+这里包含 CyberStrikeAI 的 Rust 原生 Agent Runtime，以及可直接启动的 Rust 后端服务 `csai-server`。`csai-server` 复用现有 SQLite 结构和 YAML 配置，已覆盖 Go 主路由表以及独立的 Plugin Hub 路由，并提供 C2、WebShell、机器人、凭据加密、终端、静态前端和系统更新等产品接口；Go 实现作为兼容启动路径与回滚参考保留。
 
 ## 结构
 
@@ -31,7 +31,7 @@ agent_runtime:
 bash scripts/build-rust-runtime.sh
 ```
 
-Go 侧把 `RunRequest`、模型配置、历史消息与工具定义写入 Rust `agent-host --stdio-bridge`，Rust 运行时通过 `tool_call` / `tool_result` 记录把工具执行回调给 Go。工具执行、HITL、沙箱、证据和模型渠道配置仍由 Go 持有。
+这是 Go 宿主的兼容嵌入模式：Go 侧把 `RunRequest`、模型配置、历史消息与工具定义写入 Rust `agent-host --stdio-bridge`，Rust 运行时通过 `tool_call` / `tool_result` 记录把工具执行回调给 Go。独立运行 `csai-server` 时不经过 Go，Rust 服务直接持有内置工具注册表、HITL、执行回执、沙箱边界和模型渠道配置。
 
 ## 已实现
 
@@ -109,12 +109,14 @@ cargo run -p csai-server -- --config config.yaml
 - 事件重放与实时输出：`GET /api/runtime/runs/{run_id}/events`，返回 `application/x-ndjson`，先重放历史事件再持续推送，最终输出 `completed` / `failed` / `timed_out`
 - Run 控制：`POST /api/runtime/runs/{run_id}/control`，支持 `cancel`、`steer`、`approve`、`deny`
 - 工具发现：`GET /api/runtime/tools`
-- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon` 会在配置地址真实监听并支持 token 鉴权、任务领取、结果回传和优雅停止，鉴权使用 SHA-256 摘要，payload 所需凭据以 AES-256-GCM 加密保存；生成的 bash/Python/PowerShell/curl oneliner 可直接完成鉴权 check-in
+- C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon`、`https_beacon`、`websocket`、`tcp_reverse` 均会真实监听并支持鉴权、任务领取、结果回传和优雅停止；HTTPS 支持自签或配置证书，WebSocket 与 TCP 使用 AES-256-GCM 保护协议帧，监听器 implant token 以 AES-256-GCM 加密落库并兼容旧数据迁移；生成的 bash/Python/PowerShell/curl oneliner 与 bootstrap payload 可直接完成鉴权 check-in
 - WebShell：连接 CRUD、连接测试、执行历史、命令执行、文件读写，支持 UTF-8、GBK、GB18030 与 base64 输出解码
 - 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口
 - 项目凭据：AES-256-GCM 加密存储、随机 96-bit nonce、版本化密文格式、脱敏视图和撤销
 - 终端与 MCP：终端执行、SSE 输出、WebSocket 会话，以及 `/api/mcp` 兼容入口
-- 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、回滚、来源配置和任务记录
+- Plugin Hub：内置/自定义目录、Manifest 与安装计划 JSON Schema 校验、GitHub 来源检查、Release/Git/容器安装驱动、后台操作队列与幂等键、Native 进程和 Docker Compose 生命周期、健康检查与日志 JSON/SSE、Embed ticket/Cookie 会话与路径代理、LLM 网关协议转换及供应商鉴权替换、模型绑定与并发/RPM/Token 配额
+- 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、回滚、来源配置、任务记录和优雅重启
+- 静态前端：从 `server.static_dir` 托管现有前端资源，支持 SPA fallback、`/api-docs` 跳转和 API 404 JSON 响应
 - 健康检查：`GET /health`、`GET /healthz`
 
 Runtime 直接持有 Rust `agent-builtin-tools` 注册表，不再依赖 Go 工具回调。默认工具为 `read_file`、`write_file`、`list_files`、`grep`，全部限制在 `agent.workspace_root_dir` 内并阻止路径穿越与符号链接逃逸：
@@ -134,16 +136,17 @@ agent:
 
 ### 迁移状态与边界
 
-`csai-server` 已覆盖认证、RBAC、资源隔离、对话、项目/资产/漏洞、工作流、深度测评、ASM、C2、WebShell、机器人、深度测评报告接口、知识库、文件工作区、配置目录、通知、MCP、攻击链、终端、系统更新、审计监控和原生 Agent 执行主链路。对 `internal/app/app.go` 主路由表做静态对比后，381 条 Go 路由均有对应 Rust 路由；`/api-docs` 是前端页面跳转，仍由前端托管。
+`csai-server` 已覆盖认证、RBAC、资源隔离、对话、项目/资产/漏洞、工作流、深度测评、ASM、C2、WebShell、机器人、深度测评报告接口、知识库、文件工作区、配置目录、通知、MCP、攻击链、终端、系统更新、审计监控、Plugin Hub、静态前端和原生 Agent 执行主链路。对 Go 主路由表及 Plugin Hub 路由做静态核对后，均已有对应 Rust 实现。
 
-以下能力保留明确的产品边界，不与主路由表混淆：
+以下能力保留明确的运行环境边界：
 
-- Plugin Hub 通过独立的 `PluginHandler.Register` 挂载 `/api/plugins/*`，涉及插件仓库检查、制品安装、进程租约、Web proxy、模型网关和容器隔离，仍由 Go Plugin Hub 提供；Rust 主服务未声称兼容这组接口。
-- C2 监听器管理 API 和 HTTP Beacon 已落地；`tcp_reverse`、`https_beacon`、`websocket` 监听器当前会返回明确的不可启动错误，不能视为完整传输实现。
-- C2 payload build 当前生成 bootstrap 文本制品；二进制编译、上传下载和高级 beacon 协议仍属于后续独立安全能力。
-- 系统更新可执行 Git 检查、快进和回滚，但进程重启交由部署侧 supervisor；静态前端仍由现有 Go/前端资源层提供。
+- Plugin 的 Release/Git 制品必须由插件仓库提供可验证的入口或资源；容器驱动要求本机可用 Docker 与 Docker Compose，服务不会代为安装或提供插件二进制。
+- Plugin Embed 会话保存在进程内，服务重启或插件 generation 变化后需要重新签发 ticket；这是有意的短会话访问控制。
+- C2 的 HTTP 传输应部署在受信网络或前置 TLS 后使用；需要传输加密时使用 `https_beacon`、`websocket` 或 `tcp_reverse`。
+- C2 payload build 生成可审计、可直接运行的 Python/PowerShell bootstrap 制品和 oneliner，不在服务内交叉编译各平台原生二进制；调用方可根据目标环境二次封装。
+- 系统更新可执行 Git 检查、快进、回滚并触发当前进程优雅重启；外部进程托管与主机级恢复仍由部署环境负责。
 
-因此，当前适合以 Rust 服务承担 API 与 Agent 主链路，同时保留 Go 作为 Plugin Hub 和回滚路径；在上述边界闭合前，不应删除 Go 实现。
+因此，Rust 服务现在可以承担完整后端 API、Agent 主链路、Plugin Hub 与 C2 运行时；Go 实现仅作为默认兼容启动方式和迁移回滚参考保留。
 
 ## 宿主协议
 

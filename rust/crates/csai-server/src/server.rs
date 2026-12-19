@@ -1,20 +1,23 @@
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use axum::extract::{FromRequestParts, Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::watch;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::services::ServeDir;
 
 use crate::auth::{AuthError, AuthService, Session, hash_password};
 use crate::assets::{Asset, AssetBulkPatch, AssetFilter};
@@ -45,6 +48,36 @@ pub struct AppState {
     pub external_mcp: crate::external_mcp::ExternalMcpManager,
     pub tool_guard: crate::tool_guard::ToolGuardState,
     pub web_search: crate::web_search::WebSearchState,
+    pub lifecycle: ServerLifecycle,
+}
+
+#[derive(Clone)]
+pub struct ServerLifecycle {
+    restart_tx: watch::Sender<bool>,
+    restart_requested: Arc<AtomicBool>,
+}
+
+impl ServerLifecycle {
+    fn new() -> Self {
+        let (restart_tx, _) = watch::channel(false);
+        Self {
+            restart_tx,
+            restart_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn subscribe_restart(&self) -> watch::Receiver<bool> {
+        self.restart_tx.subscribe()
+    }
+
+    pub fn request_restart(&self) {
+        self.restart_requested.store(true, Ordering::SeqCst);
+        let _ = self.restart_tx.send(true);
+    }
+
+    pub fn restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
+    }
 }
 
 impl AppState {
@@ -89,6 +122,7 @@ impl AppState {
             external_mcp,
             tool_guard,
             web_search,
+            lifecycle: ServerLifecycle::new(),
         })
     }
 }
@@ -106,9 +140,11 @@ pub enum ApiError {
     Unauthorized(String),
     Forbidden(String),
     BadRequest(String),
+    UnprocessableEntity(String),
     NotFound(String),
     Conflict(String),
     BadGateway(String),
+    TooManyRequests(String),
     PreconditionRequired(String),
     ServiceUnavailable(String),
     Internal(String),
@@ -120,9 +156,11 @@ impl std::fmt::Display for ApiError {
             Self::Unauthorized(message)
             | Self::Forbidden(message)
             | Self::BadRequest(message)
+            | Self::UnprocessableEntity(message)
             | Self::NotFound(message)
             | Self::Conflict(message)
             | Self::BadGateway(message)
+            | Self::TooManyRequests(message)
             | Self::PreconditionRequired(message)
             | Self::ServiceUnavailable(message)
             | Self::Internal(message) => message,
@@ -137,9 +175,11 @@ impl IntoResponse for ApiError {
             Self::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message),
             Self::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            Self::UnprocessableEntity(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
             Self::BadGateway(message) => (StatusCode::BAD_GATEWAY, message),
+            Self::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
             Self::PreconditionRequired(message) => {
                 (StatusCode::PRECONDITION_REQUIRED, message)
             }
@@ -196,6 +236,7 @@ impl FromRequestParts<AppState> for Authenticated {
 
 pub fn router(state: AppState) -> Router {
     let cors = cors_layer(&state.config);
+    let static_dir = PathBuf::from(&state.config.server.static_dir);
     let c2 = crate::c2::router().route_layer(axum::middleware::from_fn_with_state(
         state.clone(),
         crate::c2::require_permission,
@@ -204,6 +245,11 @@ pub fn router(state: AppState) -> Router {
         crate::webshell::router().route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::webshell::require_permission,
+        ));
+    let plugin =
+        crate::plugin::router().route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::plugin::require_permission,
         ));
     Router::new()
         .route("/health", get(health))
@@ -924,8 +970,47 @@ pub fn router(state: AppState) -> Router {
         .merge(webshell)
         .merge(crate::robot::router())
         .merge(crate::compat::router())
+        .merge(plugin)
+        .nest_service("/static", ServeDir::new(static_dir))
+        .route("/api-docs", get(api_docs_redirect))
+        .route("/api/{*path}", any(api_route_not_found))
+        .fallback(spa_index)
         .layer(cors)
         .with_state(state)
+}
+
+async fn api_docs_redirect() -> Response {
+    (
+        StatusCode::FOUND,
+        [(axum::http::header::LOCATION, "/#/api-docs")],
+    )
+        .into_response()
+}
+
+async fn api_route_not_found() -> ApiError {
+    ApiError::NotFound("API route not found".into())
+}
+
+async fn spa_index(State(state): State<AppState>, method: Method) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let index = PathBuf::from(&state.config.server.static_dir)
+        .join("app")
+        .join("index.html");
+    match tokio::fs::read(index).await {
+        Ok(body) => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(CACHE_CONTROL, "no-cache")
+            .body(Body::from(body))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "frontend static assets are not installed"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn health() -> Json<Value> {

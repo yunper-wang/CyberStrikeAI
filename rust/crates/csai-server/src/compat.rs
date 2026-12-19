@@ -3194,17 +3194,18 @@ async fn system_update_apply(
 }
 
 async fn system_update_restart(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     authenticated: Authenticated,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     require(&authenticated, "update:apply")?;
+    state.lifecycle.request_restart();
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "accepted": true,
             "restartRequired": true,
-            "restartSupported": false,
-            "message": "Rust 服务已准备重启；请由进程管理器重启当前服务进程。",
+            "restartSupported": true,
+            "message": "Rust 服务正在优雅停止并重新执行当前进程。",
         })),
     ))
 }

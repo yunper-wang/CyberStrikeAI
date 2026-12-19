@@ -19,6 +19,7 @@ pub mod markdown_agents;
 pub mod notifications;
 pub mod openapi;
 pub mod operations;
+pub mod plugin;
 pub mod projects;
 pub mod rbac;
 pub mod robot;

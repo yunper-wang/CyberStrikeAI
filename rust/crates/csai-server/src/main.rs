@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Command;
 
 use csai_server::{AppConfig, AppState, router};
 use tokio::net::TcpListener;
@@ -80,10 +81,49 @@ async fn run() -> Result<(), String> {
         "CyberStrikeAI Rust server listening on http://{local_address} (database: {})",
         config.database.path
     );
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
+    let mut restart_rx = state.lifecycle.subscribe_restart();
+    axum::serve(listener, router(state.clone()))
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = async {
+                    while !*restart_rx.borrow() {
+                        if restart_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        })
         .await
-        .map_err(|error| format!("HTTP server failed: {error}"))
+        .map_err(|error| format!("HTTP server failed: {error}"))?;
+    if state.lifecycle.restart_requested() {
+        restart_process()?;
+    }
+    Ok(())
+}
+
+fn restart_process() -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("failed to resolve current executable: {error}"))?;
+    let mut command = Command::new(&executable);
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = command.exec();
+        Err(format!(
+            "failed to restart {}: {error}",
+            executable.display()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        command
+            .spawn()
+            .map_err(|error| format!("failed to restart {}: {error}", executable.display()))?;
+        std::process::exit(0);
+    }
 }
 
 fn parse_arguments() -> Result<Arguments, String> {

@@ -350,6 +350,8 @@ fn definition_from_row(row: &sqlx::sqlite::SqliteRow) -> Value {
             | ApiError::Forbidden(message)
             | ApiError::Unauthorized(message)
             | ApiError::ServiceUnavailable(message)
+            | ApiError::UnprocessableEntity(message)
+            | ApiError::TooManyRequests(message)
             | ApiError::Internal(message) => message,
         });
     let mut value = json!({

@@ -24,6 +24,7 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub cors_allowed_origins: Vec<String>,
+    pub static_dir: String,
 }
 
 impl Default for ServerConfig {
@@ -32,6 +33,7 @@ impl Default for ServerConfig {
             host: "0.0.0.0".into(),
             port: 8080,
             cors_allowed_origins: Vec::new(),
+            static_dir: "web/static".into(),
         }
     }
 }

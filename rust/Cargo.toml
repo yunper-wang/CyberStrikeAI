@@ -21,15 +21,21 @@ async-trait = "0.1"
 aes = "0.8"
 aes-gcm = "0.10"
 axum = { version = "0.8", features = ["multipart", "ws"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 bcrypt = "0.17"
 cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
 encoding_rs = "0.8"
+flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
-jsonschema = "0.66"
+jsonschema = { version = "0.66", default-features = false }
+url = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rand = "0.8"
+rcgen = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -40,8 +46,10 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
+tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
+tar = "0.4"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
 uuid = { version = "1", features = ["serde", "v4"] }

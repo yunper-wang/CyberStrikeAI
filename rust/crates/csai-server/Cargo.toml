@@ -16,13 +16,19 @@ agent-runtime = { path = "../agent-runtime" }
 agent-session = { path = "../agent-session" }
 agent-tools = { path = "../agent-tools" }
 axum.workspace = true
+axum-server.workspace = true
 base64 = "0.22"
 bcrypt.workspace = true
 cbc.workspace = true
 chrono.workspace = true
 encoding_rs.workspace = true
+flate2.workspace = true
 hex.workspace = true
+jsonschema.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rand.workspace = true
+rcgen.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,10 +41,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
+tar.workspace = true
 tower-http.workspace = true
+url.workspace = true
 uuid.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio-tungstenite.workspace = true
 tower.workspace = true

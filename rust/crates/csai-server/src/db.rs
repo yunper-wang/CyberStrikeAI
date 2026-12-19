@@ -244,6 +244,29 @@ impl Database {
         sqlx::raw_sql(CORE_COMPAT_SCHEMA)
             .execute(&self.pool)
             .await?;
+        self.ensure_c2_security_columns().await?;
+        Ok(())
+    }
+
+    async fn ensure_c2_security_columns(&self) -> Result<(), DatabaseError> {
+        let columns = sqlx::query("PRAGMA table_info(c2_listeners)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_ciphertext = columns
+            .iter()
+            .any(|column| column.get::<String, _>("name") == "implant_token_ciphertext");
+        if !has_ciphertext {
+            sqlx::query(
+                "ALTER TABLE c2_listeners ADD COLUMN implant_token_ciphertext TEXT NOT NULL DEFAULT ''",
+            )
+            .execute(&self.pool)
+            .await?;
+            sqlx::query(
+                "UPDATE c2_listeners SET implant_token_ciphertext = encryption_key WHERE encryption_key LIKE 'v1:%' AND implant_token_ciphertext = ''",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
         Ok(())
     }
 

@@ -1,9 +1,16 @@
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::{Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine;
 use csai_server::{AppConfig, AppState, router};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 
 struct TestApp {
@@ -17,16 +24,30 @@ async fn test_app() -> TestApp {
     let database_path = temp.path().join("conversations.db").display().to_string();
     let knowledge_path = temp.path().join("knowledge").display().to_string();
     let workspace_path = temp.path().join("workspace").display().to_string();
+    let plugin_path = temp.path().join("plugins").display().to_string();
+    let static_path = temp.path().join("static");
+    std::fs::create_dir_all(static_path.join("app")).expect("static app dir");
+    std::fs::write(
+        static_path.join("app").join("index.html"),
+        "<!doctype html><title>CyberStrikeAI test shell</title>",
+    )
+    .expect("static index");
+    std::fs::write(static_path.join("favicon.ico"), b"icon").expect("static favicon");
+    let quoted_static = serde_json::to_string(&static_path.display().to_string())
+        .expect("quoted static path");
     let config_path = temp.path().join("config.yaml");
     let quoted_database = serde_json::to_string(&database_path).expect("quoted path");
     let quoted_knowledge = serde_json::to_string(&knowledge_path).expect("quoted knowledge path");
     let quoted_workspace = serde_json::to_string(&workspace_path).expect("quoted workspace path");
+    let quoted_plugins = serde_json::to_string(&plugin_path).expect("quoted plugins path");
     std::fs::write(
         &config_path,
         format!(
             "version: test\n\
+             server:\n  static_dir: {quoted_static}\n\
              database:\n  path: {quoted_database}\n\
-             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"stored-secret\"\n      base_url: \"\"\n      model: echo\n\
+             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"stored-secret\"\n      base_url: \"http://127.0.0.1:9/v1\"\n      model: echo\n\
+             plugins:\n  directory: {quoted_plugins}\n\
              agent:\n  workspace_root_dir: {quoted_workspace}\n\
              knowledge:\n  enabled: true\n  base_path: {quoted_knowledge}\n\
              unknown_legacy_module:\n  enabled: true\n"
@@ -239,6 +260,47 @@ async fn boots_complete_schema_and_serves_health_and_auth() {
     let (status, body) = call(&app, Method::GET, "/api/rbac/me", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["roles"][0], "管理员");
+}
+
+#[tokio::test]
+async fn serves_static_frontend_and_requests_graceful_restart() {
+    let app = test_app().await;
+    let (status, headers, body) = call_text(&app, Method::GET, "/", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html")));
+    assert!(body.contains("CyberStrikeAI test shell"));
+
+    let (status, headers, _) = call_text(&app, Method::GET, "/api-docs", None, None).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("/#/api-docs")
+    );
+    let (status, _, body) =
+        call_text(&app, Method::GET, "/api/not-a-real-route", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("API route not found"));
+    let (status, _, body) = call_text(&app, Method::GET, "/static/favicon.ico", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "icon");
+
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/system/update/restart",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["restartSupported"], true);
+    assert!(app.state.lifecycle.restart_requested());
 }
 
 #[tokio::test]
@@ -4388,7 +4450,9 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
         .expect("artifact path");
     let artifact_body = std::fs::read_to_string(artifact_path).expect("artifact body");
     assert!(artifact_body.contains(implant_token));
-    assert!(artifact_body.contains("check_in=http://127.0.0.1"));
+    assert!(artifact_body.contains("CHECK_IN = \"http://127.0.0.1"));
+    assert!(artifact_body.contains("urllib.request"));
+    assert_eq!(artifact["payload"]["format"], "python");
     let (status, started) = call(
         &app,
         Method::POST,
@@ -4491,4 +4555,906 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     .await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     assert_eq!(stopped["stopped"], true);
+}
+
+fn yaml_child<'a>(value: &'a mut serde_yaml::Value, key: &str) -> &'a mut serde_yaml::Value {
+    let mapping = value.as_mapping_mut().expect("yaml mapping");
+    if !mapping.contains_key(key) {
+        mapping.insert(
+            serde_yaml::Value::String(key.to_owned()),
+            serde_yaml::Value::Mapping(Default::default()),
+        );
+    }
+    mapping
+        .get_mut(key)
+        .expect("yaml child")
+}
+
+async fn mock_plugin_hello() -> &'static str {
+    "plugin-hello"
+}
+
+async fn mock_plugin_page() -> axum::response::Html<&'static str> {
+    axum::response::Html("<script src=\"/assets/app.js\"></script>")
+}
+
+async fn mock_plugin_asset() -> &'static str {
+    "console.log('plugin');"
+}
+
+async fn mock_llm_handler(
+    axum::extract::State(recorded): axum::extract::State<
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    >,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    recorded.lock().expect("llm lock").push(json!({
+        "authorization": authorization,
+        "body": body,
+    }));
+    axum::Json(json!({"ok": true}))
+}
+
+#[tokio::test]
+async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, _) = call(&app, Method::GET, "/api/plugins/catalog", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, catalog) = call(
+        &app,
+        Method::GET,
+        "/api/plugins/catalog",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert!(catalog["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["id"] == "artex")));
+
+    let (status, saved) = call(
+        &app,
+        Method::POST,
+        "/api/plugins/catalog",
+        Some(&token),
+        Some(json!({
+            "id": "demo-plugin",
+            "title": "Demo Plugin",
+            "repository": "https://github.com/example/demo-plugin",
+            "summary": "demo entry"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["item"]["id"], "demo-plugin");
+    assert_eq!(saved["item"]["availability"], "inspection_only");
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/plugins/catalog/demo-plugin",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/plugins/catalog/artex",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, hidden) = call(
+        &app,
+        Method::GET,
+        "/api/plugins/catalog",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(hidden["hidden_builtins"], 1);
+    let (_, restored) = call(
+        &app,
+        Method::POST,
+        "/api/plugins/catalog/restore",
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(restored["restored"], 1);
+
+    let (status, headers, schema) = call_text(
+        &app,
+        Method::GET,
+        "/api/plugins/schemas/manifest-v1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/schema+json")));
+    assert!(schema.contains("plugins.csai.io/v1"));
+
+    let plugin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("plugin listener");
+    let plugin_port = plugin_listener.local_addr().expect("plugin addr").port();
+    let plugin_app = Router::new()
+        .route("/hello", axum::routing::get(mock_plugin_hello))
+        .route("/page", axum::routing::get(mock_plugin_page))
+        .route("/assets/app.js", axum::routing::get(mock_plugin_asset));
+    tokio::spawn(async move {
+        axum::serve(plugin_listener, plugin_app)
+            .await
+            .expect("plugin mock server");
+    });
+
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("llm listener");
+    let llm_port = llm_listener.local_addr().expect("llm addr").port();
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let llm_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(mock_llm_handler),
+        )
+        .with_state(recorded.clone());
+    tokio::spawn(async move {
+        axum::serve(llm_listener, llm_app)
+            .await
+            .expect("llm mock server");
+    });
+    {
+        let mut document = app.state.config_document.write().expect("config lock");
+        let channel = yaml_child(yaml_child(yaml_child(&mut document, "ai"), "channels"), "primary");
+        let mapping = channel.as_mapping_mut().expect("channel mapping");
+        mapping.insert(
+            serde_yaml::Value::String("base_url".into()),
+            serde_yaml::Value::String(format!("http://127.0.0.1:{llm_port}/v1")),
+        );
+        mapping.insert(
+            serde_yaml::Value::String("api_key".into()),
+            serde_yaml::Value::String("upstream-secret".into()),
+        );
+        mapping.insert(
+            serde_yaml::Value::String("model".into()),
+            serde_yaml::Value::String("upstream-model".into()),
+        );
+    }
+    let (status, channels) = call(
+        &app,
+        Method::GET,
+        "/api/plugins/llm/channels",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{channels}");
+    assert_eq!(channels["channels"][0]["protocol"], "openai_chat");
+
+    let install_id = "11111111-1111-4111-8111-111111111111";
+    let version_id = "22222222-2222-4222-8222-222222222222";
+    let admin_id = app
+        .state
+        .auth
+        .validate(&token)
+        .expect("session")
+        .user
+        .id;
+    let manifest = json!({
+        "apiVersion": "plugins.csai.io/v1",
+        "kind": "WebPlugin",
+        "metadata": {
+            "id": "demo-plugin",
+            "title": "Demo Plugin",
+            "version": "1.0.0",
+            "repository": "https://github.com/example/demo-plugin"
+        },
+        "distribution": [{"type": "release", "assets": []}],
+        "web": {"route": "root", "entryPath": "/", "healthPath": "/"},
+        "access": {"mode": "plugin_login"},
+        "permissions": {"persistentData": true, "modelGateway": true, "egress": []},
+        "llm": {
+            "selection": "single_active",
+            "bindings": [{
+                "protocol": "openai_chat",
+                "env": {"OPENAI_API_KEY": "gateway_token"}
+            }]
+        }
+    });
+    let version_dir = app._temp.path().join("demo-version");
+    std::fs::create_dir_all(&version_dir).expect("version dir");
+    let now = csai_server::db::sqlite_time_now();
+    sqlx::query(
+        "INSERT INTO plugin_installs (id, catalog_id, plugin_id, source_identity, title, owner_user_id, desired_state, observed_state, active_version_id, generation, driver, endpoint_ref, observed_port, created_at, updated_at) VALUES (?, '', 'demo-plugin', 'https://github.com/example/demo-plugin', 'Demo Plugin', ?, 'running', 'healthy', ?, 1, 'release', ?, ?, ?, ?)",
+    )
+    .bind(install_id)
+    .bind(&admin_id)
+    .bind(version_id)
+    .bind(format!("http://127.0.0.1:{plugin_port}"))
+    .bind(i64::from(plugin_port))
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert plugin install");
+    sqlx::query(
+        "INSERT INTO plugin_versions (id, install_id, version, manifest_json, manifest_digest, artifact_identity, artifact_digest, driver, storage_key, approval_json, plan_json, created_at) VALUES (?, ?, '1.0.0', ?, 'manifest-digest', 'artifact-identity', 'artifact-digest', 'release', ?, '{}', '{}', ?)",
+    )
+    .bind(version_id)
+    .bind(install_id)
+    .bind(manifest.to_string())
+    .bind(version_dir.display().to_string())
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert plugin version");
+    sqlx::query(
+        "INSERT INTO plugin_llm_bindings (install_id, protocol, mode, channel_id, concurrency, rpm, token_budget) VALUES (?, 'openai_chat', 'follow_default', '', 4, 60, 2000000)",
+    )
+    .bind(install_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert llm binding");
+    sqlx::query(
+        "INSERT INTO plugin_runtime_logs (install_id, message, created_at) VALUES (?, 'first log line', ?), (?, 'second log line', ?)",
+    )
+    .bind(install_id)
+    .bind(&now)
+    .bind(install_id)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert plugin logs");
+
+    let (status, logs) = call(
+        &app,
+        Method::GET,
+        &format!("/api/plugins/installs/{install_id}/logs?after=0&limit=10"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logs}");
+    assert_eq!(logs["items"].as_array().map(Vec::len), Some(2));
+    let cursor = logs["next_cursor"].as_i64().expect("log cursor");
+    let (_, tail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/plugins/installs/{install_id}/logs?after={cursor}&limit=10"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(tail["items"].as_array().map(Vec::len), Some(0));
+    assert_eq!(tail["next_cursor"], cursor);
+
+    let (status, patched) = call(
+        &app,
+        Method::PATCH,
+        &format!("/api/plugins/installs/{install_id}/llm"),
+        Some(&token),
+        Some(json!({
+            "mode": "channel",
+            "channel_id": "primary",
+            "limits": {"concurrency": 4, "rpm": 60, "token_budget": 2000000}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["bindings"][0]["mode"], "channel");
+    assert_eq!(patched["bindings"][0]["protocol"], "openai_chat");
+    assert_eq!(patched["restart_required"], true);
+
+    let gateway_token = "gateway-token";
+    let gateway_digest = hex::encode(Sha256::digest(gateway_token.as_bytes()));
+    sqlx::query(
+        "INSERT INTO plugin_gateway_keys (digest, install_id, generation, protocol, created_at) VALUES (?, ?, 1, 'openai_chat', ?)",
+    )
+    .bind(&gateway_digest)
+    .bind(install_id)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert gateway key");
+    let (status, gateway_response) = call(
+        &app,
+        Method::POST,
+        &format!("/api/plugins/gateway/{install_id}/v1/chat/completions"),
+        Some(gateway_token),
+        Some(json!({"model": "alias", "messages": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gateway_response}");
+    assert_eq!(gateway_response["ok"], true);
+    let captured = recorded.lock().expect("llm lock").clone();
+    assert_eq!(captured[0]["authorization"], "Bearer upstream-secret");
+    assert_eq!(captured[0]["body"]["model"], "upstream-model");
+
+    let (status, embed) = call(
+        &app,
+        Method::POST,
+        &format!("/api/plugins/installs/{install_id}/embed-sessions"),
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{embed}");
+    let action = embed["action"].as_str().expect("embed action");
+    let ticket = embed["ticket"].as_str().expect("embed ticket");
+    let form_body = format!("ticket={ticket}");
+    let exchange = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(action)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form_body))
+                .unwrap(),
+        )
+        .await
+        .expect("embed exchange");
+    assert_eq!(exchange.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        exchange
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("/api/plugins/proxy/{install_id}/").as_str())
+    );
+    let set_cookie = exchange
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .expect("embed cookie");
+    let cookie = set_cookie.split(';').next().expect("cookie pair");
+
+    let (status, _, hello) = call_text(
+        &app,
+        Method::GET,
+        &format!("/api/plugins/proxy/{install_id}/hello"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!hello.contains("plugin-hello"));
+    let proxy = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/plugins/proxy/{install_id}/hello"))
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("proxy response");
+    assert_eq!(proxy.status(), StatusCode::OK);
+    let proxy_body = to_bytes(proxy.into_body(), 1024 * 1024)
+        .await
+        .expect("proxy body");
+    assert_eq!(&proxy_body[..], b"plugin-hello");
+    let page = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/plugins/proxy/{install_id}/page"))
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("proxy page");
+    assert_eq!(page.status(), StatusCode::OK);
+    let page_body = String::from_utf8(
+        to_bytes(page.into_body(), 1024 * 1024)
+            .await
+            .expect("page body")
+            .to_vec(),
+    )
+    .expect("page text");
+    assert!(page_body.contains(&format!(
+        "src=\"/api/plugins/proxy/{install_id}/assets/app.js\""
+    )));
+
+    let (status, operation) = call(
+        &app,
+        Method::POST,
+        &format!("/api/plugins/installs/{install_id}/operations"),
+        Some(&token),
+        Some(json!({"kind": "stop", "idempotency_key": "stop-demo-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{operation}");
+    let operation_id = operation["id"].as_str().expect("operation id");
+    let mut operation_status = String::new();
+    for _ in 0..40 {
+        let (_, current) = call(
+            &app,
+            Method::GET,
+            &format!("/api/plugins/operations/{operation_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        operation_status = current["status"].as_str().unwrap_or_default().to_owned();
+        if operation_status == "succeeded" || operation_status == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(operation_status, "succeeded");
+    let (_, repeated) = call(
+        &app,
+        Method::POST,
+        &format!("/api/plugins/installs/{install_id}/operations"),
+        Some(&token),
+        Some(json!({"kind": "stop", "idempotency_key": "stop-demo-1"})),
+    )
+    .await;
+    assert_eq!(repeated["id"], operation_id);
+}
+
+fn encrypt_beacon_frame(key_b64: &str, value: &Value) -> String {
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(key_b64)
+        .expect("key base64");
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("cipher");
+    let mut nonce = [0u8; 12];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+    let mut output = nonce.to_vec();
+    output.extend(
+        cipher
+            .encrypt(Nonce::from_slice(&nonce), value.to_string().as_bytes())
+            .expect("encrypt"),
+    );
+    base64::engine::general_purpose::STANDARD.encode(output)
+}
+
+fn decrypt_beacon_frame(key_b64: &str, encoded: &str) -> Value {
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(key_b64)
+        .expect("key base64");
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("frame base64");
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("cipher");
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(&raw[..12]), &raw[12..])
+        .expect("decrypt");
+    serde_json::from_slice(&plaintext).expect("frame json")
+}
+
+async fn write_tcp_test_frame(stream: &mut tokio::net::TcpStream, encoded: &str) {
+    let bytes = encoded.as_bytes();
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .await
+        .expect("write frame length");
+    stream.write_all(bytes).await.expect("write frame body");
+}
+
+async fn read_tcp_test_frame(stream: &mut tokio::net::TcpStream) -> String {
+    let mut header = [0u8; 4];
+    stream
+        .read_exact(&mut header)
+        .await
+        .expect("read frame length");
+    let length = u32::from_be_bytes(header) as usize;
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).await.expect("read frame body");
+    String::from_utf8(body).expect("frame utf8")
+}
+
+async fn reserve_port() -> u16 {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("probe port");
+    let port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+    port
+}
+
+async fn create_c2_listener(
+    app: &TestApp,
+    token: &str,
+    listener_type: &str,
+    port: u16,
+    config: Value,
+) -> (String, String) {
+    let (status, created) = call(
+        app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(token),
+        Some(json!({
+            "name": format!("live {listener_type}"),
+            "type": listener_type,
+            "bind_host": "127.0.0.1",
+            "bind_port": port,
+            "config": config
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    (
+        created["listener"]["id"]
+            .as_str()
+            .expect("listener id")
+            .to_owned(),
+        created["implant_token"]
+            .as_str()
+            .expect("implant token")
+            .to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let https_port = reserve_port().await;
+    let (https_id, https_token) =
+        create_c2_listener(&app, &token, "https_beacon", https_port, json!({})).await;
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{https_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let https_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("https client");
+    let https_base = format!("https://127.0.0.1:{https_port}");
+    let checkin = https_client
+        .post(format!("{https_base}/check_in"))
+        .bearer_auth(&https_token)
+        .json(&json!({
+            "implant_uuid": "https-implant",
+            "hostname": "https-host",
+            "username": "operator",
+            "os": "linux",
+            "arch": "x86_64",
+            "internal_ip": "127.0.0.1"
+        }))
+        .send()
+        .await
+        .expect("https check-in");
+    assert_eq!(checkin.status(), reqwest::StatusCode::OK);
+    let checkin = checkin.json::<Value>().await.expect("https check-in json");
+    let session_id = checkin["session_id"].as_str().expect("https session");
+    let (status, task) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/sessions/{session_id}/tasks"),
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "id"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    let https_task_id = task["task"]["id"].as_str().expect("https task id");
+    let poll = https_client
+        .post(format!("{https_base}/check_in"))
+        .bearer_auth(&https_token)
+        .json(&json!({"implant_uuid": "https-implant"}))
+        .send()
+        .await
+        .expect("https poll");
+    assert_eq!(poll.status(), reqwest::StatusCode::OK);
+    let poll = poll.json::<Value>().await.expect("https poll json");
+    assert_eq!(poll["has_tasks"], true);
+    assert_eq!(poll["task"]["id"], https_task_id);
+    let result = https_client
+        .post(format!("{https_base}/result"))
+        .header("x-implant-token", &https_token)
+        .json(&json!({
+            "task_id": https_task_id,
+            "status": "success",
+            "result": {"stdout": "https-ok"}
+        }))
+        .send()
+        .await
+        .expect("https result");
+    assert_eq!(result.status(), reqwest::StatusCode::OK);
+    let (_, completed) = call(
+        &app,
+        Method::GET,
+        &format!("/api/c2/tasks/{https_task_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(completed["task"]["status"], "success");
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{https_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let ws_port = reserve_port().await;
+    let (ws_id, ws_token) = create_c2_listener(
+        &app,
+        &token,
+        "websocket",
+        ws_port,
+        json!({"beacon_ws_path": "/ws"}),
+    )
+    .await;
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{ws_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let ws_key: String = sqlx::query_scalar(
+        "SELECT encryption_key FROM c2_listeners WHERE id = ?",
+    )
+    .bind(&ws_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("ws key");
+    let mut ws_request = format!("ws://127.0.0.1:{ws_port}/ws")
+        .into_client_request()
+        .expect("ws request");
+    ws_request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {ws_token}")
+            .parse()
+            .expect("ws auth header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_request)
+        .await
+        .expect("ws connect");
+    let checkin_frame = encrypt_beacon_frame(
+        &ws_key,
+        &json!({
+            "type": "checkin",
+            "data": {
+                "implant_uuid": "ws-implant",
+                "hostname": "ws-host",
+                "username": "operator",
+                "os": "linux",
+                "arch": "x86_64",
+                "internal_ip": "127.0.0.1"
+            }
+        }),
+    );
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        checkin_frame.into(),
+    ))
+    .await
+    .expect("ws checkin");
+    let mut ws_session_id = None;
+    for _ in 0..40 {
+        ws_session_id = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM c2_sessions WHERE listener_id = ? AND implant_uuid = 'ws-implant' LIMIT 1",
+        )
+        .bind(&ws_id)
+        .fetch_optional(app.state.db.pool())
+        .await
+        .expect("ws session query");
+        if ws_session_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let ws_session_id = ws_session_id.expect("ws session registered");
+    let (status, ws_task) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/sessions/{ws_session_id}/tasks"),
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "whoami"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ws_task}");
+    let ws_task_id = ws_task["task"]["id"]
+        .as_str()
+        .expect("ws task id")
+        .to_owned();
+    let message = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ws.next(),
+    )
+    .await
+    .expect("ws task timeout")
+    .expect("ws stream ended")
+    .expect("ws message");
+    let encoded = match message {
+        tokio_tungstenite::tungstenite::Message::Text(value) => value.to_string(),
+        other => panic!("unexpected ws message: {other:?}"),
+    };
+    let decoded = decrypt_beacon_frame(&ws_key, &encoded);
+    assert_eq!(decoded["type"], "task");
+    assert_eq!(decoded["data"]["task_id"], ws_task_id);
+    let result_frame = encrypt_beacon_frame(
+        &ws_key,
+        &json!({
+            "type": "result",
+            "data": {
+                "task_id": ws_task_id,
+                "status": "success",
+                "result": {"stdout": "ws-ok"}
+            }
+        }),
+    );
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        result_frame.into(),
+    ))
+    .await
+    .expect("ws result");
+    let mut ws_status = String::new();
+    for _ in 0..40 {
+        let (_, task) = call(
+            &app,
+            Method::GET,
+            &format!("/api/c2/tasks/{ws_task_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        ws_status = task["task"]["status"].as_str().unwrap_or_default().to_owned();
+        if ws_status == "success" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(ws_status, "success");
+    let _ = ws.close(None).await;
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{ws_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let tcp_port = reserve_port().await;
+    let (tcp_id, tcp_token) =
+        create_c2_listener(&app, &token, "tcp_reverse", tcp_port, json!({})).await;
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{tcp_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let tcp_key: String = sqlx::query_scalar(
+        "SELECT encryption_key FROM c2_listeners WHERE id = ?",
+    )
+    .bind(&tcp_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("tcp key");
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", tcp_port))
+        .await
+        .expect("tcp connect");
+    stream.write_all(b"CSB1").await.expect("tcp magic");
+    let checkin = encrypt_beacon_frame(
+        &tcp_key,
+        &json!({
+            "op": "check_in",
+            "token": tcp_token,
+            "check": {
+                "implant_uuid": "tcp-implant",
+                "hostname": "tcp-host",
+                "username": "operator",
+                "os": "linux",
+                "arch": "x86_64",
+                "internal_ip": "127.0.0.1"
+            }
+        }),
+    );
+    write_tcp_test_frame(&mut stream, &checkin).await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_tcp_test_frame(&mut stream),
+    )
+    .await
+    .expect("tcp checkin timeout");
+    let checkin = decrypt_beacon_frame(&tcp_key, &response);
+    let tcp_session_id = checkin["session_id"].as_str().expect("tcp session");
+    let (status, tcp_task) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/sessions/{tcp_session_id}/tasks"),
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "uname -a"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tcp_task}");
+    let tcp_task_id = tcp_task["task"]["id"]
+        .as_str()
+        .expect("tcp task id")
+        .to_owned();
+    let tasks_request = encrypt_beacon_frame(
+        &tcp_key,
+        &json!({"op": "tasks", "token": tcp_token, "session_id": tcp_session_id}),
+    );
+    write_tcp_test_frame(&mut stream, &tasks_request).await;
+    let tasks_response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_tcp_test_frame(&mut stream),
+    )
+    .await
+    .expect("tcp tasks timeout");
+    let tasks = decrypt_beacon_frame(&tcp_key, &tasks_response);
+    assert_eq!(tasks["tasks"][0]["task_id"], tcp_task_id);
+    let result_request = encrypt_beacon_frame(
+        &tcp_key,
+        &json!({
+            "op": "result",
+            "token": tcp_token,
+            "result": {
+                "task_id": tcp_task_id,
+                "status": "success",
+                "result": {"stdout": "tcp-ok"}
+            }
+        }),
+    );
+    write_tcp_test_frame(&mut stream, &result_request).await;
+    let result_response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_tcp_test_frame(&mut stream),
+    )
+    .await
+    .expect("tcp result timeout");
+    let _ = decrypt_beacon_frame(&tcp_key, &result_response);
+    let (_, completed) = call(
+        &app,
+        Method::GET,
+        &format!("/api/c2/tasks/{tcp_task_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(completed["task"]["status"], "success");
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{tcp_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
