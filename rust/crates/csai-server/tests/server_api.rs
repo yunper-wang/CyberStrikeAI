@@ -2328,3 +2328,210 @@ async fn chat_uploads_manage_content_rename_export_and_delete() {
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["total"], 0);
 }
+
+#[tokio::test]
+async fn workflows_validate_dry_run_crud_and_resume_runs() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let graph = json!({
+        "nodes": [
+            {
+                "id": "start",
+                "type": "start",
+                "label": "开始",
+                "config": {}
+            },
+            {
+                "id": "agent",
+                "type": "agent",
+                "label": "分析",
+                "config": {
+                    "instruction": "分析目标",
+                    "output_key": "analysis",
+                    "agent_mode": "single"
+                }
+            },
+            {
+                "id": "output",
+                "type": "output",
+                "label": "输出",
+                "config": { "output_key": "summary" }
+            }
+        ],
+        "edges": [
+            { "id": "e1", "source": "start", "target": "agent", "config": {} },
+            { "id": "e2", "source": "agent", "target": "output", "config": {} }
+        ],
+        "config": {}
+    });
+
+    let (status, validated) = call(
+        &app,
+        Method::POST,
+        "/api/workflows/validate",
+        Some(&token),
+        Some(json!({ "graph": graph })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{validated}");
+    assert_eq!(validated["ok"], true);
+
+    let (status, dry_run) = call(
+        &app,
+        Method::POST,
+        "/api/workflows/dry-run",
+        Some(&token),
+        Some(json!({ "graph": graph, "inputs": { "message": "scan target" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dry_run}");
+    assert_eq!(dry_run["result"]["executed"].as_array().unwrap().len(), 3);
+    assert_eq!(dry_run["result"]["trace"][1]["status"], "simulated");
+    assert!(!dry_run["result"]["outputs"]["summary"].is_null());
+
+    let (status, draft) = call(
+        &app,
+        Method::POST,
+        "/api/workflows/generate-draft",
+        Some(&token),
+        Some(json!({ "prompt": "发现高危漏洞后执行命令并生成报告" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{draft}");
+    assert_eq!(draft["result"]["stats"]["nodes"], 3);
+    assert_eq!(draft["result"]["audit"]["high_risk"], true);
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/workflows",
+        Some(&token),
+        Some(json!({
+            "id": "scan-flow",
+            "name": "Scan Flow",
+            "description": "A test workflow",
+            "graph": graph
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["workflow"]["version"], 1);
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/workflows/scan-flow",
+        Some(&token),
+        Some(json!({
+            "name": "Scan Flow Updated",
+            "description": "Updated",
+            "enabled": false,
+            "graph": graph
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["workflow"]["version"], 2);
+    assert_eq!(updated["workflow"]["enabled"], false);
+
+    let (status, enabled_only) = call(
+        &app,
+        Method::GET,
+        "/api/workflows",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled_only}");
+    assert!(enabled_only["workflows"].as_array().unwrap().is_empty());
+
+    let (status, all) = call(
+        &app,
+        Method::GET,
+        "/api/workflows?includeDisabled=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["workflows"].as_array().unwrap().len(), 1);
+
+    let now = csai_server::db::sqlite_time_now();
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_runs
+            (id, workflow_id, workflow_version, status, input_json, started_at)
+        VALUES ('run-1', 'scan-flow', 2, 'awaiting_hitl', '{}', ?)
+        "#,
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_node_runs
+            (id, run_id, node_id, status, input_json, output_json, started_at, finished_at)
+        VALUES ('node-run-1', 'run-1', 'start', 'completed', '{}', '{"ok":true}', ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+
+    let (status, run) = call(
+        &app,
+        Method::GET,
+        "/api/workflows/runs/run-1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["nodeRuns"][0]["node_id"], "start");
+
+    let (status, replay) = call(
+        &app,
+        Method::GET,
+        "/api/workflows/runs/run-1/replay",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["steps"][0]["output"]["ok"], true);
+
+    let (status, pending) = call(
+        &app,
+        Method::GET,
+        "/api/workflows/runs/pending",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["runs"][0]["id"], "run-1");
+
+    let (status, resumed) = call(
+        &app,
+        Method::POST,
+        "/api/workflows/runs/run-1/resume",
+        Some(&token),
+        Some(json!({ "approved": true, "comment": "approved in test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["status"], "completed");
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        "/api/workflows/scan-flow",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+}

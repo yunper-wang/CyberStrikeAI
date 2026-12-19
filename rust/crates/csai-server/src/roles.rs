@@ -103,7 +103,7 @@ fn role_files(directory: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn load_roles(
+pub(crate) fn load_roles(
     state: &AppState,
     document: &serde_yaml::Value,
 ) -> BTreeMap<String, Value> {

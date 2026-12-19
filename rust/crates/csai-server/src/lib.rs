@@ -17,6 +17,7 @@ pub mod runtime;
 pub mod server;
 pub mod skills;
 pub mod vulnerabilities;
+pub mod workflows;
 
 pub use config::AppConfig;
 pub use server::{AppState, router};

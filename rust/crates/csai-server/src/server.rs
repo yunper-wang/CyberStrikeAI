@@ -269,6 +269,44 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(crate::chat_uploads::rename_chat_upload),
         )
         .route(
+            "/api/workflows",
+            get(crate::workflows::list_workflows).post(crate::workflows::create_workflow),
+        )
+        .route(
+            "/api/workflows/validate",
+            post(crate::workflows::validate_workflow),
+        )
+        .route(
+            "/api/workflows/dry-run",
+            post(crate::workflows::dry_run_workflow),
+        )
+        .route(
+            "/api/workflows/generate-draft",
+            post(crate::workflows::generate_workflow_draft),
+        )
+        .route(
+            "/api/workflows/runs/pending",
+            get(crate::workflows::list_pending_workflow_runs),
+        )
+        .route(
+            "/api/workflows/runs/{run_id}/replay",
+            get(crate::workflows::replay_workflow_run),
+        )
+        .route(
+            "/api/workflows/runs/{run_id}",
+            get(crate::workflows::get_workflow_run),
+        )
+        .route(
+            "/api/workflows/runs/{run_id}/resume",
+            post(crate::workflows::resume_workflow_run),
+        )
+        .route(
+            "/api/workflows/{id}",
+            get(crate::workflows::get_workflow)
+                .put(crate::workflows::update_workflow)
+                .delete(crate::workflows::delete_workflow),
+        )
+        .route(
             "/api/projects/dashboard-summary",
             get(project_dashboard_summary),
         )
