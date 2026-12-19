@@ -231,7 +231,7 @@ test('switching languages updates labels without resetting a filter or rewriting
 // Use the application's real navigation and translated strings. No backend operations.
 const shellPages = [
     'dashboard', 'chat', 'deep-assessments', 'projects', 'chat-files', 'knowledge-management',
-    'knowledge-retrieval-logs', 'skills-monitor', 'skills-management', 'agents-management',
+    'knowledge-retrieval-logs', 'skills-monitor', 'skills-management', 'agents-management', 'runtime-missions',
     'roles-management', 'settings', 'api-docs', 'tool-guard', 'hitl', 'evidence', 'plugin-hub',
     'mcp-management', 'mcp-monitor', 'asset-library', 'asset-overview', 'info-collect', 'asm-scan',
     'vulnerabilities', 'tasks', 'workflows', 'webshell',

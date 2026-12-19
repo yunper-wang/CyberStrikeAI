@@ -4,12 +4,22 @@ import { buildPattern } from '../src/pages/tool-guard/patterns.js';
 
 const path = '/api/tool-guard';
 const dryRun = path + '/test';
-const defaults = readFileSync(new URL('../../../internal/toolguard/toolguard.go', import.meta.url), 'utf8');
-const rules = Array.from(defaults.matchAll(/ID:\s+"([^"]+)",\s+Name:\s+"([^"]+)",\s+Enabled: true,\s+Pattern: (\w+),\s+Message: "([^"]+)"/g),
-    ([, id, name, constant, message]) => ({
-        id, name, message, enabled: true,
-        pattern: defaults.match(new RegExp(constant + '\\s+= `([^`]+)`'))[1]
-    }));
+const defaults = readFileSync(new URL('../../../rust/crates/csai-server/src/tool_guard.rs', import.meta.url), 'utf8');
+const constants = Object.fromEntries(
+    Array.from(defaults.matchAll(/const (\w+): &str\s*=\s*r#"(.*?)"#;/gs), ([, name, value]) => [name, value])
+);
+const policyStart = defaults.indexOf('pub fn default_policy()');
+const policyEnd = defaults.indexOf('\n}\n', policyStart) + 3;
+const policy = defaults.slice(policyStart, policyEnd);
+const rules = Array.from(policy.matchAll(
+    /ToolGuardRule\s*\{\s*id:\s*"([^"]+)"\.into\(\),\s*name:\s*"([^"]+)"\.into\(\),\s*enabled:\s*true,\s*pattern:\s*(\w+)\.into\(\),\s*message:\s*"([^"]+)"\.into\(\)/g
+), ([, id, name, constant, message]) => ({
+    id,
+    name,
+    message,
+    enabled: true,
+    pattern: constants[constant]
+}));
 
 function seed(mockApi, config = { enabled: true, rules }) {
     mockApi.respond('GET', path, { json: config });

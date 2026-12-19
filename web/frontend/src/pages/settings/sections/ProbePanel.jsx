@@ -387,7 +387,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
             await apply(makeDefault
                 ? t('settingsBasic.aiChannelDefaultSaved', null, '已设为默认通道')
                 : t('settingsBasic.aiChannelSaved', null, '通道已保存'));
-            await reloadConfig({ silent: true });
+            await reloadConfig({ silent: true, force: true });
             clearDraft();
             if (creating) {
                 setSelectedId(targetId);

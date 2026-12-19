@@ -32,6 +32,7 @@ export const PAGES = {
     'skills-monitor': lazy(() => import('./skills-monitor')),
     'skills-management': lazy(() => import('./skills-management')),
     'agents-management': lazy(() => import('./agents-management')),
+    'runtime-missions': lazy(() => import('./runtime-missions')),
     'roles-management': lazy(() => import('./roles-management')),
     'platform-rbac': lazy(() => import('./platform-rbac')),
     settings: lazy(() => import('./settings')),

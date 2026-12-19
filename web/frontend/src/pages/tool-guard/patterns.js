@@ -5,7 +5,7 @@ const domainStart = `(?i)(?:^|${boundary})(?P<match>`;
 const domainEnd = `\\.?)(?:$|${boundary})`;
 const domainPrefix = `${domainStart}(?:${label}\\.)*`;
 
-// 与 internal/toolguard.DefaultConfig 对照。不能仅按 id 判断，用户可能已改过模式。
+// 与 Rust ToolGuardConfig::default_policy 对照。不能仅按 id 判断，用户可能已改过模式。
 function domainLabelPattern(part) {
     const rest = `(?:\\.${label})`;
     return `${domainStart}(?:(?:${label}\\.)+${part}${rest}*|${part}${rest}+|\\.${part}${rest}*)${domainEnd}`;

@@ -72,7 +72,8 @@ export const NAV_TREE = [
     {
         id: 'agents', i18n: 'nav.agents', fallback: '智能体', icon: IconUserGroup,
         children: [
-            { id: 'agents-management', i18n: 'nav.agentsManagement', fallback: '智能体管理' }
+            { id: 'agents-management', i18n: 'nav.agentsManagement', fallback: '智能体管理' },
+            { id: 'runtime-missions', i18n: 'nav.runtimeMissions', fallback: '任务验收', permission: 'agent:execute' }
         ]
     },
     {
