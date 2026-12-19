@@ -432,6 +432,41 @@ impl RuntimeService {
     pub fn tool_specs(&self) -> &[ToolSpec] {
         &self.tools
     }
+
+    pub async fn execute_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<agent_core::ToolResult, String> {
+        let mut specs = self.tools.clone();
+        specs.extend(self.runtime_tools.external_specs().await);
+        let spec = specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .ok_or_else(|| format!("unknown tool: {name}"))?;
+        agent_tools::validate_arguments(spec, &arguments).map_err(|error| error.to_string())?;
+        let run_id = Uuid::new_v4().to_string();
+        let call_id = Uuid::new_v4().to_string();
+        Ok(self
+            .runtime_tools
+            .execute(
+                agent_core::ToolCall {
+                    id: call_id.clone(),
+                    name: name.to_owned(),
+                    arguments,
+                    provider_id: None,
+                },
+                agent_core::ToolContext {
+                    run_id: run_id.clone(),
+                    conversation_id: "workflow".into(),
+                    call_id,
+                    execution_id: format!("{run_id}:workflow"),
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                    session_entry_id: None,
+                },
+            )
+            .await)
+    }
 }
 
 fn to_agent_history(messages: &[crate::db::Message]) -> Vec<AgentMessage> {

@@ -1083,6 +1083,661 @@ pub async fn list_pending_workflow_runs(
     Ok(Json(json!({ "runs": runs })))
 }
 
+type NodeProgress = HashMap<String, (String, Value)>;
+
+fn render_template(template: &str, inputs: &Map<String, Value>, values: &Map<String, Value>) -> String {
+    let mut output = template.to_owned();
+    let mut replacements = Vec::new();
+    replacements.push((
+        "input".to_owned(),
+        inputs
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| Value::Object(inputs.clone()).to_string()),
+    ));
+    if let Some(previous) = values.get("previous") {
+        replacements.push((
+            "previous".to_owned(),
+            previous
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| previous.to_string()),
+        ));
+    }
+    for (key, value) in values {
+        if key != "previous" {
+            replacements.push((
+                key.clone(),
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string()),
+            ));
+        }
+    }
+    for (key, value) in replacements {
+        output = output.replace(&format!("{{{{{key}}}}}"), &value);
+    }
+    output
+}
+
+fn render_value(value: &Value, inputs: &Map<String, Value>, values: &Map<String, Value>) -> Value {
+    match value {
+        Value::String(text) => Value::String(render_template(text, inputs, values)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| render_value(item, inputs, values))
+                .collect(),
+        ),
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        render_value(value, inputs, values),
+                    )
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn evaluate_condition(expression: &str, values: &Map<String, Value>) -> bool {
+    let lower = expression.to_ascii_lowercase();
+    if let Some(position) = lower.find("contains") {
+        let rest = &expression[position + "contains".len()..];
+        let rest = rest.trim_start();
+        if let Some(rest) = rest.strip_prefix('(') {
+            let rest = rest.trim_start();
+            if let Some(quote) = rest.chars().next().filter(|value| *value == '"' || *value == '\'')
+                && let Some(end) = rest[1..].find(quote)
+            {
+                let needle = &rest[1..1 + end];
+                let haystack = values
+                    .get("previous")
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                return haystack.contains(needle);
+            }
+        }
+    }
+    values
+        .get("previous")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn edge_matches(edge: &Value, source_output: Option<&Value>) -> bool {
+    let condition = edge
+        .get("condition")
+        .or_else(|| edge.get("label"))
+        .or_else(|| edge.get("sourceHandle"))
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase());
+    let Some(condition) = condition else {
+        return true;
+    };
+    match condition.as_str() {
+        "true" | "yes" | "matched" => source_output
+            .and_then(|value| value.get("matched"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        "false" | "no" | "unmatched" => !source_output
+            .and_then(|value| value.get("matched"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn progress_snapshot(
+    workflow: &Value,
+    run_id: &str,
+    status: &str,
+    outputs: &Map<String, Value>,
+    node_outputs: &Map<String, Value>,
+    executed: &[String],
+    skipped: &[String],
+    trace: &[Value],
+    pending_hitl: Option<Value>,
+) -> Value {
+    let mut value = json!({
+        "workflowId": workflow["id"],
+        "workflowName": workflow["name"],
+        "workflowVersion": workflow["version"],
+        "workflowRunId": run_id,
+        "status": status,
+        "outputs": outputs,
+        "nodeOutputs": node_outputs,
+        "executedNodes": executed,
+        "skippedNodes": skipped,
+        "trace": trace,
+        "metrics": {
+            "nodes": trace.len(),
+            "executed": executed.len(),
+            "skipped": skipped.len(),
+        },
+        "engine": "rust-native-workflow",
+    });
+    if let Some(pending) = pending_hitl {
+        value["pendingHitl"] = pending;
+    }
+    value
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_node_run(
+    state: &AppState,
+    existing: &HashMap<String, String>,
+    run_id: &str,
+    node_id: &str,
+    status: &str,
+    input: &Value,
+    output: &Value,
+    error: &str,
+) -> Result<(), ApiError> {
+    let now = crate::db::sqlite_time_now();
+    let input_json = input.to_string();
+    let output_json = output.to_string();
+    if let Some(node_run_id) = existing.get(node_id) {
+        sqlx::query(
+            "UPDATE workflow_node_runs SET status = ?, input_json = ?, output_json = ?, error = ?, finished_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(&input_json)
+        .bind(&output_json)
+        .bind(error)
+        .bind(if status == "running" || status == "awaiting_hitl" {
+            Option::<String>::None
+        } else {
+            Some(now)
+        })
+        .bind(node_run_id)
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
+    } else {
+        sqlx::query(
+            "INSERT INTO workflow_node_runs (id, run_id, node_id, status, input_json, output_json, error, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(run_id)
+        .bind(node_id)
+        .bind(status)
+        .bind(&input_json)
+        .bind(&output_json)
+        .bind(error)
+        .bind(&now)
+        .bind(if status == "running" || status == "awaiting_hitl" {
+            Option::<String>::None
+        } else {
+            Some(now.clone())
+        })
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
+    }
+    Ok(())
+}
+
+async fn execute_workflow_graph(
+    state: &AppState,
+    owner_user_id: &str,
+    run_id: &str,
+    workflow: &Value,
+    inputs: Map<String, Value>,
+    approved_hitl: Option<(&str, &str)>,
+) -> Result<Value, ApiError> {
+    let graph = parse_graph(
+        workflow["graph_json"]
+            .as_str()
+            .ok_or_else(|| ApiError::Internal("workflow graph is missing".into()))?,
+    )?;
+    let (nodes, edges) = topological_nodes(&graph)?;
+    let rows = sqlx::query(
+        "SELECT id, node_id, status, COALESCE(output_json, '') AS output_json FROM workflow_node_runs WHERE run_id = ? ORDER BY created_at, id",
+    )
+    .bind(run_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    let mut existing_ids = HashMap::new();
+    let mut progress: NodeProgress = HashMap::new();
+    for row in rows {
+        let node_id: String = row.get("node_id");
+        existing_ids.insert(node_id.clone(), row.get::<String, _>("id"));
+        let status: String = row.get("status");
+        let output = serde_json::from_str(&row.get::<String, _>("output_json"))
+            .unwrap_or(Value::Null);
+        progress.insert(node_id, (status, output));
+    }
+
+    let mut values = Map::new();
+    let mut outputs = Map::new();
+    let mut node_outputs = Map::new();
+    let mut executed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut trace = Vec::new();
+    let mut allowed = BTreeSet::new();
+
+    for (node_key, (status, output)) in &progress {
+        if status != "completed" && status != "skipped" {
+            continue;
+        }
+        let Some(node) = nodes.iter().find(|node| node_id(node) == *node_key) else {
+            continue;
+        };
+        if status == "skipped" {
+            skipped.push(node_label(node));
+            continue;
+        }
+        executed.push(node_label(node));
+        allowed.insert(node_key.clone());
+        node_outputs.insert(node_key.clone(), output.clone());
+        if node_type(node) == "output" {
+            let key = config_string(node, "output_key");
+            outputs.insert(key, output.get("value").cloned().unwrap_or(Value::Null));
+        }
+        trace.push(json!({
+            "nodeId": node_key,
+            "label": node_label(node),
+            "type": node_type(node),
+            "status": "completed",
+            "error": "",
+            "output": output,
+        }));
+        values.insert("previous".into(), output.clone());
+    }
+    values.insert("message".into(), inputs.get("message").cloned().unwrap_or(json!("")));
+    for (key, value) in &inputs {
+        values.insert(key.clone(), value.clone());
+    }
+
+    let mut conversation_id = inputs
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    for node in nodes {
+        let node_id_value = node_id(&node);
+        let kind = node_type(&node);
+        let label = node_label(&node);
+        let incoming = edges
+            .iter()
+            .filter(|edge| edge["target"].as_str() == Some(node_id_value.as_str()))
+            .collect::<Vec<_>>();
+        if kind != "start"
+            && !incoming.is_empty()
+            && !incoming.iter().any(|edge| {
+                edge["source"]
+                    .as_str()
+                    .is_some_and(|source| allowed.contains(source))
+                    && edge_matches(edge, node_outputs.get(edge["source"].as_str().unwrap_or_default()))
+            })
+        {
+            if !progress.contains_key(&node_id_value) {
+                skipped.push(label.clone());
+                save_node_run(
+                    state,
+                    &existing_ids,
+                    run_id,
+                    &node_id_value,
+                    "skipped",
+                    &json!({}),
+                    &json!({ "reason": "branch not selected" }),
+                    "",
+                )
+                .await?;
+            }
+            continue;
+        }
+        if progress
+            .get(&node_id_value)
+            .is_some_and(|(status, _)| status == "completed" || status == "skipped")
+        {
+            continue;
+        }
+
+        if let Some((approved_id, comment)) = approved_hitl
+            && kind == "hitl"
+            && approved_id == node_id_value
+        {
+            let output = json!({ "approved": true, "comment": comment });
+            save_node_run(
+                state,
+                &existing_ids,
+                run_id,
+                &node_id_value,
+                "completed",
+                &json!({ "previous": values.get("previous").cloned().unwrap_or(Value::Null) }),
+                &output,
+                "",
+            )
+            .await?;
+            values.insert("previous".into(), output.clone());
+            node_outputs.insert(node_id_value.clone(), output.clone());
+            allowed.insert(node_id_value.clone());
+            executed.push(label.clone());
+            trace.push(json!({
+                "nodeId": node_id_value,
+                "label": label,
+                "type": kind,
+                "status": "completed",
+                "error": "",
+                "output": output,
+            }));
+            continue;
+        }
+
+        let node_input = json!({
+            "inputs": inputs,
+            "previous": values.get("previous").cloned().unwrap_or(Value::Null),
+        });
+        let output = match kind.as_str() {
+            "start" => json!({
+                "message": inputs.get("message").cloned().unwrap_or(Value::Null),
+                "conversationId": inputs.get("conversationId").cloned().unwrap_or(Value::Null),
+                "projectId": inputs.get("projectId").cloned().unwrap_or(Value::Null),
+            }),
+            "agent" => {
+                let instruction = config_string(&node, "instruction");
+                let message = render_template(
+                    if instruction.is_empty() {
+                        "{{input}}"
+                    } else {
+                        &instruction
+                    },
+                    &inputs,
+                    &values,
+                );
+                let model = config_string(&node, "model");
+                let response = state
+                    .runtime
+                    .chat(
+                        owner_user_id,
+                        crate::runtime::ChatRequest {
+                            conversation_id: (!conversation_id.is_empty())
+                                .then_some(conversation_id.clone()),
+                            message,
+                            model: (!model.is_empty()).then_some(model),
+                        },
+                    )
+                    .await
+                    .map_err(|error| ApiError::BadGateway(format!("workflow agent node failed: {error}")))?;
+                conversation_id = response.conversation_id.clone();
+                sqlx::query("UPDATE workflow_runs SET conversation_id = ? WHERE id = ?")
+                    .bind(&conversation_id)
+                    .bind(run_id)
+                    .execute(state.db.pool())
+                    .await
+                    .map_err(DatabaseError::from)?;
+                let key = config_string(&node, "output_key");
+                let mut output = json!({
+                    "response": response.assistant_message.content,
+                    "usage": response.usage,
+                    "stopReason": response.stop_reason,
+                });
+                if !key.is_empty() {
+                    outputs.insert(key, output["response"].clone());
+                    output["output_key"] = json!(config_string(&node, "output_key"));
+                }
+                output
+            }
+            "tool" => {
+                let tool_name = config_string(&node, "tool_name");
+                let arguments = node
+                    .pointer("/config/arguments")
+                    .map(|value| render_value(value, &inputs, &values))
+                    .unwrap_or_else(|| {
+                        json!({ "previous": values.get("previous").cloned().unwrap_or(Value::Null) })
+                    });
+                let result = state
+                    .runtime
+                    .execute_tool(&tool_name, arguments)
+                    .await
+                    .map_err(|error| ApiError::BadGateway(format!("workflow tool node failed: {error}")))?;
+                let key = config_string(&node, "output_key");
+                let mut output = json!({
+                    "tool_name": tool_name,
+                    "content": result.content,
+                    "is_error": result.is_error,
+                    "structured": result.structured,
+                });
+                if !key.is_empty() {
+                    outputs.insert(key.clone(), output["structured"].clone());
+                    output["output_key"] = json!(key);
+                }
+                output
+            }
+            "condition" => {
+                let expression = config_string(&node, "expression");
+                json!({
+                    "expression": expression,
+                    "matched": evaluate_condition(&expression, &values),
+                })
+            }
+            "hitl" => {
+                let prompt = config_string(&node, "prompt");
+                let output = json!({
+                    "workflowId": workflow["id"],
+                    "workflowName": workflow["name"],
+                    "workflowVersion": workflow["version"],
+                    "workflowRunId": run_id,
+                    "status": "awaiting_hitl",
+                    "inputs": inputs,
+                    "outputs": outputs,
+                    "nodeOutputs": node_outputs,
+                    "executedNodes": executed,
+                    "skippedNodes": skipped,
+                    "trace": trace,
+                    "pendingHitl": {
+                        "nodeId": node_id_value,
+                        "label": label,
+                        "prompt": prompt,
+                    },
+                    "engine": "rust-native-workflow",
+                });
+                save_node_run(
+                    state,
+                    &existing_ids,
+                    run_id,
+                    &node_id_value,
+                    "awaiting_hitl",
+                    &node_input,
+                    &json!({ "approved": false, "prompt": prompt }),
+                    "",
+                )
+                .await?;
+                sqlx::query(
+                    "UPDATE workflow_runs SET status = 'awaiting_hitl', pending_hitl_node_id = ?, pending_hitl_json = ?, output_json = ? WHERE id = ?",
+                )
+                .bind(&node_id_value)
+                .bind(output.to_string())
+                .bind(output.to_string())
+                .bind(run_id)
+                .execute(state.db.pool())
+                .await
+                .map_err(DatabaseError::from)?;
+                return Ok(json!({
+                    "status": "awaiting_hitl",
+                    "workflowRunId": run_id,
+                    "nodeId": node_id_value,
+                    "output": output,
+                }));
+            }
+            "output" => {
+                let key = config_string(&node, "output_key");
+                let source = config_string(&node, "source");
+                let value = node
+                    .pointer("/config/static_value")
+                    .cloned()
+                    .or_else(|| {
+                        if source.is_empty() {
+                            None
+                        } else {
+                            values.get(&source).cloned()
+                        }
+                    })
+                    .or_else(|| values.get("previous").cloned())
+                    .unwrap_or(Value::Null);
+                outputs.insert(key.clone(), value.clone());
+                json!({ "output_key": key, "value": value })
+            }
+            "end" => json!({
+                "result": values.get("previous").cloned().unwrap_or(Value::Null)
+            }),
+            _ => return Err(ApiError::BadRequest(format!("unsupported workflow node type: {kind}"))),
+        };
+
+        save_node_run(
+            state,
+            &existing_ids,
+            run_id,
+            &node_id_value,
+            "completed",
+            &node_input,
+            &output,
+            "",
+        )
+        .await?;
+        values.insert("previous".into(), output.clone());
+        node_outputs.insert(node_id_value.clone(), output.clone());
+        allowed.insert(node_id_value.clone());
+        executed.push(label.clone());
+        trace.push(json!({
+            "nodeId": node_id_value,
+            "label": label,
+            "type": kind,
+            "status": "completed",
+            "error": "",
+            "output": output,
+        }));
+    }
+
+    let final_output = progress_snapshot(
+        workflow,
+        run_id,
+        "completed",
+        &outputs,
+        &node_outputs,
+        &executed,
+        &skipped,
+        &trace,
+        None,
+    );
+    let now = crate::db::sqlite_time_now();
+    sqlx::query(
+        "UPDATE workflow_runs SET status = 'completed', output_json = ?, error = '', pending_hitl_node_id = NULL, pending_hitl_json = NULL, finished_at = ? WHERE id = ?",
+    )
+    .bind(final_output.to_string())
+    .bind(&now)
+    .bind(run_id)
+    .execute(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    Ok(final_output)
+}
+
+pub async fn run_workflow(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    AxumPath(workflow_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if !authenticated.0.has_permission("agent:execute") {
+        return Err(ApiError::Forbidden(
+            "missing permission: agent:execute".into(),
+        ));
+    }
+    let workflow = get_definition_row(&state, workflow_id.trim())
+        .await?
+        .ok_or_else(|| ApiError::NotFound("工作流不存在".into()))?;
+    if workflow["enabled"].as_bool() != Some(true) {
+        return Err(ApiError::BadRequest("工作流已禁用".into()));
+    }
+    let inputs = payload
+        .get("inputs")
+        .and_then(Value::as_object)
+        .cloned()
+        .or_else(|| payload.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(conversation_id) = inputs.get("conversationId").and_then(Value::as_str)
+        && !conversation_id.is_empty()
+        && authenticated.0.scope != "all"
+        && !state
+            .db
+            .user_can_access(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                "conversation",
+                conversation_id,
+            )
+            .await?
+    {
+        return Err(ApiError::Forbidden("无权访问该资源".into()));
+    }
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let now = crate::db::sqlite_time_now();
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_runs
+            (id, workflow_id, workflow_version, conversation_id, project_id, role_id,
+             status, input_json, output_json, error, started_at)
+        VALUES (?, ?, ?, ?, ?, '', 'running', ?, '', '', ?)
+        "#,
+    )
+    .bind(&run_id)
+    .bind(&workflow_id)
+    .bind(workflow["version"].as_i64().unwrap_or(1))
+    .bind(
+        inputs
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+    )
+    .bind(inputs.get("projectId").and_then(Value::as_str).unwrap_or_default())
+    .bind(Value::Object(inputs.clone()).to_string())
+    .bind(&now)
+    .execute(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    match execute_workflow_graph(
+        &state,
+        &authenticated.0.user.id,
+        &run_id,
+        &workflow,
+        inputs,
+        None,
+    )
+    .await
+    {
+        Ok(output) => Ok(Json(json!({
+            "workflowRunId": run_id,
+            "status": output["status"],
+            "output": output,
+        }))),
+        Err(error) => {
+            let now = crate::db::sqlite_time_now();
+            let _ = sqlx::query(
+                "UPDATE workflow_runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?",
+            )
+            .bind(error.to_string())
+            .bind(now)
+            .bind(&run_id)
+            .execute(state.db.pool())
+            .await;
+            Err(error)
+        }
+    }
+}
+
 pub async fn resume_workflow_run(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -1110,27 +1765,64 @@ pub async fn resume_workflow_run(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    let status = if approved { "completed" } else { "failed" };
     let now = crate::db::sqlite_time_now();
+    if !approved {
+        let error = if comment.is_empty() {
+            "HITL approval denied"
+        } else {
+            comment
+        };
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'rejected', error = ?, finished_at = ? WHERE id = ?",
+        )
+        .bind(error)
+        .bind(&now)
+        .bind(run_id.trim())
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
+        return Ok(Json(json!({
+            "response": "工作流审批已拒绝",
+            "workflowRunId": run_id,
+            "status": "rejected",
+            "awaitingHitl": false,
+        })));
+    }
+    let workflow = get_definition_row(&state, run["workflow_id"].as_str().unwrap_or_default())
+        .await?
+        .ok_or_else(|| ApiError::NotFound("工作流不存在".into()))?;
+    let inputs: Map<String, Value> = run["input_json"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let pending_node = run["pending_hitl_node_id"].as_str().unwrap_or_default();
+    let owner = authenticated.0.user.id.clone();
     sqlx::query(
-        "UPDATE workflow_runs SET status = ?, output_json = ?, error = ?, finished_at = ? WHERE id = ?",
+        "UPDATE workflow_runs SET status = 'running', pending_hitl_node_id = NULL, pending_hitl_json = NULL WHERE id = ?",
     )
-    .bind(status)
-    .bind(if approved {
-        json!({ "hitl": { "approved": true, "comment": comment } }).to_string()
-    } else {
-        String::new()
-    })
-    .bind(if approved { "" } else { "HITL approval denied" })
-    .bind(&now)
     .bind(run_id.trim())
     .execute(state.db.pool())
     .await
     .map_err(DatabaseError::from)?;
+    let output = execute_workflow_graph(
+        &state,
+        &owner,
+        run_id.trim(),
+        &workflow,
+        inputs,
+        Some((pending_node, comment)),
+    )
+    .await?;
     Ok(Json(json!({
-        "response": if approved { "工作流审批已通过" } else { "工作流审批已拒绝" },
+        "response": if output["status"] == "awaiting_hitl" {
+            "工作流已继续执行并进入下一审批节点"
+        } else {
+            "工作流审批已通过并完成"
+        },
         "workflowRunId": run_id,
-        "status": status,
-        "awaitingHitl": false,
+        "status": output["status"],
+        "awaitingHitl": output["status"] == "awaiting_hitl",
+        "output": output,
     })))
 }

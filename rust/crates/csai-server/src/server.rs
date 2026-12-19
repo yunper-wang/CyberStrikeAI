@@ -376,6 +376,10 @@ pub fn router(state: AppState) -> Router {
             post(crate::workflows::resume_workflow_run),
         )
         .route(
+            "/api/workflows/{id}/run",
+            post(crate::workflows::run_workflow),
+        )
+        .route(
             "/api/workflows/{id}/package",
             get(crate::workflow_packages::export_package),
         )
@@ -1148,10 +1152,7 @@ fn mask_config_value(value: &mut serde_json::Value) {
         serde_json::Value::Object(map) => {
             for (key, child) in map {
                 if is_sensitive_config_key(key) {
-                    if child
-                        .as_str()
-                        .is_some_and(|secret| !secret.trim().is_empty())
-                    {
+                    if child.is_string() {
                         *child = json!("***");
                     }
                 } else {

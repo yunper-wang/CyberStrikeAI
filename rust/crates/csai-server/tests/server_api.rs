@@ -24,7 +24,7 @@ async fn test_app() -> TestApp {
         format!(
             "version: test\n\
              database:\n  path: {quoted_database}\n\
-             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"\"\n      base_url: \"\"\n      model: echo\n\
+             ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      api_key: \"stored-secret\"\n      base_url: \"\"\n      model: echo\n\
              knowledge:\n  enabled: true\n  base_path: {quoted_knowledge}\n\
              unknown_legacy_module:\n  enabled: true\n"
         ),
@@ -3360,4 +3360,125 @@ async fn workflow_package_exports_inspects_and_imports_idempotently() {
     .await;
     assert_eq!(status, StatusCode::OK, "{restored}");
     assert_eq!(restored["workflow"]["name"], "Package roundtrip");
+}
+
+#[tokio::test]
+async fn workflow_executes_real_nodes_and_resumes_after_hitl_approval() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let graph = json!({
+        "nodes": [
+            {
+                "id": "start",
+                "type": "start",
+                "label": "Start",
+                "config": {}
+            },
+            {
+                "id": "probe",
+                "type": "tool",
+                "label": "List workspace",
+                "config": {
+                    "tool_name": "list_files",
+                    "arguments": { "path": ".", "max_depth": 1, "limit": 5 },
+                    "output_key": "files"
+                }
+            },
+            {
+                "id": "approval",
+                "type": "hitl",
+                "label": "Approve",
+                "config": { "prompt": "Continue?" }
+            },
+            {
+                "id": "answer",
+                "type": "agent",
+                "label": "Answer",
+                "config": {
+                    "instruction": "Summarize {{previous}}",
+                    "output_key": "summary"
+                }
+            },
+            {
+                "id": "output",
+                "type": "output",
+                "label": "Output",
+                "config": { "output_key": "result", "source": "summary" }
+            }
+        ],
+        "edges": [
+            { "id": "e1", "source": "start", "target": "probe" },
+            { "id": "e2", "source": "probe", "target": "approval" },
+            { "id": "e3", "source": "approval", "target": "answer" },
+            { "id": "e4", "source": "answer", "target": "output" }
+        ]
+    });
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/workflows",
+        Some(&token),
+        Some(json!({
+            "id": "runtime-flow",
+            "name": "Runtime flow",
+            "graph": graph
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        "/api/workflows/runtime-flow/run",
+        Some(&token),
+        Some(json!({ "inputs": { "message": "inspect workspace" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["status"], "awaiting_hitl", "{started}");
+    let run_id = started["workflowRunId"].as_str().expect("run id");
+
+    let (status, resumed) = call(
+        &app,
+        Method::POST,
+        &format!("/api/workflows/runs/{run_id}/resume"),
+        Some(&token),
+        Some(json!({ "approved": true, "comment": "verified" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["status"], "completed", "{resumed}");
+
+    let (status, run) = call(
+        &app,
+        Method::GET,
+        &format!("/api/workflows/runs/{run_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["run"]["status"], "completed");
+    let steps = run["nodeRuns"].as_array().expect("node runs");
+    assert!(steps.iter().any(|step| {
+        step["node_id"] == "probe"
+            && step["status"] == "completed"
+            && step["output_json"].as_str().unwrap_or_default().contains("entries")
+    }));
+    let output: Value = serde_json::from_str(
+        run["run"]["output_json"].as_str().expect("output JSON"),
+    )
+    .expect("decode output");
+    assert_eq!(output["status"], "completed");
+    assert!(output["executedNodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|node| node == "List workspace"));
+    assert!(output["executedNodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|node| node == "Answer"));
 }
