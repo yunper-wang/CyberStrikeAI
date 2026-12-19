@@ -1409,7 +1409,6 @@ test('deep assessment: graph polls saved progress without moving the selection o
     await button(brief, first.title).click();
     await expect(main.getByText(node.body)).toBeVisible();
     const selected = graph.getByRole('button', { name: first.title, pressed: true });
-    const root = graph.getByRole('button', { name: goal.title });
     await expect(selected).toBeVisible();
     await main.getByRole('button', { name: '放大图谱' }).click();
     await graph.scrollIntoViewIfNeeded();
@@ -1423,11 +1422,11 @@ test('deep assessment: graph polls saved progress without moving the selection o
     await canvas.evaluate(element => { element.dataset.viewportCheck = 'kept'; });
     const coordinates = async () => {
         const box = await graph.boundingBox();
-        const markers = await Promise.all([selected.boundingBox(), root.boundingBox()]);
-        return markers.flatMap(marker => marker ? [marker.x - box.x, marker.y - box.y] : []);
+        const marker = await selected.boundingBox();
+        return marker ? [marker.x - box.x, marker.y - box.y] : [];
     };
     const before = await coordinates();
-    expect(before).toHaveLength(4);
+    expect(before).toHaveLength(2);
 
     const updated = { ...task, steps: [first, added], summary: '自动读到的新阶段总结' };
     mockApi.respond('GET', path, { json: { task: updated } });

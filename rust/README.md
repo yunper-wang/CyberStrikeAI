@@ -85,6 +85,10 @@ cargo run -p csai-server -- --config config.yaml
 - 对话管理：`GET/POST /api/conversations`、`GET/PUT/DELETE /api/conversations/{id}`、置顶和项目绑定
 - 项目工作区：`GET/POST /api/projects`、项目详情/更新/删除、仪表盘摘要、统计与项目会话列表
 - 项目事实板：事实 CRUD、弃用/恢复、证据关联、事实关系边，以及按访问范围过滤的项目查询
+- 运维能力与健康巡检：`GET/PUT /api/config/operations`、`GET /api/config/operations/sandbox`、`GET /api/config/operations/health`，持久化风险开关、正文上限、保留期、私网访问策略与任务容器资源限制，并返回 Docker 可用性、主密钥姿态及各执行入口控制状态
+- HTTP 证据与重放：`GET /api/evidence`、`POST /api/evidence/request`、`POST /api/evidence/import`、`GET /api/evidence/review`、`GET/DELETE /api/evidence/{id}`、`GET /api/evidence/{id}/export`、`POST /api/evidence/{id}/bind`；原始正文使用部署密钥以 AES-256-GCM 加密落库并保存 SHA-256，认证头脱敏，列表权限过滤在 SQL 分页前完成，支持漏洞绑定、脱敏导出与会话复盘时间线
+- 证据请求安全：仅允许 HTTP(S)，默认拒绝环回、私网、链路本地、CGNAT、保留地址、IPv4-mapped IPv6 与 `localhost.` 域名解析结果；显式开启 `allow_private_http` 才允许私网/本机目标，请求不自动跟随重定向
+- 加密备份与校验：`GET /api/config/backup`、`POST /api/config/backup/export`、`POST /api/config/backup/inspect`；导出 `CSAIBKP1` 加密归档（Argon2id + 分块 AES-256-GCM），SQLite 使用 `VACUUM INTO` 一致性快照，普通文件记录大小与 SHA-256，拒绝路径穿越、重复项、符号链接和特殊文件，并排除本地 `secret.key` / `secrets.key`
 - 资产库：批量导入与去重、分页筛选、统计、批量更新/删除、项目绑定和资产事实查询所需的数据接口
 - 漏洞库：创建、筛选分页、严重度/状态统计、更新、归档、删除和批量筛选删除
 - 系统配置：读取/合并更新现有 YAML，密钥递归脱敏与占位回填，保留未知业务配置段并原子写入备份
@@ -149,6 +153,7 @@ agent:
 - C2 原生 Rust payload 构建要求服务运行环境同时具备 `rustc`、`cargo` 与目标工具链（交叉编译还需对应目标链接器）；`slim` / `kali` Docker 镜像不内置 Rust 工具链，默认使用 Python/PowerShell bootstrap，或为部署环境挂载/安装工具链后再选择 `format: native`。未安装目标时会返回明确错误，不会伪造构建成功。
 - 系统更新要求服务从 Git worktree 运行且执行环境具备 Rust 工具链；更新只负责源码、release 二进制和进程内重启，容器编排、systemd/supervisor 等外部守护与主机级灾备仍由部署环境负责。
 - 机器人长连接依赖各平台外网、应用凭据与订阅配置；主动漏洞告警只会向已启用且已绑定接收方的机器人平台投递。
+- 备份接口只负责加密导出与中文校验/暂存，不在线替换数据库；恢复需停止服务后按备份清单离线执行，且不包含外部 ASM、远端 MCP、第三方插件独立数据库或容器卷、MITM CA 及网卡级自动抓包。
 
 因此，Rust 服务现在可以承担完整后端 API、Agent 主链路、Plugin Hub 与 C2 运行时；`run.sh` 默认启动 Rust 服务，Go/Pi 实现仅作为 `--engine go` 的兼容路径和迁移回滚参考保留。
 

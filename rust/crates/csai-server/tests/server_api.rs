@@ -150,6 +150,39 @@ async fn call_text(
     )
 }
 
+async fn call_json_bytes(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .router
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 64 * 1024 * 1024)
+        .await
+        .expect("response body")
+        .to_vec();
+    (status, headers, bytes)
+}
+
 async fn call_bytes(
     app: &TestApp,
     method: Method,
@@ -3933,6 +3966,7 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
     .await;
     assert_eq!(status, StatusCode::OK, "{profile}");
     let profile_id = profile["profile"]["id"].as_str().expect("profile id");
+    let listener_port = reserve_port().await;
 
     let (status, listener) = call(
         &app,
@@ -3944,7 +3978,7 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
             "name": "HTTP listener",
             "type": "http",
             "bind_host": "127.0.0.1",
-            "bind_port": 18080,
+            "bind_port": listener_port,
             "profile_id": profile_id,
             "config": {"path": "/beacon"}
         })),
@@ -5916,4 +5950,504 @@ async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn operations_and_evidence_api_records_redacted_http_requests_and_round_trips_exports() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, operations) = call(
+        &app,
+        Method::PUT,
+        "/api/config/operations",
+        Some(&token),
+        Some(json!({
+            "fetch_enabled": false,
+            "http_enabled": true,
+            "record_http": true,
+            "record_llm": false,
+            "retention_days": 7,
+            "max_body_bytes": 65536,
+            "allow_private_http": true,
+            "script_review": false,
+            "sandbox": {
+                "enabled": false,
+                "image": "ghcr.io/sycun/cyberstrikeai:kali",
+                "network": "none",
+                "memory_mib": 1024,
+                "cpus": 1.0,
+                "pids": 128
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{operations}");
+    assert_eq!(operations["http_enabled"], true);
+
+    let (status, health) = call(
+        &app,
+        Method::GET,
+        "/api/config/operations/health",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    assert_eq!(health["switches"]["http_enabled"], true);
+    assert_eq!(health["backup_posture"]["secret_key_excluded"], true);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local evidence server");
+    let address = listener.local_addr().expect("local evidence address");
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/probe",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::CREATED,
+                    [(header::HeaderName::from_static("x-probe"), "ok")],
+                    "pong",
+                )
+            }),
+        );
+        axum::serve(listener, app).await.expect("local evidence server");
+    });
+
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({"title": "Evidence QA"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id");
+
+    let (status, sent) = call(
+        &app,
+        Method::POST,
+        "/api/evidence/request",
+        Some(&token),
+        Some(json!({
+            "url": format!("http://{address}/probe?token=secret"),
+            "method": "POST",
+            "headers": {
+                "Authorization": "Bearer must-not-persist",
+                "X-Test": "visible"
+            },
+            "body": "request-body",
+            "conversation_id": conversation_id,
+            "timeout_seconds": 5
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["status"], 201);
+    let manual_id = sent["evidence_id"].as_str().expect("manual evidence id");
+
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/evidence/{manual_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["response_text"], "pong");
+    assert_eq!(
+        detail["record"]["payload"]["request_headers"]["Authorization"][0],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        detail["record"]["payload"]["request_headers"]["X-Test"][0],
+        "visible"
+    );
+    assert!(
+        !detail["record"]["url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("secret")
+    );
+    assert_eq!(detail["record"]["provenance"]["headers_redacted"], true);
+
+    let (status, imported) = call(
+        &app,
+        Method::POST,
+        "/api/evidence/import",
+        Some(&token),
+        Some(json!({
+            "source": "burp_suite",
+            "method": "GET",
+            "url": "http://example.test/login?api_key=hidden",
+            "status": 200,
+            "duration_ms": 12,
+            "request_headers": {"Cookie": "session=secret"},
+            "response_headers": {"Content-Type": "text/html"},
+            "response_body": "login page",
+            "conversation_id": conversation_id,
+            "note": "captured from QA"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    let imported_id = imported["evidence_id"]
+        .as_str()
+        .expect("imported evidence id");
+
+    let (status, vulnerability) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities",
+        Some(&token),
+        Some(json!({
+            "conversation_id": conversation_id,
+            "title": "Evidence binding QA",
+            "description": "verifies evidence references",
+            "severity": "high",
+            "target": "https://example.test",
+            "type": "other"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{vulnerability}");
+    let vulnerability_id = vulnerability["id"].as_str().expect("vulnerability id");
+
+    let (status, bound) = call(
+        &app,
+        Method::POST,
+        &format!("/api/evidence/{imported_id}/bind"),
+        Some(&token),
+        Some(json!({
+            "vulnerability_id": vulnerability_id,
+            "role": "proof",
+            "note": "manual verification"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert_eq!(bound["success"], true);
+
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/evidence?kind=http&vulnerability_id={vulnerability_id}&limit=30"
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"][0]["id"], imported_id);
+    assert_eq!(listed["items"][0]["bindings"][0]["role"], "proof");
+
+    let (status, _, exported) = call_json_bytes(
+        &app,
+        Method::GET,
+        &format!("/api/evidence/{manual_id}/export"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let exported: Value = serde_json::from_slice(&exported).expect("exported evidence JSON");
+    assert_eq!(exported["id"], manual_id);
+
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/evidence/{manual_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/evidence/{imported_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn evidence_pagination_filters_visibility_before_slicing_pages() {
+    let app = test_app().await;
+    let admin_token = login(&app, "admin", "admin-password").await;
+    let now = csai_server::db::sqlite_time_now();
+    let password_hash = bcrypt::hash("user-password", 4).expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES ('evidence-user', 'evidence', '证据用户', ?, 1, 0, ?, ?)
+        "#,
+    )
+    .bind(password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert user");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_roles
+            (id, name, description, scope, is_system, created_at, updated_at)
+        VALUES ('evidence-role', '证据角色', '', 'assigned', 0, ?, ?)
+        "#,
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert role");
+    sqlx::query("INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('evidence-user', 'evidence-role', ?)")
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("assign role");
+    for permission in ["chat:read", "chat:write", "monitor:read", "agent:execute"] {
+        sqlx::query(
+            "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('evidence-role', ?, ?)",
+        )
+        .bind(permission)
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("grant permission");
+    }
+    let user_token = login(&app, "evidence", "user-password").await;
+
+    let (status, admin_conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&admin_token),
+        Some(json!({"title": "Admin evidence"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{admin_conversation}");
+    let admin_conversation_id = admin_conversation["id"]
+        .as_str()
+        .expect("admin conversation id");
+    let (status, user_conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&user_token),
+        Some(json!({"title": "User evidence"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{user_conversation}");
+    let user_conversation_id = user_conversation["id"]
+        .as_str()
+        .expect("user conversation id");
+
+    let mut admin_ids = Vec::new();
+    for index in 0..3 {
+        let (status, imported) = call(
+            &app,
+            Method::POST,
+            "/api/evidence/import",
+            Some(&admin_token),
+            Some(json!({
+                "url": format!("http://admin.example/{index}"),
+                "status": 200,
+                "conversation_id": admin_conversation_id
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+        admin_ids.push(imported["evidence_id"].as_str().expect("admin evidence id").to_owned());
+    }
+    let mut user_ids = Vec::new();
+    for index in 0..2 {
+        let (status, imported) = call(
+            &app,
+            Method::POST,
+            "/api/evidence/import",
+            Some(&user_token),
+            Some(json!({
+                "url": format!("http://user.example/{index}"),
+                "status": 200,
+                "conversation_id": user_conversation_id
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+        user_ids.push(imported["evidence_id"].as_str().expect("user evidence id").to_owned());
+    }
+    for (id, timestamp) in [
+        (&admin_ids[0], "2026-12-19T00:00:05Z"),
+        (&user_ids[0], "2026-12-19T00:00:04Z"),
+        (&admin_ids[1], "2026-12-19T00:00:03Z"),
+        (&user_ids[1], "2026-12-19T00:00:02Z"),
+        (&admin_ids[2], "2026-12-19T00:00:01Z"),
+    ] {
+        sqlx::query("UPDATE operation_evidence SET created_at = ? WHERE id = ?")
+            .bind(timestamp)
+            .bind(id)
+            .execute(app.state.db.pool())
+            .await
+            .expect("set evidence timestamp");
+    }
+
+    let (status, first) = call(
+        &app,
+        Method::GET,
+        "/api/evidence?kind=http&limit=1",
+        Some(&user_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(first["items"][0]["id"], user_ids[0]);
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(first["has_more"], true);
+
+    let (status, second) = call(
+        &app,
+        Method::GET,
+        "/api/evidence?kind=http&limit=1&offset=1",
+        Some(&user_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second["items"][0]["id"], user_ids[1]);
+    assert_eq!(second["has_more"], false);
+}
+
+#[tokio::test]
+async fn backup_api_exports_and_inspects_encrypted_archives_without_secret_keys() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let workspace = std::path::PathBuf::from(&app.state.config.agent.workspace_root_dir);
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::write(workspace.join("backup-note.txt"), "preserved workspace data")
+        .expect("workspace note");
+    std::fs::write(workspace.join("secrets.key"), "must-not-be-archived")
+        .expect("test secret key");
+
+    let (status, configuration) = call(
+        &app,
+        Method::GET,
+        "/api/config/backup",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{configuration}");
+    assert_eq!(configuration["encrypted"], true);
+    assert_eq!(configuration["secret_key_excluded"], true);
+    assert_eq!(configuration["min_passphrase_length"], 8);
+
+    let passphrase = "correct-horse-battery";
+    let (status, headers, backup) = call_json_bytes(
+        &app,
+        Method::POST,
+        "/api/config/backup/export",
+        &token,
+        Some(json!({"passphrase": passphrase})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&backup[..8], b"CSAIBKP1");
+    assert!(headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains(".csai-backup")));
+
+    let inspect = |backup: Vec<u8>, supplied: &'static str| {
+        let boundary = "----csai-backup-qa";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"passphrase\"\r\n\r\n{supplied}\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"backup.csai-backup\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&backup);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/config/backup/inspect")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(inspect(backup.clone(), passphrase))
+        .await
+        .expect("inspect response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let inspected: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("inspect body"),
+    )
+    .expect("inspect JSON");
+    assert_eq!(inspected["manifest"]["format"], 1);
+    assert_eq!(inspected["manifest"]["secret_key_excluded"], true);
+    let entries = inspected["manifest"]["entries"]
+        .as_array()
+        .expect("manifest entries");
+    assert!(entries.iter().any(|entry| {
+        entry["name"]
+            .as_str()
+            .is_some_and(|name| name == "data/conversations.db")
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry["name"]
+            .as_str()
+            .is_some_and(|name| name.ends_with("backup-note.txt"))
+    }));
+    assert!(entries.iter().all(|entry| {
+        !entry["name"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("secrets.key")
+    }));
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(inspect(backup.clone(), "wrong-passphrase"))
+        .await
+        .expect("wrong-passphrase response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = call_json_bytes(
+        &app,
+        Method::POST,
+        "/api/config/backup/export",
+        &token,
+        Some(json!({"passphrase": "short"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

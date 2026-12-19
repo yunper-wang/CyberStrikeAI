@@ -1,6 +1,6 @@
 # 全局研究、证据诊断、备份迁移与任务容器
 
-本文档说明 CyberStrikeAI 的全局研究、HTTP 原始证据与重发器、模型诊断、HITL 脚本快照、实例备份恢复及可选任务容器能力。所有能力均基于 Go + Pi 1.10.0、Semi Design、项目 RBAC、HITL、执行回执与深度测评验收机制构建。
+`csai-server` 的 Rust 默认后端已提供全局研究、HTTP 原始证据与重发器、模型诊断、HITL、实例加密备份导出/校验及运维健康接口。本文中的 `internal/...`、`-restore-backup` 等实现细节仅适用于 `run.sh --engine go` 的旧 Go + Pi 兼容路径；默认 Rust 服务的接口、权限与离线恢复边界以 [`rust/README.md`](../../rust/README.md) 为准。
 
 ## 功能与入口
 

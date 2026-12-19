@@ -150,6 +150,12 @@ pub enum ApiError {
     Internal(String),
 }
 
+impl From<sqlx::Error> for ApiError {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Internal("database operation failed".into())
+    }
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
@@ -291,6 +297,57 @@ pub fn router(state: AppState) -> Router {
             get(get_config).put(update_config),
         )
         .route("/api/config/apply", post(apply_config))
+        .route(
+            "/api/config/operations",
+            get(crate::evidence::get_operations).put(crate::evidence::update_operations),
+        )
+        .route(
+            "/api/config/operations/sandbox",
+            get(crate::evidence::sandbox_status),
+        )
+        .route(
+            "/api/config/operations/health",
+            get(crate::evidence::operations_health),
+        )
+        .route(
+            "/api/config/backup",
+            get(crate::backup::backup_status),
+        )
+        .route(
+            "/api/config/backup/export",
+            post(crate::backup::export_backup),
+        )
+        .route(
+            "/api/config/backup/inspect",
+            post(crate::backup::inspect_backup).layer(
+                axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024 * 1024),
+            ),
+        )
+        .route("/api/evidence", get(crate::evidence::list_evidence))
+        .route(
+            "/api/evidence/review",
+            get(crate::evidence::review_timeline),
+        )
+        .route(
+            "/api/evidence/request",
+            post(crate::evidence::send_request),
+        )
+        .route(
+            "/api/evidence/import",
+            post(crate::evidence::import_evidence),
+        )
+        .route(
+            "/api/evidence/{id}",
+            get(crate::evidence::get_evidence).delete(crate::evidence::delete_evidence),
+        )
+        .route(
+            "/api/evidence/{id}/export",
+            get(crate::evidence::export_evidence),
+        )
+        .route(
+            "/api/evidence/{id}/bind",
+            post(crate::evidence::bind_evidence),
+        )
         .route(
             "/api/tool-guard",
             get(crate::tool_guard::get_tool_guard)

@@ -9,6 +9,7 @@ async-trait.workspace = true
 aes.workspace = true
 futures-util.workspace = true
 aes-gcm.workspace = true
+argon2.workspace = true
 agent-core = { path = "../agent-core" }
 agent-builtin-tools = { path = "../agent-builtin-tools" }
 agent-provider = { path = "../agent-provider" }
@@ -40,6 +41,7 @@ sha2.workspace = true
 sha1.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -53,6 +55,5 @@ uuid.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio-tungstenite.workspace = true
 tower.workspace = true

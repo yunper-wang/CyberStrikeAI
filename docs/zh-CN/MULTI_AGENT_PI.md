@@ -1,6 +1,6 @@
-# Pi 单代理与多代理
+# 单代理与多代理（Rust 默认 / 旧 Pi 兼容）
 
-CyberStrikeAI 默认使用 Pi 运行时，也可通过 `agent_runtime.engine: rust` 切换到 Rust 原生 Runtime。Go 负责业务、权限、工具执行与结果验收；运行时负责模型循环、会话、流式事件和压缩。部署与配置见 [Agent 运行时](pi-runtime.md)。
+CyberStrikeAI 默认由 Rust `csai-server` 内的原生 Runtime 承载单代理、多代理、工作流、批量任务与机器人执行；工具执行、HITL、执行回执、会话与结果验收均由 Rust 链路完成。本文保留旧 Go + Pi 兼容模式下的模式定义与调度说明；仅在 `run.sh --engine go` 时由 Go 宿主管理业务状态并选择 Pi 或 Rust 桥接运行时。默认 Rust 实现见 [`rust/README.md`](../../rust/README.md)，旧路径见 [Agent 运行时](pi-runtime.md)。
 
 ## 入口与模式
 
@@ -24,7 +24,7 @@ CyberStrikeAI 默认使用 Pi 运行时，也可通过 `agent_runtime.engine: ru
 
 ## 工具与能力
 
-工具执行统一回到 Go。MCP 和本机文件／Shell 工具经过相应权限和 HITL；执行记录与最终证据关联。工具较多时，Pi 原生 tool_search 先检索元数据，再按需加载工具定义。
+旧 Go + Pi 兼容路径中，工具执行统一回到 Go。MCP 和本机文件／Shell 工具经过相应权限和 HITL；执行记录与最终证据关联。Rust 默认路径直接使用 `agent-builtin-tools`、MCP 与 Runtime 工具注册表，并保留同样的权限、HITL 和执行回执语义。工具较多时使用 `tool_search` 按需暴露工具定义。
 
 `multi_agent.skills` 控制 skill 与本机工具；`multi_agent.runtime` 保存工具检索、任务板、模型重试、备用渠道及输出预算设置。旧配置键在读取时迁移，保存采用新键。TaskCreate／TaskUpdate／TaskGet／TaskList 与 write_todos 使用现有对话任务板。
 

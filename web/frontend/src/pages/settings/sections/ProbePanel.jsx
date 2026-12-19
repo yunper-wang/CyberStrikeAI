@@ -602,7 +602,8 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
     };
     const [auditDraft, setAuditDraft] = useState({});
     const auditForm = { ...auditBaseline, ...auditDraft };
-    const auditDirty = Object.keys(auditDraft).length > 0;
+    const auditDirty = Object.entries(auditDraft)
+        .some(([field, value]) => (value ?? '') !== (auditBaseline[field] ?? ''));
     const auditTypeSafe = auditForm.audit_backend === 'typesafe';
     const auditProvider = auditForm.provider || config.openai?.provider || 'openai';
     const auditClaude = ['claude', 'anthropic'].includes(auditProvider.toLowerCase());
@@ -638,12 +639,13 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
     }, [auditBaseline.audit_backend, auditBaseline.provider, auditBaseline.base_url, auditBaseline.api_key, auditBaseline.model]);
 
     const updateAudit = (field, value) => {
+        const nextValue = value ?? '';
         setAuditState(EMPTY_PROBE);
         if (!auditApplyPending) setAuditSaveError(null);
         setAuditDraft(current => {
             const next = { ...current };
-            if (value === auditBaseline[field]) delete next[field];
-            else next[field] = value;
+            if (nextValue === (auditBaseline[field] ?? '')) delete next[field];
+            else next[field] = nextValue;
             return next;
         });
     };

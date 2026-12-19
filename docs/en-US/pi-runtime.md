@@ -1,10 +1,10 @@
-# Agent runtime (Pi / Rust)
+# Agent runtime (Rust default / legacy Go + Pi compatibility)
 
-CyberStrikeAI uses Pi 1.10.0 by default and can also run the native Rust Agent Runtime. Go owns business state, permissions, MCP execution, evidence, and delivery checks; an isolated Node worker hosts the Pi SDK. The source repository is [Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI).
+CyberStrikeAI now runs the native Rust Agent Runtime inside `csai-server` by default, including model loops, tools, sessions, compaction, evidence persistence, and finalization. This guide describes the legacy Go + Pi compatibility path, the Pi worker used by `--engine go`, and the option for the Go host to call Rust `agent-host` over the stdio bridge. See [`rust/README.md`](../../rust/README.md) for the default service architecture, providers, built-in tools, and host protocols.
 
-Prefer public APIs from the pinned Pi SDK. Add host or worker logic where project permissions, business records, or compatibility require it.
+For the legacy path, prefer public APIs from the pinned Pi SDK. Add host or worker logic where project permissions, business records, or compatibility require it.
 
-## Build
+## Legacy Go path build
 
 Node.js >=22.19 and the Go version in go.mod are required:
 
@@ -23,7 +23,7 @@ Chat Completions channels outside the native OpenAI service send instructions wi
 
 `agent_runtime.engine` accepts `pi` (default) or `rust`. Optional `node_path`, `worker_path`, `rust_binary`, and `session_dir` control deployment. The retired `agent_runtime.purge` key is ignored on load and removed when system settings are saved.
 
-To run the Rust-native agent loop instead of the Node worker:
+The legacy Go host can also run the Rust-native agent loop instead of the Node worker:
 
 ```sh
 bash scripts/build-rust-runtime.sh
@@ -31,17 +31,17 @@ bash scripts/build-rust-runtime.sh
 
 ```yaml
 agent_runtime:
-  engine: rust
+  engine: rust # read only by the legacy Go host; pi remains its default
   rust_binary: "" # empty: auto-detect rust/target/release/agent-host or runtime/rust/agent-host
 ```
 
-In Rust mode Go still owns model channel configuration, tool execution, HITL, sandboxing, and evidence; the Rust process only runs the agent loop and exchanges model requests and tool callbacks over stdio JSONL. Per-run model credentials are sent with the run request, not stored in the Rust process environment.
+In the legacy Go host's Rust bridge mode, Go still owns model channel configuration, tool execution, HITL, sandboxing, and evidence; `agent-host` only runs the agent loop and exchanges model requests and tool callbacks over stdio JSONL. Per-run model credentials are sent with the run request, not stored in the Rust process environment. Standalone `csai-server` does not use this bridge and owns the built-in Rust tool registry and runtime directly.
 
 The Rust engine covers DeepSeek, OpenAI-compatible Chat Completions, and Anthropic Messages; model calls support same-channel exponential-backoff retries and backup-channel failover. `native_workflow` persists sessions in `native-session.json` under the session directory, repairs unresolved tool results from host receipts after restart, and supports completion tools and wrapup windows. Tool-result images are returned to models that support image input within the same run. Go history does not persist tool images, so they are not restored from database history across runs.
 
 ### Canary rollout and rollback
 
-The default remains `engine: pi`. Keep both the Pi worker and Rust binary available during rollout:
+`run.sh` starts Rust `csai-server` by default; the legacy Go host is selected only with `--engine go`. During legacy-host rollout, keep both the Pi worker and Rust `agent-host` binary available:
 
 1. Build with `bash scripts/build-rust-runtime.sh` and verify that both runtimes start. Smoke-test `engine: rust` with the echo provider and synthetic tools, then compare retries, failover, approvals, cancellation, and execution receipts.
 2. Enable `agent_runtime.engine: rust` in a canary environment only, restart, and monitor `auto_retry_start`, `model_failover`, `segment_wrapup_start`, `yielded`/`incomplete`, and uncertain tool-result events. A successful HTTP request alone is not sufficient validation.

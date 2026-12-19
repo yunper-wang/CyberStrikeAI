@@ -20,6 +20,7 @@ license = "Apache-2.0"
 async-trait = "0.1"
 aes = "0.8"
 aes-gcm = "0.10"
+argon2 = "0.5"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 bcrypt = "0.17"

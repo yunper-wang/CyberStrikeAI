@@ -155,6 +155,43 @@ CREATE TABLE IF NOT EXISTS agent_async_runs (
     updated_at TEXT NOT NULL,
     UNIQUE(user_id, idempotency_key)
 );
+CREATE TABLE IF NOT EXISTS operation_evidence (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT '',
+    execution_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    method TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    status INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    provenance TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS operation_evidence_scope
+    ON operation_evidence(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS operation_evidence_created
+    ON operation_evidence(kind, created_at);
+CREATE TABLE IF NOT EXISTS operation_evidence_bindings (
+    evidence_id TEXT NOT NULL REFERENCES operation_evidence(id) ON DELETE CASCADE,
+    vulnerability_id TEXT NOT NULL REFERENCES vulnerabilities(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(evidence_id, vulnerability_id, role)
+);
+CREATE TRIGGER IF NOT EXISTS operation_evidence_conversation_cleanup
+AFTER DELETE ON conversations BEGIN
+    DELETE FROM operation_evidence WHERE conversation_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS operation_evidence_project_cleanup
+AFTER DELETE ON projects BEGIN
+    DELETE FROM operation_evidence WHERE project_id = OLD.id;
+END;
 "#;
 
 #[derive(Debug, thiserror::Error)]

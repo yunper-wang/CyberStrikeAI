@@ -208,9 +208,10 @@ shodan:
   api_key: "" # Shodan API Key；也可通过 SHODAN_API_KEY 环境变量配置
 # Agent 配置
 # 达到最大迭代次数时，AI 会自动总结测试结果
-# Pi runtime (Node.js >=22.19). Build with: bash scripts/build-pi-runtime.sh
+# Legacy Go/Pi compatibility path (run with --engine go).
+# The default Rust csai-server owns its native runtime and ignores these Pi worker fields.
 agent_runtime:
-  engine: pi # pi (default) or rust
+  engine: pi # legacy Go path: pi (default) or rust
   node_path: node
   worker_path: "" # empty: use the source-addressed runtime bundle
   rust_binary: "" # engine=rust: empty auto-detects rust/target/{release,debug}/agent-host or runtime/rust/agent-host

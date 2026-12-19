@@ -3,6 +3,7 @@
 pub mod attack_chain;
 pub mod asm;
 pub mod auth;
+pub mod backup;
 pub mod batch;
 pub mod c2;
 pub mod chat_uploads;
@@ -11,6 +12,7 @@ pub mod assets;
 pub mod config;
 pub mod db;
 pub mod deep_assessment;
+pub mod evidence;
 pub mod external_mcp;
 pub mod fofa;
 pub mod hitl;

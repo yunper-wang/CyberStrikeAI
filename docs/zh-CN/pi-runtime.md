@@ -1,10 +1,10 @@
-# Agent 运行时（Pi / Rust）
+# Agent 运行时（Rust 默认 / 旧 Go + Pi 兼容）
 
-CyberStrikeAI 默认使用 Pi 1.10.0（`@earendil-works/pi-coding-agent`、`pi-ai`），也可选择 Rust 原生 Agent Runtime。Go 保留业务、权限、工具执行和证据管理。个人主仓库为 [Sycun/CyberStrikeAI](https://github.com/Sycun/CyberStrikeAI)。
+CyberStrikeAI 默认由 `csai-server` 内置的 Rust 原生 Agent Runtime 执行模型循环、工具循环、会话、压缩与证据链路。本文继续说明旧 Go + Pi 兼容路径、`--engine go` 下的 Pi Worker，以及 Go 宿主通过 stdio bridge 调用 Rust `agent-host` 的选项。默认 Rust 服务的完整架构、Provider、内置工具与宿主协议见 [`rust/README.md`](../../rust/README.md)。
 
-维护时优先使用当前锁定版本的 Pi SDK 公共接口。只有需要项目权限、业务记录或兼容行为时，才在宿主或 Worker 增加逻辑。
+旧路径维护时优先使用当前锁定版本的 Pi SDK 公共接口。只有需要项目权限、业务记录或兼容行为时，才在宿主或 Worker 增加逻辑。
 
-## 构建与使用
+## 旧 Go 路径构建与使用
 
 需要 Go（版本见 go.mod）和 Node.js >=22.19。
 
@@ -25,7 +25,7 @@ agent_runtime:
 
 `worker_path` 是管理员的显式覆盖，适合开发或独立打包。留空使用源码指纹校验后的构建包。
 
-也可以把执行内核切换为 Rust 原生 Runtime：
+旧 Go 宿主也可以把执行内核切换为 Rust 原生 Runtime：
 
 ```sh
 bash scripts/build-rust-runtime.sh
@@ -33,17 +33,17 @@ bash scripts/build-rust-runtime.sh
 
 ```yaml
 agent_runtime:
-  engine: rust # 默认 pi
+  engine: rust # 仅旧 Go 宿主读取；--engine go 时默认 pi
   rust_binary: "" # 留空自动探测 rust/target/release/agent-host 或 runtime/rust/agent-host
 ```
 
-Rust 模式下 Go 仍负责模型渠道配置、工具执行、HITL、沙箱和证据；Rust 进程只运行 Agent 循环，通过 stdio JSONL 把模型请求和工具回调转回 Go。模型凭据按每次 Run 传入 Rust，不写入 Rust 进程环境。`engine` 支持 `pi` 与 `rust`，默认 `pi`。
+旧 Go 宿主的 Rust 桥接模式下，Go 仍负责模型渠道配置、工具执行、HITL、沙箱和证据；`agent-host` 只运行 Agent 循环，通过 stdio JSONL 把模型请求和工具回调转回 Go。模型凭据按每次 Run 传入 Rust，不写入 Rust 进程环境。`engine` 只影响旧 Go 宿主，支持 `pi` 与 `rust`，其默认值仍为 `pi`。独立运行的 `csai-server` 不经过该桥接，而是直接持有 Rust 内置工具和运行链路。
 
 Rust 引擎支持 DeepSeek、OpenAI 兼容 Chat Completions 与 Anthropic Messages；模型请求支持同渠道指数退避重试与备用渠道切换；`native_workflow` 会把会话写入会话目录下的 `native-session.json`，重启后用宿主执行回执修复未落盘的工具结果，并支持完成工具与收尾窗口；工具结果图片会在同一 Run 内回传给声明支持图片输入的模型。Go 的历史消息结构暂不持久化工具图片，因此跨 Run 续跑时图片不会从数据库历史恢复。
 
 ### 灰度与回滚
 
-Rust Runtime 的默认状态仍是 `engine: pi`，上线时保持 Pi Worker 与 Rust 二进制同时可用：
+`run.sh` 默认启动 Rust `csai-server`；只有显式使用 `--engine go` 时才进入旧 Go 宿主。旧宿主灰度时保持 Pi Worker 与 Rust `agent-host` 同时可用：
 
 1. 先用 `bash scripts/build-rust-runtime.sh` 构建，确认二进制与 Pi Worker 都能启动；用 `engine: rust` 的回声模型和合成工具做一轮烟雾验证，再抽样对比重试、备用渠道、审批、取消与执行回执。
 2. 只在试点环境切换 `agent_runtime.engine: rust` 并重启，观察 `auto_retry_start`、`model_failover`、`segment_wrapup_start`、`yielded`／`incomplete` 与工具结果不确定事件；不要仅按“请求成功”判断健康。
