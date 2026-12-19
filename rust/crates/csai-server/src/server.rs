@@ -44,6 +44,7 @@ pub struct AppState {
     pub runtime: RuntimeService,
     pub external_mcp: crate::external_mcp::ExternalMcpManager,
     pub tool_guard: crate::tool_guard::ToolGuardState,
+    pub web_search: crate::web_search::WebSearchState,
 }
 
 impl AppState {
@@ -62,6 +63,11 @@ impl AppState {
             .cloned()
             .and_then(|value| serde_yaml::from_value(value).ok())
             .unwrap_or_else(crate::tool_guard::ToolGuardConfig::default_policy);
+        let web_search_config = config_document
+            .get("web_search")
+            .cloned()
+            .and_then(|value| serde_yaml::from_value(value).ok())
+            .unwrap_or_default();
         Ok(Self {
             config,
             config_path,
@@ -71,6 +77,7 @@ impl AppState {
             runtime,
             external_mcp: crate::external_mcp::ExternalMcpManager::default(),
             tool_guard: crate::tool_guard::ToolGuardState::new(tool_guard_config),
+            web_search: crate::web_search::WebSearchState::new(web_search_config),
         })
     }
 }
@@ -206,6 +213,15 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/tool-guard/test",
             post(crate::tool_guard::test_tool_guard),
+        )
+        .route(
+            "/api/config/web-search",
+            get(crate::web_search::get_web_search)
+                .put(crate::web_search::update_web_search),
+        )
+        .route(
+            "/api/config/web-search/test",
+            post(crate::web_search::test_web_search),
         )
         .route("/api/config/tools", get(config_tools))
         .route("/api/config/tools/{name}/schema", get(config_tool_schema))

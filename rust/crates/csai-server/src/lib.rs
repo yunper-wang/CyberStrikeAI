@@ -22,6 +22,7 @@ pub mod server;
 pub mod skills;
 pub mod tool_guard;
 pub mod vulnerabilities;
+pub mod web_search;
 pub mod workflows;
 
 pub use config::AppConfig;

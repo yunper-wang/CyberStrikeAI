@@ -3075,3 +3075,72 @@ async fn tool_guard_requires_version_and_matches_encoded_arguments() {
     assert_eq!(status, StatusCode::OK, "{persisted}");
     assert_eq!(persisted["tool_guard"]["rules"][0]["id"], "example");
 }
+
+#[tokio::test]
+async fn web_search_settings_preserve_secrets_mask_views_and_clear_keys() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, initial) =
+        call(&app, Method::GET, "/api/config/web-search", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["provider"], "duckduckgo");
+    assert_eq!(initial["max_results"], 5);
+
+    let test_brave_key = ["test", "brave", "key"].join("-");
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/config/web-search",
+        Some(&token),
+        Some(json!({
+            "enabled": true,
+            "provider": "brave",
+            "max_results": 7,
+            "timeout_seconds": 15,
+            "brave_api_key": test_brave_key,
+            "proxy_url": "http://127.0.0.1:7890"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["enabled"], true);
+    assert_eq!(updated["provider"], "brave");
+    assert_eq!(updated["brave_key_set"], true);
+    assert_eq!(updated["proxy_url"], "***");
+    assert!(!updated.to_string().contains("test-brave-key"));
+
+    let (status, cleared) = call(
+        &app,
+        Method::PUT,
+        "/api/config/web-search",
+        Some(&token),
+        Some(json!({
+            "enabled": false,
+            "provider": "brave",
+            "max_results": 7,
+            "timeout_seconds": 15,
+            "clear_keys": ["brave"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["brave_key_set"], false);
+    assert_eq!(cleared["proxy_url"], "***");
+
+    let (status, invalid) = call(
+        &app,
+        Method::PUT,
+        "/api/config/web-search",
+        Some(&token),
+        Some(json!({
+            "enabled": true,
+            "provider": "tavily",
+            "max_results": 5,
+            "timeout_seconds": 15
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+}
