@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
+use agent_core::{ToolResult, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -165,6 +166,52 @@ impl ExternalMcpManager {
     async fn remove(&self, name: &str) {
         self.servers.write().await.remove(name);
     }
+
+    async fn connected_entries(&self) -> Vec<(String, McpTool)> {
+        let servers = self.servers.read().await;
+        let mut entries = Vec::new();
+        for (server, status) in servers.iter() {
+            if status.status != "connected" {
+                continue;
+            }
+            for tool in &status.tools {
+                entries.push((server.clone(), tool.clone()));
+            }
+        }
+        entries.sort_by(|left, right| {
+            exposed_tool_name(&left.0, &left.1.name)
+                .cmp(&exposed_tool_name(&right.0, &right.1.name))
+        });
+        entries
+    }
+
+    pub async fn connected_specs(&self) -> Vec<ToolSpec> {
+        self.connected_entries()
+            .await
+            .into_iter()
+            .map(|(server, tool)| ToolSpec {
+                name: exposed_tool_name(&server, &tool.name),
+                description: tool.description,
+                parameters: if tool.input_schema.is_object() {
+                    tool.input_schema
+                } else {
+                    json!({ "type": "object", "properties": {} })
+                },
+                output_schema: None,
+            })
+            .collect()
+    }
+
+    async fn find_connected_tool(&self, exposed_name: &str) -> Option<(String, McpTool)> {
+        self.connected_entries()
+            .await
+            .into_iter()
+            .find(|(server, tool)| exposed_tool_name(server, &tool.name) == exposed_name)
+    }
+}
+
+fn exposed_tool_name(server: &str, tool: &str) -> String {
+    format!("mcp__{server}__{tool}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,8 +358,13 @@ fn tool_diff(
 }
 
 fn configured_servers(state: &AppState) -> Result<ExternalMcpConfig, ApiError> {
-    let document = state
-        .config_document
+    configured_servers_from_document(&state.config_document)
+}
+
+fn configured_servers_from_document(
+    document: &std::sync::RwLock<serde_yaml::Value>,
+) -> Result<ExternalMcpConfig, ApiError> {
+    let document = document
         .read()
         .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
     let Some(value) = document.get("external_mcp") else {
@@ -320,6 +372,103 @@ fn configured_servers(state: &AppState) -> Result<ExternalMcpConfig, ApiError> {
     };
     serde_yaml::from_value(value.clone())
         .map_err(|error| ApiError::Internal(format!("invalid external_mcp config: {error}")))
+}
+
+pub async fn call_connected_tool(
+    manager: &ExternalMcpManager,
+    document: &std::sync::RwLock<serde_yaml::Value>,
+    db: &crate::db::Database,
+    exposed_name: &str,
+    arguments: Value,
+) -> Result<ToolResult, String> {
+    let (server, tool) = manager
+        .find_connected_tool(exposed_name)
+        .await
+        .ok_or_else(|| format!("external MCP tool is not connected: {exposed_name}"))?;
+    let config = configured_servers_from_document(document).map_err(|error| error.to_string())?;
+    let cfg = config
+        .servers
+        .get(&server)
+        .ok_or_else(|| format!("external MCP server is not configured: {server}"))?;
+    if !cfg.enabled() {
+        return Err(format!("external MCP server is disabled: {server}"));
+    }
+    let row = sqlx::query(
+        "SELECT tools_json FROM external_mcp_trust_snapshots WHERE server_name = ?",
+    )
+    .bind(&server)
+    .fetch_optional(db.pool())
+    .await
+    .map_err(|error| format!("failed to read MCP trust snapshot: {error}"))?
+    .ok_or_else(|| format!("external MCP server has not been approved: {server}"))?;
+    let snapshot_json: String = row.get("tools_json");
+    let approved: Vec<ToolFingerprint> =
+        serde_json::from_str(&snapshot_json).unwrap_or_default();
+    let current = fingerprint_tool(&tool);
+    if !approved
+        .iter()
+        .any(|candidate| candidate.name == current.name && candidate.combined_sha256 == current.combined_sha256)
+    {
+        return Err(format!(
+            "external MCP tool catalog changed after approval: {server}"
+        ));
+    }
+    let timeout = Duration::from_secs(cfg.timeout.max(1).clamp(1, 300) as u64);
+    let result = tokio::time::timeout(timeout, call_tool(cfg, &tool.name, arguments))
+        .await
+        .map_err(|_| "external MCP tool call timed out".to_owned())?
+        .map_err(|error| format!("external MCP tool call failed: {error}"))?;
+    if result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(ToolResult::error(mcp_text_content(&result)));
+    }
+    let content = mcp_text_content(&result);
+    let structured = result.get("structuredContent").cloned();
+    let mut tool_result = ToolResult::ok(content);
+    tool_result.structured = structured;
+    Ok(tool_result)
+}
+
+fn mcp_text_content(result: &Value) -> String {
+    let parts = result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            item.get("type")
+                                .and_then(Value::as_str)
+                                .map(|kind| format!("[{kind} content]"))
+                        })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if parts.is_empty() {
+        serde_json::to_string(result).unwrap_or_default()
+    } else {
+        parts.join("\n")
+    }
+}
+
+async fn call_tool(
+    cfg: &ExternalMcpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    match cfg.transport() {
+        "stdio" => call_stdio_tool(cfg, tool_name, arguments).await,
+        "http" | "sse" => call_http_tool(cfg, tool_name, arguments).await,
+        other => Err(format!("unsupported external MCP transport: {other}")),
+    }
 }
 
 fn persist_servers(state: &AppState, servers: &BTreeMap<String, ExternalMcpServerConfig>) -> Result<(), ApiError> {
@@ -741,6 +890,115 @@ async fn discover_tools(cfg: &ExternalMcpServerConfig) -> Result<Vec<McpTool>, S
         "http" | "sse" => discover_http_tools(cfg).await,
         other => Err(format!("unsupported external MCP transport: {other}")),
     }
+}
+
+async fn call_stdio_tool(
+    cfg: &ExternalMcpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    let mut command = Command::new(cfg.command.trim());
+    command
+        .args(&cfg.args)
+        .envs(&cfg.env)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("failed to start stdio MCP server: {error}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "stdio MCP server stdin is unavailable".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "stdio MCP server stdout is unavailable".to_owned())?;
+    let mut lines = BufReader::new(stdout).lines();
+    write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": DEFAULT_MCP_PROTOCOL,
+                "capabilities": {},
+                "clientInfo": { "name": "CyberStrikeAI", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+    )
+    .await?;
+    read_rpc_result(&mut lines, 1).await?;
+    write_json_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await?;
+    write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": arguments }
+        }),
+    )
+    .await?;
+    let result = read_rpc_result(&mut lines, 2).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    result
+}
+
+async fn call_http_tool(
+    cfg: &ExternalMcpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(cfg.timeout.max(1).clamp(1, 300) as u64))
+        .build()
+        .map_err(|error| format!("failed to create MCP HTTP client: {error}"))?;
+    let mut session_id = None;
+    http_rpc(
+        &client,
+        cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": DEFAULT_MCP_PROTOCOL,
+                "capabilities": {},
+                "clientInfo": { "name": "CyberStrikeAI", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+        &mut session_id,
+    )
+    .await?;
+    http_rpc(
+        &client,
+        cfg,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        &mut session_id,
+    )
+    .await?;
+    http_rpc(
+        &client,
+        cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": arguments }
+        }),
+        &mut session_id,
+    )
+    .await?
+    .ok_or_else(|| "MCP tools/call returned no JSON-RPC response".to_owned())
 }
 
 async fn discover_stdio_tools(cfg: &ExternalMcpServerConfig) -> Result<Vec<McpTool>, String> {

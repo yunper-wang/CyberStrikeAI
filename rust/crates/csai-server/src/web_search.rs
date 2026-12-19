@@ -146,6 +146,10 @@ impl WebSearchState {
     async fn set(&self, config: WebSearchConfig) {
         *self.config.write().await = config.normalize();
     }
+
+    pub async fn search(&self, query: &str, count: i64) -> Result<Value, String> {
+        search(&self.config().await, query, count).await
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]

@@ -103,6 +103,22 @@ impl ToolGuardState {
         snapshot.config = config;
         snapshot.revision = uuid::Uuid::new_v4().to_string();
     }
+
+    pub async fn check(&self, tool_name: &str, arguments: &Value) -> Value {
+        let snapshot = self.snapshot().await;
+        match compile_rules(&snapshot.config) {
+            Ok(compiled) => check_policy(&snapshot.config, &compiled, tool_name, arguments),
+            Err(error) => json!({
+                "blocked": true,
+                "match": {
+                    "ruleId": "invalid-configuration",
+                    "ruleName": "工具守卫配置错误",
+                    "matchedText": "",
+                    "message": error,
+                }
+            }),
+        }
+    }
 }
 
 fn etag(snapshot: &GuardSnapshot) -> String {

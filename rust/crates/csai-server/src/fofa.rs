@@ -60,7 +60,10 @@ fn default_fields(provider: &str) -> &'static str {
     }
 }
 
-fn provider_config(state: &AppState, provider: &str) -> ProviderConfig {
+fn provider_config_from_document(
+    document: &serde_yaml::Value,
+    provider: &str,
+) -> ProviderConfig {
     let environment_key = match provider {
         "zoomeye" => "ZOOMEYE_API_KEY",
         "quake" => "QUAKE_API_KEY",
@@ -71,11 +74,9 @@ fn provider_config(state: &AppState, provider: &str) -> ProviderConfig {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let mut config = state
-        .config_document
-        .read()
-        .ok()
-        .and_then(|document| document.get(provider).cloned())
+    let mut config = document
+        .get(provider)
+        .cloned()
         .and_then(|value| serde_json::to_value(value).ok())
         .map(|value| ProviderConfig {
             api_key: value
@@ -114,6 +115,66 @@ fn provider_config(state: &AppState, provider: &str) -> ProviderConfig {
         .into();
     }
     config
+}
+
+fn provider_config(state: &AppState, provider: &str) -> ProviderConfig {
+    let document = state
+        .config_document
+        .read()
+        .map(|document| document.clone())
+        .unwrap_or(serde_yaml::Value::Null);
+    provider_config_from_document(&document, provider)
+}
+
+pub async fn search_configured(
+    document: &serde_yaml::Value,
+    provider: &str,
+    query: &str,
+    size: i64,
+    page: i64,
+    fields: &str,
+    full: bool,
+) -> Result<Value, String> {
+    let provider = normalize_provider(provider)
+        .ok_or_else(|| "provider is unsupported; expected fofa, zoomeye, quake or shodan".to_owned())?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("query must not be empty".into());
+    }
+    let mut request = SpaceSearchRequest {
+        provider: provider.to_owned(),
+        query: query.to_owned(),
+        size: if size <= 0 { 100 } else { size.clamp(1, 10_000) },
+        page: if page <= 0 { 1 } else { page },
+        fields: fields.trim().to_owned(),
+        full,
+    };
+    if request.fields.is_empty() {
+        request.fields = default_fields(provider).into();
+    }
+    if provider == "fofa" {
+        request.fields = request
+            .fields
+            .split(',')
+            .map(|field| if field.trim() == "province" { "region" } else { field.trim() })
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    let config = provider_config_from_document(document, provider);
+    if config.api_key.is_empty() {
+        return Err(format!(
+            "{} API key is not configured",
+            provider_label(provider)
+        ));
+    }
+    let result = match provider {
+        "fofa" => search_fofa(&config, request).await.map(|value| value.0),
+        "zoomeye" => search_zoomeye(&config, request).await.map(|value| value.0),
+        "quake" => search_quake(&config, request).await.map(|value| value.0),
+        "shodan" => search_shodan(&config, request).await.map(|value| value.0),
+        _ => unreachable!(),
+    };
+    result.map_err(|error| error.to_string())
 }
 
 fn search_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {

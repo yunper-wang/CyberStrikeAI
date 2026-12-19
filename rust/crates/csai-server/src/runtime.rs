@@ -21,6 +21,7 @@ use crate::db::{Database, DatabaseError};
 #[derive(Clone)]
 pub struct RuntimeService {
     runtime: agent_runtime::AgentRuntime,
+    runtime_tools: crate::runtime_tools::RuntimeToolset,
     model: ModelSpec,
     tools: Vec<ToolSpec>,
     timeout: Option<Duration>,
@@ -205,7 +206,14 @@ pub enum RuntimeServiceError {
 }
 
 impl RuntimeService {
-    pub fn new(config: &AppConfig, db: Database) -> std::io::Result<Self> {
+    pub fn new(
+        config: &AppConfig,
+        db: Database,
+        config_document: Arc<std::sync::RwLock<serde_yaml::Value>>,
+        tool_guard: crate::tool_guard::ToolGuardState,
+        web_search: crate::web_search::WebSearchState,
+        external_mcp: crate::external_mcp::ExternalMcpManager,
+    ) -> std::io::Result<Self> {
         let provider = Arc::new(RoutingProvider::new());
         let workspace = if config.agent.workspace_root_dir.trim().is_empty() {
             "tmp/rust-agent-workspace"
@@ -217,8 +225,20 @@ impl RuntimeService {
             config.agent.enable_shell,
             config.agent.enable_network_tools,
         )?;
-        let tool_specs = builtin.specs;
-        let tools = Arc::new(builtin.registry);
+        let mut tool_specs = builtin.specs;
+        tool_specs.extend(crate::runtime_tools::RuntimeToolset::base_specs());
+        let runtime_tools = crate::runtime_tools::RuntimeToolset::new(
+            builtin.registry,
+            tool_guard,
+            web_search,
+            external_mcp,
+            config_document,
+            db.clone(),
+        );
+        let mut tool_registry = agent_tools::ToolRegistry::new();
+        tool_registry =
+            tool_registry.with_fallback(Arc::new(runtime_tools.clone()));
+        let tools = Arc::new(tool_registry);
         let sessions = Arc::new(InMemorySessionStore::new());
         let runtime = agent_runtime::runtime_with(provider, tools, sessions);
         let model = configured_model(config);
@@ -229,6 +249,7 @@ impl RuntimeService {
             .map(|minutes| Duration::from_secs(minutes.saturating_mul(60)));
         Ok(Self {
             runtime,
+            runtime_tools,
             model,
             tools: tool_specs,
             timeout,
@@ -283,6 +304,12 @@ impl RuntimeService {
             model.model = requested.to_owned();
         }
 
+        let mut tools = self.tools.clone();
+        for spec in self.runtime_tools.external_specs().await {
+            if !tools.iter().any(|existing| existing.name == spec.name) {
+                tools.push(spec);
+            }
+        }
         let run_request = RunRequest::new(
             run_id.clone(),
             conversation.id.clone(),
@@ -290,7 +317,7 @@ impl RuntimeService {
             request.message,
         )
         .with_history(history)
-        .with_tools(self.tools.clone())
+        .with_tools(tools)
         .with_max_turns(self.max_turns);
         let RunHandle {
             events,

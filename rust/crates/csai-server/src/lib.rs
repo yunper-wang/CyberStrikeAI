@@ -19,6 +19,7 @@ pub mod projects;
 pub mod rbac;
 pub mod roles;
 pub mod runtime;
+pub mod runtime_tools;
 pub mod server;
 pub mod skills;
 pub mod tool_guard;

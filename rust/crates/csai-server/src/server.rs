@@ -55,7 +55,6 @@ impl AppState {
             config.auth.session_duration_hours,
             config.version.clone(),
         );
-        let runtime = RuntimeService::new(&config, db.clone())?;
         let config_path = config.source_path.clone();
         let config_document = load_config_document(&config, config_path.as_deref());
         let tool_guard_config = config_document
@@ -68,16 +67,28 @@ impl AppState {
             .cloned()
             .and_then(|value| serde_yaml::from_value(value).ok())
             .unwrap_or_default();
+        let config_document = Arc::new(RwLock::new(config_document));
+        let external_mcp = crate::external_mcp::ExternalMcpManager::default();
+        let tool_guard = crate::tool_guard::ToolGuardState::new(tool_guard_config);
+        let web_search = crate::web_search::WebSearchState::new(web_search_config);
+        let runtime = RuntimeService::new(
+            &config,
+            db.clone(),
+            config_document.clone(),
+            tool_guard.clone(),
+            web_search.clone(),
+            external_mcp.clone(),
+        )?;
         Ok(Self {
             config,
             config_path,
-            config_document: Arc::new(RwLock::new(config_document)),
+            config_document,
             db,
             auth,
             runtime,
-            external_mcp: crate::external_mcp::ExternalMcpManager::default(),
-            tool_guard: crate::tool_guard::ToolGuardState::new(tool_guard_config),
-            web_search: crate::web_search::WebSearchState::new(web_search_config),
+            external_mcp,
+            tool_guard,
+            web_search,
         })
     }
 }
@@ -101,6 +112,23 @@ pub enum ApiError {
     PreconditionRequired(String),
     ServiceUnavailable(String),
     Internal(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Unauthorized(message)
+            | Self::Forbidden(message)
+            | Self::BadRequest(message)
+            | Self::NotFound(message)
+            | Self::Conflict(message)
+            | Self::BadGateway(message)
+            | Self::PreconditionRequired(message)
+            | Self::ServiceUnavailable(message)
+            | Self::Internal(message) => message,
+        };
+        formatter.write_str(message)
+    }
 }
 
 impl IntoResponse for ApiError {
