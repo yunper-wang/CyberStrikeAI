@@ -124,7 +124,7 @@ impl From<RuntimeServiceError> for ApiError {
 }
 
 #[derive(Clone)]
-struct Authenticated(Session);
+pub struct Authenticated(pub(crate) Session);
 
 impl FromRequestParts<AppState> for Authenticated {
     type Rejection = ApiError;
@@ -186,6 +186,57 @@ pub fn router(state: AppState) -> Router {
         .route("/api/config/tools", get(config_tools))
         .route("/api/config/tools/{name}/schema", get(config_tool_schema))
         .route("/api/config/list-models", post(config_list_models))
+        .route(
+            "/api/roles",
+            get(crate::roles::list_roles).post(crate::roles::create_role),
+        )
+        .route(
+            "/api/roles/{name}",
+            get(crate::roles::get_role)
+                .put(crate::roles::update_role)
+                .delete(crate::roles::delete_role),
+        )
+        .route(
+            "/api/multi-agent/markdown-agents",
+            get(crate::markdown_agents::list_markdown_agents)
+                .post(crate::markdown_agents::create_markdown_agent),
+        )
+        .route(
+            "/api/multi-agent/markdown-agents/{filename}",
+            get(crate::markdown_agents::get_markdown_agent)
+                .put(crate::markdown_agents::update_markdown_agent)
+                .delete(crate::markdown_agents::delete_markdown_agent),
+        )
+        .route(
+            "/api/skills",
+            get(crate::skills::list_skills).post(crate::skills::create_skill),
+        )
+        .route(
+            "/api/skills/stats",
+            get(crate::skills::skill_stats).delete(crate::skills::clear_skill_stats),
+        )
+        .route(
+            "/api/skills/{name}",
+            get(crate::skills::get_skill)
+                .put(crate::skills::update_skill)
+                .delete(crate::skills::delete_skill),
+        )
+        .route(
+            "/api/skills/{name}/files",
+            get(crate::skills::list_skill_files),
+        )
+        .route(
+            "/api/skills/{name}/file",
+            get(crate::skills::get_skill_file).put(crate::skills::put_skill_file),
+        )
+        .route(
+            "/api/skills/{name}/bound-roles",
+            get(crate::skills::skill_bound_roles),
+        )
+        .route(
+            "/api/skills/{name}/stats",
+            axum::routing::delete(crate::skills::clear_skill_stats_by_name),
+        )
         .route(
             "/api/projects/dashboard-summary",
             get(project_dashboard_summary),
@@ -936,7 +987,10 @@ fn merge_config_value(
     }
 }
 
-fn persist_config_document(state: &AppState, document: &serde_yaml::Value) -> Result<(), ApiError> {
+pub(crate) fn persist_config_document(
+    state: &AppState,
+    document: &serde_yaml::Value,
+) -> Result<(), ApiError> {
     let serialized = serde_yaml::to_string(document)
         .map_err(|error| ApiError::Internal(format!("failed to serialize configuration: {error}")))?;
     let Some(path) = state.config_path.as_deref() else {

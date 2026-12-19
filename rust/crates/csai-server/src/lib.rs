@@ -7,11 +7,14 @@ pub mod config;
 pub mod db;
 pub mod hitl;
 pub mod knowledge;
+pub mod markdown_agents;
 pub mod operations;
 pub mod projects;
 pub mod rbac;
+pub mod roles;
 pub mod runtime;
 pub mod server;
+pub mod skills;
 pub mod vulnerabilities;
 
 pub use config::AppConfig;

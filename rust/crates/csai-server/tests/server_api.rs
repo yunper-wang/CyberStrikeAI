@@ -1891,3 +1891,269 @@ async fn knowledge_items_scan_search_update_and_delete() {
     assert!(!updated_path.exists());
     assert!(external.exists());
 }
+
+#[tokio::test]
+async fn roles_markdown_agents_and_skills_manage_filesystem_catalogs() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, created_role) = call(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&token),
+        Some(json!({
+            "name": "rust-auditor",
+            "description": "Rust migration reviewer",
+            "user_prompt": "Review the project carefully.",
+            "tools": ["read_file", "grep"],
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_role}");
+    assert_eq!(created_role["role"]["enabled"], true);
+
+    let (status, role) = call(
+        &app,
+        Method::GET,
+        "/api/roles/rust-auditor",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    assert_eq!(role["role"]["tools"][1], "grep");
+
+    let (status, renamed) = call(
+        &app,
+        Method::PUT,
+        "/api/roles/rust-auditor",
+        Some(&token),
+        Some(json!({
+            "name": "senior-auditor",
+            "description": "Senior reviewer",
+            "user_prompt": "Review deeply.",
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["role"]["name"], "senior-auditor");
+
+    let (status, roles) = call(
+        &app,
+        Method::GET,
+        "/api/roles",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{roles}");
+    assert!(
+        roles["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|role| role["name"] == "senior-auditor")
+    );
+
+    let (status, deleted_role) = call(
+        &app,
+        Method::DELETE,
+        "/api/roles/senior-auditor",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted_role}");
+
+    let (status, created_agent) = call(
+        &app,
+        Method::POST,
+        "/api/multi-agent/markdown-agents",
+        Some(&token),
+        Some(json!({
+            "filename": "code-reviewer.md",
+            "name": "Code Reviewer",
+            "description": "Checks Rust changes",
+            "tools": ["read_file"],
+            "instruction": "Inspect the diff and report concrete defects.",
+            "max_iterations": 8
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_agent}");
+
+    let (status, agent_list) = call(
+        &app,
+        Method::GET,
+        "/api/multi-agent/markdown-agents",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{agent_list}");
+    assert_eq!(agent_list["agents"][0]["filename"], "code-reviewer.md");
+    assert_eq!(agent_list["agents"][0]["id"], "code-reviewer");
+
+    let (status, updated_agent) = call(
+        &app,
+        Method::PUT,
+        "/api/multi-agent/markdown-agents/code-reviewer.md",
+        Some(&token),
+        Some(json!({
+            "name": "Code Reviewer",
+            "description": "Checks Rust changes closely",
+            "tools": ["read_file", "grep"],
+            "instruction": "Inspect the diff and verify every finding.",
+            "max_iterations": 12
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_agent}");
+    let (status, agent) = call(
+        &app,
+        Method::GET,
+        "/api/multi-agent/markdown-agents/code-reviewer.md",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{agent}");
+    assert_eq!(agent["max_iterations"], 12);
+    assert!(agent["raw"].as_str().unwrap().contains("verify every finding"));
+
+    let (status, created_skill) = call(
+        &app,
+        Method::POST,
+        "/api/skills",
+        Some(&token),
+        Some(json!({
+            "name": "deploy-check",
+            "description": "Validate deployment readiness",
+            "content": "# Deploy Check\n\n## Steps\n\nRun the smoke test.\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_skill}");
+
+    let (status, skills) = call(
+        &app,
+        Method::GET,
+        "/api/skills?search=deploy&limit=10",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{skills}");
+    assert_eq!(skills["total"], 1);
+    assert_eq!(skills["skills"][0]["id"], "deploy-check");
+
+    let (status, skill) = call(
+        &app,
+        Method::GET,
+        "/api/skills/deploy-check",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{skill}");
+    assert_eq!(skill["skill"]["name"], "deploy-check");
+    assert_eq!(skill["skill"]["sections"][0]["title"], "Deploy Check");
+
+    let (status, saved) = call(
+        &app,
+        Method::PUT,
+        "/api/skills/deploy-check/file",
+        Some(&token),
+        Some(json!({
+            "path": "scripts/check.sh",
+            "content": "#!/bin/sh\ncargo test --workspace\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, file) = call(
+        &app,
+        Method::GET,
+        "/api/skills/deploy-check/file?path=scripts%2Fcheck.sh",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    assert!(file["content"].as_str().unwrap().contains("cargo test"));
+
+    let (status, files) = call(
+        &app,
+        Method::GET,
+        "/api/skills/deploy-check/files",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{files}");
+    assert!(
+        files["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "scripts/check.sh")
+    );
+
+    let (status, updated_skill) = call(
+        &app,
+        Method::PUT,
+        "/api/skills/deploy-check",
+        Some(&token),
+        Some(json!({
+            "description": "Validate production deployment readiness",
+            "content": "# Deploy Check\n\n## Steps\n\nRun all smoke tests.\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_skill}");
+
+    let (status, bound) = call(
+        &app,
+        Method::GET,
+        "/api/skills/deploy-check/bound-roles",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert_eq!(bound["bound_count"], 0);
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/skills/stats",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["total_skills"], 1);
+
+    let (status, deleted_skill) = call(
+        &app,
+        Method::DELETE,
+        "/api/skills/deploy-check",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted_skill}");
+
+    let (status, deleted_agent) = call(
+        &app,
+        Method::DELETE,
+        "/api/multi-agent/markdown-agents/code-reviewer.md",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted_agent}");
+}
