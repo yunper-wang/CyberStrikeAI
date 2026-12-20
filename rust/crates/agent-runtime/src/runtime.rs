@@ -848,7 +848,9 @@ impl AgentRuntime {
                             images: Vec::new(),
                         }),
                     }
-                } else if !self.tools.can_execute(&draft.call.name) {
+                } else if !self.tools.can_execute(&draft.call.name)
+                    || !tool_is_exposed(&request, &draft.call.name)
+                {
                     Some(ToolResult {
                         content: unknown_tool_message(&draft.call.name, &request.tools),
                         is_error: true,
@@ -1875,6 +1877,11 @@ async fn execute_codemode(
         terminate: false,
         images: Vec::new(),
     }
+}
+
+fn tool_is_exposed(request: &RunRequest, name: &str) -> bool {
+    request.tools.iter().any(|spec| spec.name == name)
+        || (!request.enforce_tool_allowlist && request.tools.is_empty())
 }
 
 #[derive(Default)]

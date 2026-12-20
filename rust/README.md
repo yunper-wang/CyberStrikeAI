@@ -112,7 +112,7 @@ cargo run -p csai-server -- --config config.yaml
 - 批量任务：队列与子任务持久化 CRUD、批量元数据/调度配置、按并发度调用 Rust Runtime 执行、暂停/重跑/单任务执行
 - 旧 Agent 入口兼容：`/api/agent`、`/api/eino-agent` 及 `runs` 提交/状态查询复用 Rust Runtime
 - 流式 Agent 接口：`/api/agent/stream`、`/api/eino-agent/stream`、`/api/multi-agent/stream` 返回真实 SSE，覆盖文本增量、工具调用、工具结果、HITL、最终响应、错误和完成事件
-- 多代理执行：`deep` / `plan_execute` / `supervisor` 会加载对应 `agents/orchestrator*.md` 提示并实际挂载 `subagent` 工具，支持隔离会话、并行独立子任务、递归深度限制与证据汇总；角色 YAML 的 `tools` 字段会收窄可调用工具，机器人默认模式遵循 `multi_agent.robot_default_agent_mode`
+- 多代理执行：`deep` / `plan_execute` / `supervisor` 会加载对应 `agents/orchestrator*.md` 提示并实际挂载 `subagent` 工具，支持隔离会话、并行独立子任务、递归深度限制与证据汇总；角色 YAML 的 `tools` 字段会收窄可调用工具，运行时还会拒绝未在当前 Run 暴露的已注册工具，机器人默认模式遵循 `multi_agent.robot_default_agent_mode`
 - 资源隔离：非全局用户只能访问自己创建或通过 `rbac_resource_assignments` 获得授权的对话与项目
 - Rust Runtime 同步执行：`POST /api/runtime/chat`
 - Rust Runtime 异步执行：`POST /api/runtime/runs`，返回 `202` 与 `runId`

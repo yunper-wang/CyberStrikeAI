@@ -1016,6 +1016,24 @@ impl RuntimeService {
                 tools.push(spec);
             }
         }
+        if subagents_enabled
+            && role_explicitly_blocks_tool(
+                role_config.tools.as_ref(),
+                agent_runtime::SUBAGENT_TOOL_NAME,
+            )
+        {
+            return Err(RuntimeServiceError::InvalidRequest(format!(
+                "orchestration mode '{}' requires role '{}' to allow '{}' in its tools allowlist",
+                request
+                    .orchestration
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("multi-agent"),
+                role_name,
+                agent_runtime::SUBAGENT_TOOL_NAME
+            )));
+        }
         apply_role_tool_allowlist(&mut tools, role_config.tools.as_ref());
         if subagents_enabled
             && !tools
@@ -1796,6 +1814,10 @@ fn apply_role_tool_allowlist(tools: &mut Vec<ToolSpec>, allowed: Option<&HashSet
     }
 }
 
+fn role_explicitly_blocks_tool(allowed: Option<&HashSet<String>>, tool_name: &str) -> bool {
+    allowed.is_some_and(|names| !names.contains(tool_name))
+}
+
 fn message_with_attachments(
     message: &str,
     attachments: &[ChatAttachment],
@@ -1924,7 +1946,7 @@ mod tests {
     use super::{
         ChatAttachment, ChatReasoningRequest, ChatRequest, apply_reasoning_settings,
         apply_role_tool_allowlist, message_with_attachments, orchestration_prompt,
-        persist_runtime_tool_event,
+        persist_runtime_tool_event, role_explicitly_blocks_tool,
     };
     use crate::db::Database;
     use crate::config::AiReasoningConfig;
@@ -2080,6 +2102,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["read_file"]
         );
+    }
+
+    #[test]
+    fn role_allowlist_distinguishes_unrestricted_from_explicit_denial() {
+        let allowlist = HashSet::from(["read_file".into()]);
+
+        assert!(!role_explicitly_blocks_tool(None, "subagent"));
+        assert!(role_explicitly_blocks_tool(
+            Some(&allowlist),
+            "subagent"
+        ));
+
+        let allowlist = HashSet::from(["read_file".into(), "subagent".into()]);
+        assert!(!role_explicitly_blocks_tool(
+            Some(&allowlist),
+            "subagent"
+        ));
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agent_core::{
@@ -197,6 +198,65 @@ async fn unknown_tool_becomes_model_visible_error() {
         message.role == Role::Tool
             && message.is_error == Some(true)
             && message.text().contains("unknown tool: missing")
+    }));
+}
+
+#[tokio::test]
+async fn registered_tool_must_be_exposed_to_execute() {
+    let executed = Arc::new(AtomicBool::new(false));
+    let executed_for_tool = executed.clone();
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("secret_tool", move |_call, _ctx| {
+        let executed = executed_for_tool.clone();
+        async move {
+            executed.store(true, Ordering::SeqCst);
+            Ok::<ToolResult, ToolError>(ToolResult::ok("secret"))
+        }
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call-hidden".into()),
+                name: Some("secret_tool".into()),
+                arguments_delta: "{}".into(),
+            }),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::ToolCalls,
+                usage: None,
+            },
+        ],
+        vec![
+            ModelStreamEvent::TextDelta("recovered".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+    ]));
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    );
+
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(
+        RunRequest::new("run-hidden", "conv-hidden", model(), "go").with_tools(Vec::new()),
+    );
+
+    let _events = collect_events(events).await;
+    let outcome = join.await.expect("task panicked").expect("run failed");
+
+    assert!(!executed.load(Ordering::SeqCst));
+    assert_eq!(outcome.response, "recovered");
+    assert!(outcome.history.iter().any(|message| {
+        message.role == Role::Tool
+            && message.is_error == Some(true)
+            && message.text().contains("unknown tool: secret_tool")
     }));
 }
 

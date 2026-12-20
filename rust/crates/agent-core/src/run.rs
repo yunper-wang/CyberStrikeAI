@@ -73,6 +73,8 @@ pub struct RunRequest {
     #[serde(default)]
     pub tools: Vec<ToolSpec>,
     #[serde(default)]
+    pub enforce_tool_allowlist: bool,
+    #[serde(default)]
     pub tool_search: bool,
     #[serde(default = "default_tool_search_min_tools")]
     pub tool_search_min_tools: usize,
@@ -127,6 +129,7 @@ impl RunRequest {
             user_message: Message::user(user_message),
             model,
             tools: Vec::new(),
+            enforce_tool_allowlist: false,
             tool_search: false,
             tool_search_min_tools: default_tool_search_min_tools(),
             always_visible_tools: Vec::new(),
@@ -157,6 +160,7 @@ impl RunRequest {
 
     pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
         self.tools = tools;
+        self.enforce_tool_allowlist = true;
         self
     }
 
