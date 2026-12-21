@@ -487,7 +487,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
         context_profile: form.context_profile
     });
 
-    // Global Pi model failover chain (multi_agent.runtime.model_failover_channels & model_failover_max_retries).
+    // Global Agent model failover chain (multi_agent.runtime.model_failover_channels & model_failover_max_retries).
     const failoverChannelsLabelId = useId();
     const failoverMaxRetriesLabelId = useId();
     const failoverBaselineMaxRetries = String(Math.max(0, Number(config.multi_agent?.model_failover_max_retries) || 0));
@@ -552,7 +552,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
         const trimmedMax = String(failoverMaxRetriesValue).trim();
         if (!/^\d*$/.test(trimmedMax) || !Number.isSafeInteger(Number(trimmedMax || '0'))) {
             setFailoverSaveError(new Error(t('settingsProbe.invalidLimit', {
-                field: t('settingsBasic.piModelFailoverMaxRetries', null, 'Pi 模型 Failover 最大切换次数')
+                field: t('settingsBasic.agentModelFailoverMaxRetries', null, 'Agent 模型 Failover 最大切换次数')
             }, '请输入非负整数')));
             return;
         }
@@ -928,7 +928,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
             <Collapse className="settings-audit-model">
                 <Collapse.Panel itemKey="failover-models" header={(
                     <Space wrap spacing={8}>
-                        <Text strong>{t('settingsBasic.piModelFailoverChannels', null, '备用模型故障切换链')}</Text>
+                        <Text strong>{t('settingsBasic.agentModelFailoverChannels', null, '备用模型故障切换链')}</Text>
                         <Text type="tertiary" size="small">{failoverSummary}</Text>
                         {failoverDirty && (
                             <Tag size="small" color="amber">{t('settings.unsaved', null, '有未保存修改')}</Tag>
@@ -938,7 +938,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                     <div className="settings-probe-card">
                         <Hint>
                             {t(
-                                'settingsBasic.piModelFailoverChannelsHint',
+                                'settingsBasic.agentModelFailoverChannelsHint',
                                 null,
                                 '当当前模型通道发生配额耗尽、鉴权异常、风控拒答或连续重试失败时，按所选顺序自动切换至备用通道。支持同模型不同 API Key 的多账号容灾。'
                             )}
@@ -946,7 +946,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                         <div className="settings-probe-inline">
                             <div className="settings-field settings-field-wide">
                                 <Text id={failoverChannelsLabelId} type="tertiary" size="small">
-                                    {t('settingsBasic.piModelFailoverChannels', null, 'Pi 模型 Failover 备用通道')}
+                                    {t('settingsBasic.agentModelFailoverChannels', null, 'Agent 模型 Failover 备用通道')}
                                 </Text>
                                 <Select
                                     multiple
@@ -965,7 +965,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                             </div>
                             <label className="settings-field">
                                 <Text id={failoverMaxRetriesLabelId} type="tertiary" size="small">
-                                    {t('settingsBasic.piModelFailoverMaxRetries', null, 'Pi 模型 Failover 最大切换次数')}
+                                    {t('settingsBasic.agentModelFailoverMaxRetries', null, 'Agent 模型 Failover 最大切换次数')}
                                 </Text>
                                 <Input
                                     aria-labelledby={failoverMaxRetriesLabelId}
@@ -981,7 +981,7 @@ export default function ProbePanel({ config, canWrite, reloadConfig }) {
                             </label>
                         </div>
                         <Hint>
-                            {t('settingsBasic.piModelFailoverMaxRetriesHint', null, '0 表示尝试全部已配置备用通道；大于 0 时限制最多切换几个通道。')}
+                            {t('settingsBasic.agentModelFailoverMaxRetriesHint', null, '0 表示尝试全部已配置备用通道；大于 0 时限制最多切换几个通道。')}
                         </Hint>
                         {(failoverApplyPending || failoverSaveError) && (
                             <div className="settings-channel-notices">

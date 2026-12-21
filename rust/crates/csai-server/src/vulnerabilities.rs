@@ -1,9 +1,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{QueryBuilder, Row, Sqlite};
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
+use std::str::FromStr;
+use std::sync::OnceLock;
+use url::Url;
 use uuid::Uuid;
 
-use crate::db::{sqlite_time_now, Database, DatabaseError};
+use crate::db::{Database, DatabaseError, sqlite_time_now};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Vulnerability {
@@ -17,6 +23,12 @@ pub struct Vulnerability {
     pub conversation_tag: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task_tag: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_queue_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_queue_title: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -37,6 +49,20 @@ pub struct Vulnerability {
     pub targets: Vec<Value>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub case_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub case_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assessment_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assessment_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assessment_step_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assessment_step_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_host: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub summary_only: bool,
     #[serde(default)]
     pub preconditions: String,
     #[serde(default)]
@@ -59,9 +85,16 @@ pub struct Vulnerability {
     pub updated_at: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VulnerabilityFilter {
+    pub id: String,
     pub q: String,
+    pub host_q: String,
+    pub task_q: String,
     pub project_id: String,
     pub conversation_id: String,
     pub severity: String,
@@ -69,8 +102,13 @@ pub struct VulnerabilityFilter {
     pub case_id: String,
     pub conversation_tag: String,
     pub task_tag: String,
+    pub task_id: String,
+    pub assessment_id: String,
+    pub assessment_step_id: String,
     pub archived: Option<bool>,
     pub sort: String,
+    pub summary_only: bool,
+    pub browser_selection: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,6 +131,163 @@ pub struct VulnerabilityUpdate {
 }
 
 impl Database {
+    pub async fn replace_vulnerability_links(
+        &self,
+        vulnerability_id: &str,
+        asset_ids: &[String],
+        receipt_ids: &[String],
+    ) -> Result<(), DatabaseError> {
+        let mut transaction = self.pool().begin().await?;
+        sqlx::query("DELETE FROM vulnerability_assets WHERE vulnerability_id = ?")
+            .bind(vulnerability_id)
+            .execute(&mut *transaction)
+            .await?;
+        for asset_id in asset_ids {
+            let asset_id = asset_id.trim();
+            if asset_id.is_empty() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT OR IGNORE INTO vulnerability_assets (vulnerability_id, asset_id) VALUES (?, ?)",
+            )
+            .bind(vulnerability_id)
+            .bind(asset_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        sqlx::query("DELETE FROM vulnerability_evidence_receipts WHERE vulnerability_id = ?")
+            .bind(vulnerability_id)
+            .execute(&mut *transaction)
+            .await?;
+        for receipt_id in receipt_ids {
+            let receipt_id = receipt_id.trim();
+            if receipt_id.is_empty() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT OR IGNORE INTO vulnerability_evidence_receipts (vulnerability_id, receipt_id) VALUES (?, ?)",
+            )
+            .bind(vulnerability_id)
+            .bind(receipt_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn vulnerability_asset_ids(
+        &self,
+        vulnerability_id: &str,
+    ) -> Result<Vec<String>, DatabaseError> {
+        Ok(sqlx::query_scalar(
+            "SELECT asset_id FROM vulnerability_assets WHERE vulnerability_id = ? ORDER BY asset_id",
+        )
+        .bind(vulnerability_id)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
+    pub async fn apply_vulnerability_retest(
+        &self,
+        vulnerability_id: &str,
+        status: &str,
+        notes: &str,
+        conversation_id: &str,
+    ) -> Result<bool, DatabaseError> {
+        let now = sqlite_time_now();
+        let digest = hex::encode(Sha256::digest(
+            format!("{vulnerability_id}\0{conversation_id}\0{status}\0{notes}").as_bytes(),
+        ));
+        let entry = format!("\n\n[复测 {now} | 对话 {conversation_id} | 状态 {status}]\n{notes}");
+        let mut transaction = self.pool().begin().await?;
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO vulnerability_retest_results (id, vulnerability_id, conversation_id, status, evidence, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&digest)
+        .bind(vulnerability_id)
+        .bind(conversation_id)
+        .bind(status)
+        .bind(notes)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            transaction.commit().await?;
+            return Ok(false);
+        }
+        let updated = sqlx::query(
+            "UPDATE vulnerabilities SET status = ?, retest_log = COALESCE(retest_log, '') || ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(&entry)
+        .bind(&now)
+        .bind(vulnerability_id)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(DatabaseError::Invalid("vulnerability not found".into()));
+        }
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_vulnerability_quality(
+        &self,
+        vulnerability_id: &str,
+        reachability: &str,
+        preconditions: &str,
+        reproducibility: &str,
+        scope_check: &str,
+        impact_check: &str,
+        control_reachable: bool,
+        mechanism_invalid: bool,
+        blocked_by: &str,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query(
+            "INSERT INTO vulnerability_quality (vulnerability_id, reachability, preconditions, reproducibility, scope_check, impact_check, control_reachable, mechanism_invalid, blocked_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(vulnerability_id) DO UPDATE SET reachability = excluded.reachability, preconditions = excluded.preconditions, reproducibility = excluded.reproducibility, scope_check = excluded.scope_check, impact_check = excluded.impact_check, control_reachable = excluded.control_reachable, mechanism_invalid = excluded.mechanism_invalid, blocked_by = excluded.blocked_by, updated_at = excluded.updated_at",
+        )
+        .bind(vulnerability_id)
+        .bind(reachability.trim())
+        .bind(preconditions.trim())
+        .bind(reproducibility.trim())
+        .bind(scope_check.trim())
+        .bind(impact_check.trim())
+        .bind(i64::from(control_reachable))
+        .bind(i64::from(mechanism_invalid))
+        .bind(blocked_by.trim())
+        .bind(sqlite_time_now())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn vulnerability_quality(
+        &self,
+        vulnerability_id: &str,
+    ) -> Result<Option<Value>, DatabaseError> {
+        let row = sqlx::query(
+            "SELECT reachability, preconditions, reproducibility, scope_check, impact_check, control_reachable, mechanism_invalid, blocked_by, updated_at FROM vulnerability_quality WHERE vulnerability_id = ?",
+        )
+        .bind(vulnerability_id)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.map(|row| {
+            json!({
+                "reachability": row.get::<String, _>("reachability"),
+                "preconditions": row.get::<String, _>("preconditions"),
+                "reproducibility": row.get::<String, _>("reproducibility"),
+                "scope": row.get::<String, _>("scope_check"),
+                "impact": row.get::<String, _>("impact_check"),
+                "control_reachable": row.get::<i64, _>("control_reachable") != 0,
+                "mechanism_invalid": row.get::<i64, _>("mechanism_invalid") != 0,
+                "blocked_by": row.get::<String, _>("blocked_by"),
+                "updated_at": row.get::<String, _>("updated_at"),
+            })
+        }))
+    }
+
     pub async fn create_vulnerability(
         &self,
         owner_user_id: &str,
@@ -104,7 +299,10 @@ impl Database {
             ));
         }
         let severity = vuln.severity.trim().to_ascii_lowercase();
-        if !matches!(severity.as_str(), "critical" | "high" | "medium" | "low" | "info") {
+        if !matches!(
+            severity.as_str(),
+            "critical" | "high" | "medium" | "low" | "info"
+        ) {
             return Err(DatabaseError::Invalid(
                 "severity must be critical, high, medium, low or info".into(),
             ));
@@ -125,9 +323,7 @@ impl Database {
             .flatten()
             .unwrap_or_default();
         }
-        if !project_id.is_empty()
-            && self.get_project(&project_id).await?.is_none()
-        {
+        if !project_id.is_empty() && self.get_project(&project_id).await?.is_none() {
             return Err(DatabaseError::Invalid("project not found".into()));
         }
         let id = Uuid::new_v4().to_string();
@@ -136,6 +332,11 @@ impl Database {
             fingerprint(&vuln.title, &vuln.target, &severity)
         } else {
             vuln.fingerprint.trim().to_owned()
+        };
+        let targets = if vuln.targets.is_empty() {
+            vulnerability_targets(&vuln.target)
+        } else {
+            normalize_target_items(vuln.targets)
         };
         let mut transaction = self.pool().begin().await?;
         sqlx::query(
@@ -161,7 +362,7 @@ impl Database {
         .bind(i64::from(vuln.archived))
         .bind(vuln.r#type.trim())
         .bind(vuln.target.trim())
-        .bind(json!(vuln.targets).to_string())
+        .bind(json!(targets).to_string())
         .bind(&vuln.preconditions)
         .bind(&vuln.reproduction_steps)
         .bind(&vuln.evidence)
@@ -307,12 +508,11 @@ impl Database {
         id: &str,
     ) -> Result<bool, DatabaseError> {
         if scope == "all" {
-            let exists: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM vulnerabilities WHERE id = ?)",
-            )
-            .bind(id)
-            .fetch_one(self.pool())
-            .await?;
+            let exists: i64 =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vulnerabilities WHERE id = ?)")
+                    .bind(id)
+                    .fetch_one(self.pool())
+                    .await?;
             return Ok(exists != 0);
         }
         let allowed = sqlx::query_scalar::<_, i64>(
@@ -377,12 +577,382 @@ impl Database {
         query.push(" OFFSET ");
         query.push_bind(offset);
         let rows = query.build().fetch_all(self.pool()).await?;
-        let vulnerabilities = rows.into_iter().map(vulnerability_from_row).collect();
+        let vulnerabilities = rows
+            .into_iter()
+            .map(vulnerability_from_row)
+            .map(|mut vulnerability| {
+                apply_vulnerability_summary(&mut vulnerability, filter.summary_only);
+                vulnerability
+            })
+            .collect();
 
         let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM vulnerabilities v");
         push_vulnerability_where(&mut count, user_id, scope, filter);
-        let total = count.build_query_scalar::<i64>().fetch_one(self.pool()).await?;
+        let total = count
+            .build_query_scalar::<i64>()
+            .fetch_one(self.pool())
+            .await?;
         Ok((vulnerabilities, total))
+    }
+
+    pub async fn vulnerability_navigation(
+        &self,
+        user_id: &str,
+        scope: &str,
+        filter: &VulnerabilityFilter,
+        view: &str,
+    ) -> Result<Vec<Value>, DatabaseError> {
+        let mut scoped = filter.clone();
+        scoped.browser_selection.clear();
+        let mut query = QueryBuilder::<Sqlite>::new("");
+        if view == "task" {
+            query.push(
+                "SELECT DISTINCT v.id, v.severity, COALESCE(v.status, ''), \
+                 COALESCE(v.task_tag, ''), ",
+            );
+            query.push(VULNERABILITY_TASK_ID_EXPR);
+            query.push(", ");
+            query.push(VULNERABILITY_QUEUE_ID_EXPR);
+            query.push(", ");
+            query.push(VULNERABILITY_QUEUE_TITLE_EXPR);
+            query.push(", ");
+            query.push(VULNERABILITY_ASSESSMENT_ID_EXPR);
+            query.push(", ");
+            query.push(VULNERABILITY_ASSESSMENT_NAME_EXPR);
+            query.push(" FROM vulnerabilities v");
+        } else {
+            query.push(
+                "SELECT DISTINCT v.id, v.severity, COALESCE(v.status, ''), \
+                 COALESCE(v.task_tag, ''), \
+                 COALESCE(json_extract(jt.value, '$.host'), ''), '', '', '', '' \
+                 FROM vulnerabilities v \
+                 LEFT JOIN json_each(v.targets_json) jt \
+                   ON COALESCE(json_extract(jt.value, '$.group_host'), 0) = 1",
+            );
+        }
+        push_vulnerability_where(&mut query, user_id, scope, &scoped);
+        let rows = query.build().fetch_all(self.pool()).await?;
+
+        let mut roots = BTreeMap::<String, VulnerabilityNavigationAccumulator>::new();
+        let mut children =
+            BTreeMap::<String, BTreeMap<String, VulnerabilityNavigationAccumulator>>::new();
+        for row in rows {
+            let id: String = row.get(0);
+            let severity: String = row.get(1);
+            let status: String = row.get(2);
+            let tag = row.get::<String, _>(3).trim().to_owned();
+            let target: String = row.get(4);
+            let queue: String = row.get(5);
+            let queue_title: String = row.get(6);
+            let assessment: String = row.get(7);
+            let assessment_name: String = row.get(8);
+
+            let (key, label) = if view == "task" {
+                if !target.is_empty() {
+                    (format!("task:{target}"), target.clone())
+                } else if !assessment.is_empty() {
+                    (format!("assessment:{assessment}"), assessment_name.clone())
+                } else {
+                    (format!("tag:{tag}"), tag.clone())
+                }
+            } else {
+                (format!("host:{target}"), target.clone())
+            };
+            let (root_key, root_label) = if view == "host" {
+                if IpAddr::from_str(target.trim_matches(['[', ']'])).is_err()
+                    && let Some(domain) = psl::domain_str(&target)
+                {
+                    (
+                        format!("domain:{domain}"),
+                        domain.to_owned(),
+                    )
+                } else {
+                    (key.clone(), label.clone())
+                }
+            } else if !target.is_empty() && !queue.is_empty() {
+                (format!("queue:{queue}"), queue_title.clone())
+            } else {
+                (key.clone(), label.clone())
+            };
+
+            let root = roots
+                .entry(root_key.clone())
+                .or_insert_with(|| {
+                    VulnerabilityNavigationAccumulator::new(
+                        root_key.clone(),
+                        root_label.clone(),
+                    )
+                });
+            root.add(&id, &severity, &status);
+            if key != root_key {
+                let child = children
+                    .entry(root_key)
+                    .or_default()
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        VulnerabilityNavigationAccumulator::new(key.clone(), label.clone())
+                    });
+                child.add(&id, &severity, &status);
+            }
+        }
+
+        let mut result = Vec::new();
+        for (key, mut root) in roots {
+            let mut child_nodes = children
+                .remove(&key)
+                .unwrap_or_default()
+                .into_values()
+                .collect::<Vec<_>>();
+            child_nodes.sort_by(navigation_order);
+            if child_nodes.len() == 1 && child_nodes[0].label == root.label {
+                root = child_nodes.remove(0);
+            }
+            child_nodes.sort_by(navigation_order);
+            root.children = child_nodes;
+            result.push(root);
+        }
+        result.sort_by(navigation_order);
+        Ok(result.into_iter().map(|node| node.into_json()).collect())
+    }
+
+    pub async fn count_vulnerability_groups(
+        &self,
+        user_id: &str,
+        scope: &str,
+        filter: &VulnerabilityFilter,
+        group_by: &str,
+    ) -> Result<i64, DatabaseError> {
+        let mut query = QueryBuilder::<Sqlite>::new("");
+        match group_by {
+            "host" => {
+                query.push(
+                    "SELECT COUNT(DISTINCT group_key) FROM (\
+                     SELECT DISTINCT COALESCE(json_extract(jt.value, '$.host'), '') AS group_key \
+                     FROM vulnerabilities v \
+                     LEFT JOIN json_each(v.targets_json) jt \
+                       ON COALESCE(json_extract(jt.value, '$.group_host'), 0) = 1",
+                );
+                push_vulnerability_where(&mut query, user_id, scope, filter);
+                query.push(")");
+            }
+            "task" => {
+                query.push(
+                    "SELECT COUNT(DISTINCT group_key) FROM (\
+                     SELECT DISTINCT v.id, CASE \
+                       WHEN ",
+                );
+                query.push(VULNERABILITY_TASK_ID_EXPR);
+                query.push(" <> '' THEN 'id:' || ");
+                query.push(VULNERABILITY_TASK_ID_EXPR);
+                query.push(" WHEN ");
+                query.push(VULNERABILITY_ASSESSMENT_ID_EXPR);
+                query.push(" <> '' THEN 'assessment:' || ");
+                query.push(VULNERABILITY_ASSESSMENT_ID_EXPR);
+                query.push(
+                    " WHEN TRIM(COALESCE(v.task_tag, '')) <> '' THEN 'tag:' || TRIM(v.task_tag) \
+                     ELSE '' END AS group_key FROM vulnerabilities v",
+                );
+                push_vulnerability_where(&mut query, user_id, scope, filter);
+                query.push(")");
+            }
+            "case" => {
+                query.push(
+                    "SELECT COUNT(DISTINCT group_key) FROM (\
+                     SELECT DISTINCT v.id, CASE \
+                       WHEN COALESCE(v.case_id, '') <> '' THEN 'case:' || v.case_id \
+                       ELSE 'row:' || v.id END AS group_key \
+                     FROM vulnerabilities v",
+                );
+                push_vulnerability_where(&mut query, user_id, scope, filter);
+                query.push(")");
+            }
+            _ => {
+                query.push("SELECT COUNT(*) FROM vulnerabilities v");
+                push_vulnerability_where(&mut query, user_id, scope, filter);
+            }
+        }
+        Ok(query.build_query_scalar::<i64>().fetch_one(self.pool()).await?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_vulnerabilities_grouped(
+        &self,
+        user_id: &str,
+        scope: &str,
+        limit: i64,
+        offset: i64,
+        filter: &VulnerabilityFilter,
+        group_by: &str,
+        sort_by: &str,
+    ) -> Result<Vec<Vulnerability>, DatabaseError> {
+        if !matches!(group_by, "host" | "task" | "case") {
+            let (items, _) = self
+                .list_vulnerabilities(user_id, scope, limit, offset, filter)
+                .await?;
+            return Ok(items);
+        }
+
+        let mut query = QueryBuilder::<Sqlite>::new("WITH scoped AS (SELECT DISTINCT v.id, \
+            v.created_at, ");
+        match group_by {
+            "host" => {
+                query.push(
+                    "COALESCE(json_extract(jt.value, '$.kind') = 'ip', 0) AS group_is_ip, ",
+                );
+                query.push(VULNERABILITY_SEVERITY_RANK_EXPR);
+                query.push(
+                    " AS severity_rank, COALESCE(json_extract(jt.value, '$.host'), '') AS group_key \
+                     FROM vulnerabilities v LEFT JOIN json_each(v.targets_json) jt \
+                       ON COALESCE(json_extract(jt.value, '$.group_host'), 0) = 1",
+                );
+            }
+            "task" => {
+                query.push("0 AS group_is_ip, ");
+                query.push(VULNERABILITY_SEVERITY_RANK_EXPR);
+                query.push(
+                    " AS severity_rank, CASE WHEN ",
+                );
+                query.push(VULNERABILITY_TASK_ID_EXPR);
+                query.push(" <> '' THEN 'id:' || ");
+                query.push(VULNERABILITY_TASK_ID_EXPR);
+                query.push(" WHEN ");
+                query.push(VULNERABILITY_ASSESSMENT_ID_EXPR);
+                query.push(" <> '' THEN 'assessment:' || ");
+                query.push(VULNERABILITY_ASSESSMENT_ID_EXPR);
+                query.push(
+                    " WHEN TRIM(COALESCE(v.task_tag, '')) <> '' THEN 'tag:' || TRIM(v.task_tag) \
+                     ELSE '' END AS group_key FROM vulnerabilities v",
+                );
+            }
+            _ => {
+                query.push("0 AS group_is_ip, ");
+                query.push(VULNERABILITY_SEVERITY_RANK_EXPR);
+                query.push(
+                    " AS severity_rank, CASE WHEN COALESCE(v.case_id, '') <> '' \
+                     THEN 'case:' || v.case_id ELSE 'row:' || v.id END AS group_key \
+                     FROM vulnerabilities v",
+                );
+            }
+        }
+        push_vulnerability_where(&mut query, user_id, scope, filter);
+        query.push(
+            "), page_groups AS (\
+             SELECT group_key, MIN(group_is_ip) AS group_is_ip, \
+                    MIN(severity_rank) AS group_severity, \
+                    MAX(created_at) AS group_latest, \
+                    MIN(created_at) AS group_oldest \
+             FROM scoped GROUP BY group_key ORDER BY ",
+        );
+        let group_base = if group_by == "host" {
+            "group_key = '', group_is_ip, group_key"
+        } else {
+            "group_key = '', group_key"
+        };
+        match sort_by {
+            "severity" => {
+                query.push("group_severity, group_latest DESC, ");
+                query.push(group_base);
+            }
+            "oldest" => {
+                query.push("group_oldest ASC, ");
+                query.push(group_base);
+            }
+            "latest" => {
+                query.push("group_latest DESC, ");
+                query.push(group_base);
+            }
+            _ => {
+                query.push(group_base);
+            }
+        }
+        query.push(" LIMIT ");
+        query.push_bind(limit);
+        query.push(" OFFSET ");
+        query.push_bind(offset);
+        query.push(
+            "), page_items AS (\
+             SELECT scoped.id, scoped.group_key, scoped.created_at, scoped.severity_rank, \
+                    page_groups.group_is_ip, page_groups.group_severity, \
+                    page_groups.group_latest, page_groups.group_oldest \
+             FROM scoped JOIN page_groups ON page_groups.group_key = scoped.group_key) \
+             SELECT page_items.id, page_items.group_key \
+             FROM page_items ORDER BY ",
+        );
+        let outer_group_base = if group_by == "host" {
+            "page_items.group_key = '', page_items.group_is_ip, page_items.group_key"
+        } else {
+            "page_items.group_key = '', page_items.group_key"
+        };
+        match sort_by {
+            "severity" => {
+                query.push("page_items.group_severity, page_items.group_latest DESC, ");
+                query.push(outer_group_base);
+            }
+            "oldest" => {
+                query.push("page_items.group_oldest ASC, ");
+                query.push(outer_group_base);
+            }
+            "latest" => {
+                query.push("page_items.group_latest DESC, ");
+                query.push(outer_group_base);
+            }
+            _ => {
+                query.push(outer_group_base);
+            }
+        }
+        query.push(", ");
+        match sort_by {
+            "severity" => {
+                query.push("page_items.severity_rank, page_items.created_at DESC");
+            }
+            "oldest" => {
+                query.push("page_items.created_at ASC");
+            }
+            _ => {
+                query.push("page_items.created_at DESC");
+            }
+        }
+        query.push(", page_items.id");
+
+        let rows = query.build().fetch_all(self.pool()).await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ordered = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>(0),
+                    row.get::<String, _>(1),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut select = vulnerability_select();
+        select.push(" WHERE v.id IN (");
+        let mut separated = select.separated(", ");
+        for (id, _) in &ordered {
+            separated.push_bind(id.clone());
+        }
+        separated.push_unseparated(")");
+        let rows = select.build().fetch_all(self.pool()).await?;
+        let by_id = rows
+            .into_iter()
+            .map(vulnerability_from_row)
+            .map(|mut vulnerability| {
+                apply_vulnerability_summary(&mut vulnerability, filter.summary_only);
+                (vulnerability.id.clone(), vulnerability)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut result = Vec::new();
+        for (id, group_key) in ordered {
+            if let Some(mut vulnerability) = by_id.get(&id).cloned() {
+                if group_by == "host" {
+                    vulnerability.target_host = group_key;
+                }
+                result.push(vulnerability);
+            }
+        }
+        Ok(result)
     }
 
     pub async fn update_vulnerability(
@@ -398,16 +968,10 @@ impl Database {
             .unwrap_or(existing.project_id)
             .trim()
             .to_owned();
-        if !project_id.is_empty()
-            && self.get_project(&project_id).await?.is_none()
-        {
+        if !project_id.is_empty() && self.get_project(&project_id).await?.is_none() {
             return Err(DatabaseError::Invalid("project not found".into()));
         }
-        let title = update
-            .title
-            .unwrap_or(existing.title)
-            .trim()
-            .to_owned();
+        let title = update.title.unwrap_or(existing.title).trim().to_owned();
         if title.is_empty() {
             return Err(DatabaseError::Invalid(
                 "vulnerability title must not be empty".into(),
@@ -418,7 +982,10 @@ impl Database {
             .unwrap_or(existing.severity)
             .trim()
             .to_ascii_lowercase();
-        if !matches!(severity.as_str(), "critical" | "high" | "medium" | "low" | "info") {
+        if !matches!(
+            severity.as_str(),
+            "critical" | "high" | "medium" | "low" | "info"
+        ) {
             return Err(DatabaseError::Invalid("invalid severity".into()));
         }
         let status = update
@@ -426,7 +993,16 @@ impl Database {
             .unwrap_or(existing.status)
             .trim()
             .to_ascii_lowercase();
-        let target = update.target.unwrap_or(existing.target);
+        let target_changed = update
+            .target
+            .as_deref()
+            .is_some_and(|target| target.trim() != existing.target.trim());
+        let target = update.target.unwrap_or_else(|| existing.target.clone());
+        let targets = if !target_changed {
+            existing.targets.clone()
+        } else {
+            vulnerability_targets(&target)
+        };
         let fingerprint = fingerprint(&title, &target, &severity);
         let now = sqlite_time_now();
         sqlx::query(
@@ -436,7 +1012,8 @@ impl Database {
                 title = ?, description = ?, severity = ?, status = ?,
                 vulnerability_type = ?, target = ?, preconditions = ?,
                 reproduction_steps = ?, evidence = ?, impact = ?, recommendation = ?,
-                retest_notes = ?, fingerprint = ?, updated_at = ?
+                retest_notes = ?, fingerprint = ?, targets_json = ?, targets_version = 2,
+                updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -450,12 +1027,17 @@ impl Database {
         .bind(update.r#type.unwrap_or(existing.r#type))
         .bind(target)
         .bind(update.preconditions.unwrap_or(existing.preconditions))
-        .bind(update.reproduction_steps.unwrap_or(existing.reproduction_steps))
+        .bind(
+            update
+                .reproduction_steps
+                .unwrap_or(existing.reproduction_steps),
+        )
         .bind(update.evidence.unwrap_or(existing.evidence))
         .bind(update.impact.unwrap_or(existing.impact))
         .bind(update.recommendation.unwrap_or(existing.recommendation))
         .bind(update.retest_notes.unwrap_or(existing.retest_notes))
         .bind(fingerprint)
+        .bind(json!(targets).to_string())
         .bind(now)
         .bind(id)
         .execute(self.pool())
@@ -501,32 +1083,27 @@ impl Database {
         scope: &str,
         filter: &VulnerabilityFilter,
     ) -> Result<Value, DatabaseError> {
-        let mut severity_query =
-            QueryBuilder::<Sqlite>::new("SELECT v.severity, COUNT(*) AS count FROM vulnerabilities v");
+        let mut severity_query = QueryBuilder::<Sqlite>::new(
+            "SELECT v.severity, COUNT(*) AS count FROM vulnerabilities v",
+        );
         push_vulnerability_where(&mut severity_query, user_id, scope, filter);
         severity_query.push(" GROUP BY v.severity ORDER BY count DESC");
         let severity_rows = severity_query.build().fetch_all(self.pool()).await?;
         let mut by_severity = serde_json::Map::new();
         for row in severity_rows {
-            by_severity.insert(
-                row.get("severity"),
-                json!(row.get::<i64, _>("count")),
-            );
+            by_severity.insert(row.get("severity"), json!(row.get::<i64, _>("count")));
         }
-        let mut status_query =
-            QueryBuilder::<Sqlite>::new("SELECT v.status, COUNT(*) AS count FROM vulnerabilities v");
+        let mut status_query = QueryBuilder::<Sqlite>::new(
+            "SELECT v.status, COUNT(*) AS count FROM vulnerabilities v",
+        );
         push_vulnerability_where(&mut status_query, user_id, scope, filter);
         status_query.push(" GROUP BY v.status ORDER BY count DESC");
         let status_rows = status_query.build().fetch_all(self.pool()).await?;
         let mut by_status = serde_json::Map::new();
         for row in status_rows {
-            by_status.insert(
-                row.get("status"),
-                json!(row.get::<i64, _>("count")),
-            );
+            by_status.insert(row.get("status"), json!(row.get::<i64, _>("count")));
         }
-        let mut total_query =
-            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM vulnerabilities v");
+        let mut total_query = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM vulnerabilities v");
         push_vulnerability_where(&mut total_query, user_id, scope, filter);
         let total = total_query
             .build_query_scalar::<i64>()
@@ -564,15 +1141,310 @@ impl Database {
             values
         };
         Ok(json!({
-            "id": collect(|item| item.id.clone()),
-            "conversation_id": collect(|item| item.conversation_id.clone()),
-            "project_id": collect(|item| item.project_id.clone()),
+            "vulnerability_ids": collect(|item| item.id.clone()),
+            "conversation_ids": collect(|item| item.conversation_id.clone()),
+            "project_ids": collect(|item| item.project_id.clone()),
+            "task_ids": collect(|item| item.task_id.clone()),
+            "queue_ids": collect(|item| item.task_queue_id.clone()),
+            "assessment_ids": collect(|item| item.assessment_id.clone()),
             "severity": collect(|item| item.severity.clone()),
             "status": collect(|item| item.status.clone()),
-            "conversation_tag": collect(|item| item.conversation_tag.clone()),
-            "task_tag": collect(|item| item.task_tag.clone()),
+            "conversation_tags": collect(|item| item.conversation_tag.clone()),
+            "task_tags": collect(|item| item.task_tag.clone()),
         }))
     }
+}
+
+fn vulnerability_target_pattern() -> &'static regex::Regex {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(?:[a-z][a-z0-9+.-]*://|//)[^\s<>"',;，；、（）]+|(?:\[[0-9a-f:]+\]|(?:[\p{L}\p{N}][\p{L}\p{N}.-]*\.)+[\p{L}\p{N}-]+|localhost)(?::[0-9]+)?(?:/[^\s<>"',;，；、（）]*)?"#,
+        )
+        .expect("valid vulnerability target regex")
+    })
+}
+
+#[derive(Default)]
+struct VulnerabilityNavigationAccumulator {
+    key: String,
+    label: String,
+    ids: HashSet<String>,
+    count: i64,
+    severities: BTreeMap<String, i64>,
+    pending: i64,
+    children: Vec<Self>,
+}
+
+impl VulnerabilityNavigationAccumulator {
+    fn new(key: String, label: String) -> Self {
+        Self {
+            key,
+            label,
+            ..Default::default()
+        }
+    }
+
+    fn add(&mut self, id: &str, severity: &str, status: &str) {
+        if !self.ids.insert(id.to_owned()) {
+            return;
+        }
+        self.count += 1;
+        *self.severities.entry(severity.to_owned()).or_insert(0) += 1;
+        if status.is_empty() || status == "open" || status == "confirmed" {
+            self.pending += 1;
+        }
+    }
+
+    fn into_json(self) -> Value {
+        let mut value = json!({
+            "key": self.key,
+            "label": self.label,
+            "count": self.count,
+            "severities": self.severities,
+            "pending": self.pending,
+        });
+        if !self.children.is_empty() {
+            value["children"] = json!(
+                self.children
+                    .into_iter()
+                    .map(Self::into_json)
+                    .collect::<Vec<_>>()
+            );
+        }
+        value
+    }
+}
+
+fn navigation_order(
+    left: &VulnerabilityNavigationAccumulator,
+    right: &VulnerabilityNavigationAccumulator,
+) -> std::cmp::Ordering {
+    let left_empty = left.label.is_empty();
+    let right_empty = right.label.is_empty();
+    if left_empty != right_empty {
+        return left_empty.cmp(&right_empty);
+    }
+    left.key.cmp(&right.key)
+}
+
+fn vulnerability_version_context_pattern() -> &'static regex::Regex {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(?:版本(?:号)?|version|ver|Citrix Gateway|NetScaler(?: ADC)?|Keycloak|Ivanti Connect Secure|nginx|Apache|OpenSSL|Tomcat)\s*[:=]?\s*$"#,
+        )
+        .expect("valid vulnerability version context regex")
+    })
+}
+
+fn vulnerability_version_token_pattern() -> &'static regex::Regex {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)^\d+(?:\.\d+)*\.(?:x|final|release|snapshot|alpha\d*|beta\d*|rc\d*)$"#,
+        )
+        .expect("valid vulnerability version token regex")
+    })
+}
+
+fn valid_asset_domain(domain: &str) -> bool {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() || domain.len() > 253 || IpAddr::from_str(&domain).is_ok() {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
+}
+
+fn vulnerability_target_host(target: &str) -> Option<String> {
+    let target = target.trim();
+    let target = target
+        .find(|ch: char| ch.is_whitespace() || "（），；、(,;".contains(ch))
+        .map_or(target, |end| &target[..end]);
+    if let Ok(ip) = IpAddr::from_str(target.trim_matches(['[', ']'])) {
+        return Some(ip.to_string());
+    }
+    let (explicit_url, authority) = if let Some(rest) = target.strip_prefix("//") {
+        (true, rest)
+    } else if let Some((scheme, rest)) = target.split_once("://") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+        (valid_scheme, rest)
+    } else {
+        (false, target)
+    };
+    let authority = authority
+        .find(['/', '?', '#'])
+        .map_or(authority, |end| &authority[..end]);
+    if authority.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(&format!("http://{authority}")).ok()?;
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = IpAddr::from_str(host.trim_matches(['[', ']'])) {
+        return Some(ip.to_string());
+    }
+    if !valid_asset_domain(&host) {
+        return None;
+    }
+    if !explicit_url && parsed.port().is_none() && host != "localhost" && !host.contains('.') {
+        return None;
+    }
+    Some(host)
+}
+
+pub(crate) fn vulnerability_targets(raw: &str) -> Vec<Value> {
+    let mut matches = vulnerability_target_pattern()
+        .find_iter(raw)
+        .map(|matched| (matched.start(), matched.end(), matched.as_str()))
+        .collect::<Vec<_>>();
+    if matches.is_empty() {
+        matches.push((0, raw.len(), raw));
+    }
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for (start, _, matched) in matches {
+        let candidate = matched.trim();
+        if start > 0
+            && !candidate.contains("://")
+            && raw[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| matches!(ch, '/' | '@'))
+        {
+            continue;
+        }
+        let candidate = candidate.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '`']);
+        let Some(host) = vulnerability_target_host(candidate) else {
+            continue;
+        };
+        let is_ip = IpAddr::from_str(host.trim_matches(['[', ']'])).is_ok();
+        let explicit_host = candidate.contains("://") || candidate.starts_with("//");
+        if !explicit_host && vulnerability_version_token_pattern().is_match(&host) {
+            continue;
+        }
+        if is_ip
+            && !explicit_host
+            && vulnerability_version_context_pattern().is_match(&raw[..start])
+        {
+            continue;
+        }
+        if !is_ip && !explicit_host {
+            let local_host = host == "localhost"
+                || [".test", ".local", ".internal", ".lan"]
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix));
+            if psl::suffix_str(&host).is_none() && !local_host {
+                continue;
+            }
+        }
+        let kind = if is_ip { "ip" } else { "domain" };
+        let domain = if is_ip {
+            host.clone()
+        } else {
+            psl::domain_str(&host).unwrap_or(&host).to_owned()
+        };
+        let parsed = if candidate.contains("://") {
+            Url::parse(candidate)
+        } else if let Some(rest) = candidate.strip_prefix("//") {
+            Url::parse(&format!("http://{rest}"))
+        } else {
+            Url::parse(&format!("http://{candidate}"))
+        };
+        let (scheme, port, path) = parsed.map_or_else(
+            |_| (String::new(), String::new(), String::new()),
+            |parsed| {
+                let scheme = if explicit_host {
+                    parsed.scheme().to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                let port = if explicit_host {
+                    parsed.port().map(|value| value.to_string()).unwrap_or_default()
+                } else {
+                    candidate
+                        .rsplit_once(':')
+                        .map(|(_, port)| port.to_owned())
+                        .filter(|port| port.chars().all(|ch| ch.is_ascii_digit()))
+                        .unwrap_or_default()
+                };
+                (scheme, port, parsed.path().to_owned())
+            },
+        );
+        let key = format!("{host}|{scheme}|{port}|{path}");
+        if !seen.insert(key) {
+            continue;
+        }
+        targets.push(json!({
+            "raw": candidate,
+            "host": host,
+            "domain": domain,
+            "scheme": scheme,
+            "port": port,
+            "path": path,
+            "kind": kind,
+            "group_host": kind == "domain",
+        }));
+    }
+    let has_domain = targets
+        .iter()
+        .any(|target| target["kind"].as_str() == Some("domain"));
+    if !has_domain {
+        for target in &mut targets {
+            if let Some(object) = target.as_object_mut() {
+                object.insert("group_host".into(), Value::Bool(true));
+            }
+        }
+    }
+    targets
+}
+
+fn normalize_target_items(items: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for item in items {
+        let raw = item
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| {
+                item.get("raw")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                item.get("host")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned)
+            });
+        let Some(raw) = raw else {
+            continue;
+        };
+        for target in vulnerability_targets(&raw) {
+            let key = format!(
+                "{}|{}|{}|{}",
+                target["host"].as_str().unwrap_or_default(),
+                target["scheme"].as_str().unwrap_or_default(),
+                target["port"].as_str().unwrap_or_default(),
+                target["path"].as_str().unwrap_or_default(),
+            );
+            if seen.insert(key) {
+                targets.push(target);
+            }
+        }
+    }
+    targets
 }
 
 fn vulnerability_select() -> QueryBuilder<'static, Sqlite> {
@@ -580,11 +1452,142 @@ fn vulnerability_select() -> QueryBuilder<'static, Sqlite> {
         r#"
         SELECT v.*,
                CASE WHEN COALESCE(p.status, 'active') = 'archived' THEN 1 ELSE 0 END
-                   AS project_archived
+                   AS project_archived,
+               COALESCE((SELECT bt.id FROM batch_tasks bt
+                         WHERE bt.conversation_id = v.conversation_id
+                         ORDER BY bt.id LIMIT 1), '') AS task_id,
+               COALESCE((SELECT bt.queue_id FROM batch_tasks bt
+                         WHERE bt.conversation_id = v.conversation_id
+                         ORDER BY bt.id LIMIT 1), '') AS task_queue_id,
+               COALESCE((SELECT bq.title FROM batch_tasks bt
+                         JOIN batch_task_queues bq ON bq.id = bt.queue_id
+                         WHERE bt.conversation_id = v.conversation_id
+                         ORDER BY bt.id LIMIT 1), '') AS task_queue_title,
+               COALESCE((SELECT vc.title FROM vulnerability_cases vc
+                         WHERE vc.id = v.case_id), '') AS case_title,
+               COALESCE((SELECT vas.assessment_id FROM vulnerability_assessment_sources vas
+                         WHERE vas.vulnerability_id = v.id LIMIT 1), '') AS assessment_id,
+               COALESCE((SELECT vas.assessment_name FROM vulnerability_assessment_sources vas
+                         WHERE vas.vulnerability_id = v.id LIMIT 1), '') AS assessment_name,
+               COALESCE((SELECT vas.step_id FROM vulnerability_assessment_sources vas
+                         WHERE vas.vulnerability_id = v.id LIMIT 1), '') AS assessment_step_id,
+               COALESCE((SELECT vas.step_title FROM vulnerability_assessment_sources vas
+                         WHERE vas.vulnerability_id = v.id LIMIT 1), '') AS assessment_step_title
         FROM vulnerabilities v
         LEFT JOIN projects p ON p.id = v.project_id
         "#,
     )
+}
+
+const VULNERABILITY_TASK_ID_EXPR: &str = "COALESCE((SELECT bt.id FROM batch_tasks bt \
+    WHERE bt.conversation_id = v.conversation_id ORDER BY bt.id LIMIT 1), '')";
+const VULNERABILITY_QUEUE_ID_EXPR: &str = "COALESCE((SELECT bt.queue_id FROM batch_tasks bt \
+    WHERE bt.conversation_id = v.conversation_id ORDER BY bt.id LIMIT 1), '')";
+const VULNERABILITY_QUEUE_TITLE_EXPR: &str = "COALESCE((SELECT bq.title FROM batch_tasks bt \
+    JOIN batch_task_queues bq ON bq.id = bt.queue_id \
+    WHERE bt.conversation_id = v.conversation_id ORDER BY bt.id LIMIT 1), '')";
+const VULNERABILITY_ASSESSMENT_ID_EXPR: &str = "COALESCE((SELECT vas.assessment_id \
+    FROM vulnerability_assessment_sources vas \
+    WHERE vas.vulnerability_id = v.id LIMIT 1), '')";
+const VULNERABILITY_ASSESSMENT_NAME_EXPR: &str = "COALESCE((SELECT vas.assessment_name \
+    FROM vulnerability_assessment_sources vas \
+    WHERE vas.vulnerability_id = v.id LIMIT 1), '')";
+const VULNERABILITY_SEVERITY_RANK_EXPR: &str = "CASE v.severity \
+    WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 \
+    WHEN 'low' THEN 3 WHEN 'info' THEN 4 ELSE 5 END";
+
+fn escape_vulnerability_like(value: &str) -> String {
+    format!(
+        "%{}%",
+        value
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
+fn push_vulnerability_selection(
+    query: &mut QueryBuilder<'_, Sqlite>,
+    selection: &str,
+) {
+    let selection = selection.trim();
+    let Some((kind, value)) = selection.split_once(':') else {
+        return;
+    };
+    let host = "COALESCE(json_extract(jt.value, '$.host'), '')";
+    match kind {
+        "host" if value.is_empty() => {
+            query.push(
+                " AND NOT EXISTS (SELECT 1 FROM json_each(v.targets_json) jt \
+                   WHERE COALESCE(json_extract(jt.value, '$.group_host'), 0) = 1 \
+                     AND COALESCE(json_extract(jt.value, '$.host'), '') <> '')",
+            );
+        }
+        "host" => {
+            query
+                .push(
+                    " AND EXISTS (SELECT 1 FROM json_each(v.targets_json) jt \
+                       WHERE COALESCE(json_extract(jt.value, '$.group_host'), 0) = 1 AND ",
+                )
+                .push(host)
+                .push(" = ")
+                .push_bind(value.to_owned())
+                .push(")");
+        }
+        "domain" => {
+            let pattern = escape_vulnerability_like(&format!(".{}", value.to_ascii_lowercase()));
+            let suffix = pattern
+                .strip_suffix('%')
+                .unwrap_or(&pattern)
+                .to_owned();
+            query
+                .push(
+                    " AND EXISTS (SELECT 1 FROM json_each(v.targets_json) jt \
+                       WHERE COALESCE(json_extract(jt.value, '$.group_host'), 0) = 1 AND (",
+                )
+                .push(host)
+                .push(" = ")
+                .push_bind(value.to_owned())
+                .push(" OR LOWER(")
+                .push(host)
+                .push(") LIKE ")
+                .push_bind(suffix)
+                .push(" ESCAPE '\\'))");
+        }
+        "task" => {
+            query
+                .push(" AND ")
+                .push(VULNERABILITY_TASK_ID_EXPR)
+                .push(" = ")
+                .push_bind(value.to_owned());
+        }
+        "queue" => {
+            query
+                .push(" AND ")
+                .push(VULNERABILITY_QUEUE_ID_EXPR)
+                .push(" = ")
+                .push_bind(value.to_owned());
+        }
+        "assessment" => {
+            query
+                .push(" AND ")
+                .push(VULNERABILITY_TASK_ID_EXPR)
+                .push(" = '' AND ")
+                .push(VULNERABILITY_ASSESSMENT_ID_EXPR)
+                .push(" = ")
+                .push_bind(value.to_owned());
+        }
+        "tag" => {
+            query
+                .push(" AND ")
+                .push(VULNERABILITY_TASK_ID_EXPR)
+                .push(" = '' AND ")
+                .push(VULNERABILITY_ASSESSMENT_ID_EXPR)
+                .push(" = '' AND TRIM(COALESCE(v.task_tag, '')) = ")
+                .push_bind(value.to_owned());
+        }
+        _ => {}
+    }
 }
 
 fn push_vulnerability_where(
@@ -594,10 +1597,18 @@ fn push_vulnerability_where(
     filter: &VulnerabilityFilter,
 ) {
     query.push(" WHERE 1 = 1");
-    query.push(
-        " AND (v.manually_archived != 0 OR EXISTS (SELECT 1 FROM projects p2 WHERE p2.id = v.project_id AND p2.status = 'archived')) = ",
-    );
-    query.push_bind(i64::from(filter.archived.unwrap_or(false)));
+    push_vulnerability_selection(query, &filter.browser_selection);
+    if let Some(archived) = filter.archived {
+        query.push(
+            " AND (v.manually_archived != 0 OR EXISTS (SELECT 1 FROM projects p2 WHERE p2.id = v.project_id AND p2.status = 'archived')) = ",
+        );
+        query.push_bind(i64::from(archived));
+    }
+    if !filter.id.trim().is_empty() {
+        query
+            .push(" AND v.id = ")
+            .push_bind(filter.id.trim().to_owned());
+    }
     if !filter.project_id.trim().is_empty() {
         query
             .push(" AND COALESCE(v.project_id, '') = ")
@@ -618,6 +1629,68 @@ fn push_vulnerability_where(
             .push(" AND v.status = ")
             .push_bind(filter.status.trim().to_owned());
     }
+    if !filter.host_q.trim().is_empty() {
+        let pattern = format!("%{}%", filter.host_q.trim().to_ascii_lowercase());
+        query
+            .push(
+                " AND (EXISTS (SELECT 1 FROM json_each(v.targets_json) jt \
+                               WHERE LOWER(COALESCE(json_extract(jt.value, '$.host'), '')) LIKE ? \
+                                 AND (COALESCE(json_extract(jt.value, '$.group_host'), 1) = 1 \
+                                      OR COALESCE(v.target, '') = '')) \
+                       OR LOWER(COALESCE(v.target, '')) LIKE ?)",
+            )
+            .push_bind(pattern.clone())
+            .push_bind(pattern);
+    }
+    if !filter.task_q.trim().is_empty() {
+        let pattern = format!("%{}%", filter.task_q.trim().to_ascii_lowercase());
+        query
+            .push(
+                " AND (LOWER(COALESCE(v.task_tag, '')) LIKE ? \
+                       OR EXISTS (SELECT 1 FROM batch_tasks bt \
+                                  LEFT JOIN batch_task_queues bq ON bq.id = bt.queue_id \
+                                  WHERE bt.conversation_id = v.conversation_id \
+                                    AND (LOWER(bt.id) LIKE ? OR LOWER(bt.queue_id) LIKE ? \
+                                         OR LOWER(COALESCE(bq.title, '')) LIKE ?)) \
+                       OR EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
+                                  LEFT JOIN deep_assessments d ON d.id = src.assessment_id \
+                                  WHERE src.vulnerability_id = v.id \
+                                    AND (LOWER(COALESCE(d.name, src.assessment_name, '')) LIKE ? \
+                                         OR LOWER(src.assessment_id) LIKE ?)))",
+            )
+            .push_bind(pattern.clone())
+            .push_bind(pattern.clone())
+            .push_bind(pattern.clone())
+            .push_bind(pattern.clone())
+            .push_bind(pattern.clone())
+            .push_bind(pattern);
+    }
+    if !filter.task_id.trim().is_empty() {
+        query
+            .push(
+                " AND EXISTS (SELECT 1 FROM batch_tasks bt \
+                               WHERE bt.conversation_id = v.conversation_id \
+                                 AND (bt.id = ? OR bt.queue_id = ?))",
+            )
+            .push_bind(filter.task_id.trim().to_owned())
+            .push_bind(filter.task_id.trim().to_owned());
+    }
+    if !filter.assessment_id.trim().is_empty() {
+        query
+            .push(
+                " AND EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
+                               WHERE src.vulnerability_id = v.id AND src.assessment_id = ?)",
+            )
+            .push_bind(filter.assessment_id.trim().to_owned());
+    }
+    if !filter.assessment_step_id.trim().is_empty() {
+        query
+            .push(
+                " AND EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
+                               WHERE src.vulnerability_id = v.id AND src.step_id = ?)",
+            )
+            .push_bind(filter.assessment_step_id.trim().to_owned());
+    }
     if !filter.case_id.trim().is_empty() {
         query
             .push(" AND COALESCE(v.case_id, '') = ")
@@ -635,19 +1708,18 @@ fn push_vulnerability_where(
     }
     if !filter.q.trim().is_empty() {
         let pattern = format!("%{}%", filter.q.trim());
-        query.push(
-            " AND (LOWER(v.id) LIKE LOWER(",
-        )
-        .push_bind(pattern.clone())
-        .push(") OR LOWER(v.title) LIKE LOWER(")
-        .push_bind(pattern.clone())
-        .push(") OR LOWER(COALESCE(v.description, '')) LIKE LOWER(")
-        .push_bind(pattern.clone())
-        .push(") OR LOWER(COALESCE(v.target, '')) LIKE LOWER(")
-        .push_bind(pattern.clone())
-        .push(") OR LOWER(COALESCE(v.vulnerability_type, '')) LIKE LOWER(")
-        .push_bind(pattern)
-        .push("))");
+        query
+            .push(" AND (LOWER(v.id) LIKE LOWER(")
+            .push_bind(pattern.clone())
+            .push(") OR LOWER(v.title) LIKE LOWER(")
+            .push_bind(pattern.clone())
+            .push(") OR LOWER(COALESCE(v.description, '')) LIKE LOWER(")
+            .push_bind(pattern.clone())
+            .push(") OR LOWER(COALESCE(v.target, '')) LIKE LOWER(")
+            .push_bind(pattern.clone())
+            .push(") OR LOWER(COALESCE(v.vulnerability_type, '')) LIKE LOWER(")
+            .push_bind(pattern)
+            .push("))");
     }
     if scope != "all" {
         query
@@ -678,13 +1750,32 @@ fn vulnerability_from_row(row: sqlx::sqlite::SqliteRow) -> Vulnerability {
         conversation_id: row
             .get::<Option<String>, _>("conversation_id")
             .unwrap_or_default(),
-        project_id: row.get::<Option<String>, _>("project_id").unwrap_or_default(),
+        project_id: row
+            .get::<Option<String>, _>("project_id")
+            .unwrap_or_default(),
         conversation_tag: row
             .get::<Option<String>, _>("conversation_tag")
             .unwrap_or_default(),
         task_tag: row.get::<Option<String>, _>("task_tag").unwrap_or_default(),
+        task_id: row
+            .try_get::<Option<String>, _>("task_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        task_queue_id: row
+            .try_get::<Option<String>, _>("task_queue_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        task_queue_title: row
+            .try_get::<Option<String>, _>("task_queue_title")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
         title: row.get("title"),
-        description: row.get::<Option<String>, _>("description").unwrap_or_default(),
+        description: row
+            .get::<Option<String>, _>("description")
+            .unwrap_or_default(),
         severity: row.get("severity"),
         status: row.get("status"),
         archived: manually_archived || project_archived,
@@ -695,6 +1786,37 @@ fn vulnerability_from_row(row: sqlx::sqlite::SqliteRow) -> Vulnerability {
         target: row.get::<Option<String>, _>("target").unwrap_or_default(),
         targets: serde_json::from_str(&targets_raw).unwrap_or_default(),
         case_id: row.get::<Option<String>, _>("case_id").unwrap_or_default(),
+        case_title: row
+            .try_get::<Option<String>, _>("case_title")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        assessment_id: row
+            .try_get::<Option<String>, _>("assessment_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        assessment_name: row
+            .try_get::<Option<String>, _>("assessment_name")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        assessment_step_id: row
+            .try_get::<Option<String>, _>("assessment_step_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        assessment_step_title: row
+            .try_get::<Option<String>, _>("assessment_step_title")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        target_host: row
+            .try_get::<Option<String>, _>("target_host")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        summary_only: false,
         preconditions: row
             .get::<Option<String>, _>("preconditions")
             .unwrap_or_default(),
@@ -725,4 +1847,19 @@ fn fingerprint(title: &str, target: &str, severity: &str) -> String {
         severity.trim().to_ascii_lowercase()
     );
     hex::encode(Sha256::digest(normalized.as_bytes()))
+}
+
+fn apply_vulnerability_summary(vulnerability: &mut Vulnerability, summary_only: bool) {
+    vulnerability.summary_only = summary_only;
+    if !summary_only {
+        return;
+    }
+    vulnerability.description = vulnerability.description.chars().take(240).collect();
+    vulnerability.preconditions.clear();
+    vulnerability.reproduction_steps.clear();
+    vulnerability.evidence.clear();
+    vulnerability.impact.clear();
+    vulnerability.recommendation.clear();
+    vulnerability.retest_notes.clear();
+    vulnerability.retest_log.clear();
 }

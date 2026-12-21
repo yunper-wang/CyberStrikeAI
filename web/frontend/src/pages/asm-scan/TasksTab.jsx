@@ -258,7 +258,7 @@ export default function TasksTab({
                     <div className="asm-empty-guide">
                         <Text strong>{t('asmScan.tasks.emptyTitle', null, '尚未配置外部 ASM 测绘资源')}</Text>
                         <Text type="tertiary" size="small">
-                            {t('asmScan.tasks.emptyHint', null, '先接入 ARL（灯塔）、XingRin（星环）或 ScopeSentry 服务连接，即可在此统一下发扫描、浏览本地快照或交由 Pi Agent 自动复核。')}
+                            {t('asmScan.tasks.emptyHint', null, '先接入 ARL（灯塔）、XingRin（星环）或 ScopeSentry 服务连接，即可在此统一下发扫描、浏览本地快照或交由 Agent 自动复核。')}
                         </Text>
                         {canManage && onOpenAddResource && (
                             <Button theme="solid" type="primary" icon={<IconPlus />} onClick={onOpenAddResource}>

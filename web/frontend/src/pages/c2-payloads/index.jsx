@@ -11,8 +11,8 @@ import {
     toastError, toastSuccess, toastWarning
 } from '../../components/ui';
 import { formatBytes } from '../../lib/format';
-import * as c2 from '../c2-sessions/components/c2-api';
-import { listenerTypeLabel, ONELINER_KINDS } from '../c2-sessions/components/c2-shared';
+import * as c2 from '../../components/c2/c2-api';
+import { listenerTypeLabel, ONELINER_KINDS } from '../../components/c2/c2-shared';
 import './page.css';
 
 const { Text, Title } = Typography;

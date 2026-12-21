@@ -3,11 +3,14 @@ use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::body::{to_bytes, Body, Bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Form, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE};
+use axum::http::header::{
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE,
+};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -15,7 +18,7 @@ use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
 use base64::Engine;
 use futures_util::TryStreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -34,15 +37,165 @@ const ARTEX_MANIFEST: &str = include_str!("../assets/plugins/artex.yaml");
 const SENTINEL_MANIFEST: &str = include_str!("../assets/plugins/sentinel.yaml");
 const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
 const MAX_INSTALL_LOG_LINES: usize = 2000;
+const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
+const MAX_SNAPSHOT_FILES: usize = 12_000;
+const PLUGIN_LEASE_SECONDS: i64 = 30;
 
 struct RunningProcess {
     child: Child,
+    ready_token: Option<String>,
 }
 
-fn running_processes() -> &'static tokio::sync::Mutex<HashMap<String, RunningProcess>> {
-    static PROCESSES: OnceLock<tokio::sync::Mutex<HashMap<String, RunningProcess>>> =
-        OnceLock::new();
-    PROCESSES.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+pub struct PluginRuntimeState {
+    wake: tokio::sync::Notify,
+    owner: String,
+    active: AtomicBool,
+    processes: tokio::sync::Mutex<HashMap<String, RunningProcess>>,
+}
+
+impl Default for PluginRuntimeState {
+    fn default() -> Self {
+        Self {
+            wake: tokio::sync::Notify::new(),
+            owner: Uuid::new_v4().to_string(),
+            active: AtomicBool::new(false),
+            processes: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+fn plugin_log_regex() -> &'static regex::Regex {
+    static SENSITIVE: OnceLock<regex::Regex> = OnceLock::new();
+    SENSITIVE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(bearer\s+|(?:authorization|api[_-]?key|token|password|secret|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s,;"']+"#,
+        )
+        .expect("valid plugin log redaction regex")
+    })
+}
+
+fn plugin_uri_credentials_regex() -> &'static regex::Regex {
+    static URI_CREDENTIALS: OnceLock<regex::Regex> = OnceLock::new();
+    URI_CREDENTIALS.get_or_init(|| {
+        regex::Regex::new(r"(://)[^\s/@]+:[^\s/@]+@").expect("valid plugin URI credential regex")
+    })
+}
+
+fn sanitize_plugin_log(line: &str) -> String {
+    let sanitized = plugin_log_regex().replace_all(line, "${1}[redacted]");
+    let sanitized = plugin_uri_credentials_regex().replace_all(&sanitized, "${1}[redacted]@");
+    sanitized
+        .chars()
+        .filter(|character| (*character >= ' ' || *character == '\t') && *character != '\u{7f}')
+        .collect()
+}
+
+fn plugin_lease_expiry() -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(PLUGIN_LEASE_SECONDS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+async fn acquire_plugin_lease(state: &AppState) -> Result<bool, DatabaseError> {
+    let now = sqlite_time_now();
+    let expires = plugin_lease_expiry();
+    let result = sqlx::query(
+        "INSERT INTO plugin_runtime_leases (id, owner, expires_at) VALUES (1, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at \
+         WHERE plugin_runtime_leases.owner = excluded.owner \
+            OR plugin_runtime_leases.expires_at <= ?",
+    )
+    .bind(&state.plugin_runtime.owner)
+    .bind(&expires)
+    .bind(&now)
+    .execute(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    Ok(result.rows_affected() == 1)
+}
+
+async fn ensure_plugin_lease(state: &AppState) -> Result<bool, ApiError> {
+    if !acquire_plugin_lease(state).await? {
+        return Err(ApiError::ServiceUnavailable(
+            "plugin_runtime_unavailable".into(),
+        ));
+    }
+    Ok(state.plugin_runtime.active.load(Ordering::SeqCst))
+}
+
+async fn release_plugin_lease(state: &AppState) {
+    let _ = sqlx::query("DELETE FROM plugin_runtime_leases WHERE owner = ?")
+        .bind(&state.plugin_runtime.owner)
+        .execute(state.db.pool())
+        .await;
+}
+
+pub async fn start_runtime(state: AppState) -> Result<(), String> {
+    if state.plugin_runtime.active.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if !acquire_plugin_lease(&state)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Err("plugin_runtime_unavailable".into());
+    }
+    state.plugin_runtime.active.store(true, Ordering::SeqCst);
+    reconcile_plugin_runtime(&state, true).await;
+    tokio::spawn(plugin_runtime_loop(state));
+    Ok(())
+}
+
+pub async fn stop_runtime(state: &AppState) {
+    state.plugin_runtime.active.store(false, Ordering::SeqCst);
+    release_plugin_lease(state).await;
+    state.plugin_runtime.wake.notify_waiters();
+}
+
+async fn plugin_runtime_loop(state: AppState) {
+    let mut poll = tokio::time::interval(Duration::from_millis(350));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    poll.tick().await;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    heartbeat.tick().await;
+    let mut observe = tokio::time::interval(Duration::from_secs(10));
+    observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    observe.tick().await;
+    loop {
+        if !state.plugin_runtime.active.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::select! {
+            _ = poll.tick() => {
+                while state.plugin_runtime.active.load(Ordering::SeqCst) {
+                    let next = sqlx::query_scalar::<_, String>(
+                        "SELECT id FROM plugin_operations WHERE status = 'queued' ORDER BY created_at, id LIMIT 1",
+                    )
+                    .fetch_optional(state.db.pool())
+                    .await
+                    .ok()
+                    .flatten();
+                    let Some(operation_id) = next else {
+                        break;
+                    };
+                    execute_operation(state.clone(), operation_id).await;
+                }
+            }
+            _ = heartbeat.tick() => {
+                match acquire_plugin_lease(&state).await {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        state.plugin_runtime.active.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+            _ = observe.tick() => {
+                observe_plugin_runtime(&state).await;
+            }
+            _ = state.plugin_runtime.wake.notified() => {}
+        }
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -118,7 +271,9 @@ fn normalize_github_repository(input: &str) -> Result<String, ApiError> {
     let parsed = Url::parse(trimmed)
         .map_err(|_| ApiError::UnprocessableEntity("plugin_invalid_source".into()))?;
     if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
-        return Err(ApiError::UnprocessableEntity("plugin_invalid_source".into()));
+        return Err(ApiError::UnprocessableEntity(
+            "plugin_invalid_source".into(),
+        ));
     }
     let segments = parsed
         .path_segments()
@@ -126,7 +281,9 @@ fn normalize_github_repository(input: &str) -> Result<String, ApiError> {
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();
     if segments.len() != 2 {
-        return Err(ApiError::UnprocessableEntity("plugin_invalid_source".into()));
+        return Err(ApiError::UnprocessableEntity(
+            "plugin_invalid_source".into(),
+        ));
     }
     Ok(format!(
         "https://github.com/{}/{}",
@@ -136,10 +293,7 @@ fn normalize_github_repository(input: &str) -> Result<String, ApiError> {
 
 fn github_owner_repo(repository: &str) -> Result<(String, String), ApiError> {
     let normalized = normalize_github_repository(repository)?;
-    let segments = normalized
-        .rsplit('/')
-        .take(2)
-        .collect::<Vec<_>>();
+    let segments = normalized.rsplit('/').take(2).collect::<Vec<_>>();
     Ok((segments[1].to_owned(), segments[0].to_owned()))
 }
 
@@ -196,13 +350,16 @@ fn validate_plan(value: &Value) -> Result<(Value, String), ApiError> {
     if !validator.is_valid(value) {
         return Err(ApiError::Conflict("plugin_plan_stale".into()));
     }
-    let canonical = serde_json::to_vec(value)
-        .map_err(|_| ApiError::Conflict("plugin_plan_stale".into()))?;
+    let canonical =
+        serde_json::to_vec(value).map_err(|_| ApiError::Conflict("plugin_plan_stale".into()))?;
     Ok((value.clone(), sha256_hex(&canonical)))
 }
 
 fn manifest_metadata(manifest: &Value) -> (String, String, String, String, String) {
-    let metadata = manifest.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    let metadata = manifest
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     (
         text(&metadata, "id"),
         text(&metadata, "title"),
@@ -248,10 +405,7 @@ fn channel_options(state: &AppState) -> (String, Vec<Value>) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    if let Some(channels) = document
-        .pointer("/ai/channels")
-        .and_then(Value::as_object)
-    {
+    if let Some(channels) = document.pointer("/ai/channels").and_then(Value::as_object) {
         let mut ids = channels.keys().cloned().collect::<Vec<_>>();
         ids.sort();
         for id in ids {
@@ -341,15 +495,18 @@ pub async fn require_permission(
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/plugins/catalog", get(list_catalog).post(save_catalog))
         .route(
-            "/api/plugins/catalog",
-            get(list_catalog).post(save_catalog),
+            "/api/plugins/catalog/{id}",
+            axum::routing::delete(delete_catalog),
         )
-        .route("/api/plugins/catalog/{id}", axum::routing::delete(delete_catalog))
         .route("/api/plugins/catalog/restore", post(restore_catalog))
         .route("/api/plugins/schemas/{name}", get(get_schema))
         .route("/api/plugins/llm/channels", get(list_llm_channels))
-        .route("/api/plugins/installs", get(list_installs).post(install_plugin))
+        .route(
+            "/api/plugins/installs",
+            get(list_installs).post(install_plugin),
+        )
         .route("/api/plugins/installs/{id}", get(get_install))
         .route(
             "/api/plugins/installs/{id}/operations",
@@ -357,17 +514,26 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/plugins/operations/{id}", get(get_operation))
         .route("/api/plugins/installs/{id}/logs", get(read_logs))
-        .route("/api/plugins/installs/{id}/embed-sessions", post(embed_session))
+        .route(
+            "/api/plugins/installs/{id}/embed-sessions",
+            post(embed_session),
+        )
         .route("/api/plugins/installs/{id}/llm", patch(patch_llm))
         .route("/api/plugins/imports/inspect", post(inspect_repository))
         .route("/api/plugins/install-plans", post(create_plan))
         .route("/api/plugins/install-plans/{id}", get(get_plan))
         .route("/api/plugins/runtime/probes", get(probes))
         .route("/api/plugins/gateway/{install_id}", any(gateway_proxy_root))
-        .route("/api/plugins/gateway/{install_id}/{*path}", any(gateway_proxy))
+        .route(
+            "/api/plugins/gateway/{install_id}/{*path}",
+            any(gateway_proxy),
+        )
         .route("/api/plugins/embed/{ticket}", post(exchange_embed_ticket))
         .route("/api/plugins/proxy/{install_id}", any(proxy_root))
-        .route("/api/plugins/proxy/{install_id}/{*path}", any(proxy_request))
+        .route(
+            "/api/plugins/proxy/{install_id}/{*path}",
+            any(proxy_request),
+        )
 }
 
 async fn list_catalog(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -464,7 +630,8 @@ async fn save_catalog(
         if summary.is_empty() {
             summary = manifest_summary;
         }
-        if normalize_github_repository(&repository)? != normalize_github_repository(&manifest_repo)? {
+        if normalize_github_repository(&repository)? != normalize_github_repository(&manifest_repo)?
+        {
             return Err(ApiError::Conflict("plugin_manifest_source_mismatch".into()));
         }
         serde_json::to_string(&canonical).unwrap_or_default()
@@ -507,7 +674,9 @@ fn valid_plugin_id(id: &str) -> bool {
     let mut chars = id.chars();
     matches!(chars.next(), Some('a'..='z'))
         && (2..=48).contains(&id.len())
-        && chars.all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-')
+        && chars.all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        })
 }
 
 async fn delete_catalog(
@@ -625,7 +794,11 @@ async fn get_install(
     let row = install_runtime_row(&state, &id).await?;
     let mut detail = install_summary(&row);
     detail["generation"] = json!(row.get::<i64, _>("generation"));
-    detail["owner_user_id"] = json!(row.try_get::<Option<String>, _>("owner_user_id").ok().flatten());
+    detail["owner_user_id"] = json!(
+        row.try_get::<Option<String>, _>("owner_user_id")
+            .ok()
+            .flatten()
+    );
     detail["repository"] = json!(row.get::<String, _>("source_identity"));
     detail["llm_bindings"] = json!(llm_bindings(&state, &id).await?);
     detail["proxy_mode"] = json!("path");
@@ -634,17 +807,19 @@ async fn get_install(
         .ok()
         .flatten();
     if let Some(version_id) = version_id
-        && let Ok(Some(version)) = sqlx::query(
-            "SELECT manifest_json FROM plugin_versions WHERE install_id = ? AND id = ?",
-        )
-        .bind(&id)
-        .bind(&version_id)
-        .fetch_optional(state.db.pool())
-        .await
+        && let Ok(Some(version)) =
+            sqlx::query("SELECT manifest_json FROM plugin_versions WHERE install_id = ? AND id = ?")
+                .bind(&id)
+                .bind(&version_id)
+                .fetch_optional(state.db.pool())
+                .await
         && let Ok(manifest) =
             serde_json::from_str::<Value>(&version.get::<String, _>("manifest_json"))
     {
-        let metadata = manifest.get("metadata").cloned().unwrap_or_else(|| json!({}));
+        let metadata = manifest
+            .get("metadata")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         detail["version"] = metadata.get("version").cloned().unwrap_or(Value::Null);
         detail["summary"] = metadata.get("summary").cloned().unwrap_or(Value::Null);
         detail["license"] = metadata.get("license").cloned().unwrap_or(Value::Null);
@@ -697,7 +872,9 @@ async fn authorize_session_install(
     .await
     .map_err(DatabaseError::from)?;
     if allowed == 0 {
-        return Err(ApiError::Forbidden("plugin install is not accessible".into()));
+        return Err(ApiError::Forbidden(
+            "plugin install is not accessible".into(),
+        ));
     }
     Ok(())
 }
@@ -731,16 +908,18 @@ fn github_token(state: &AppState) -> Option<String> {
         .pointer("/plugins/egress/github_token_env")
         .and_then(Value::as_str)
         .unwrap_or("GITHUB_TOKEN");
-    std::env::var(variable).ok().filter(|value| !value.trim().is_empty())
+    std::env::var(variable)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn valid_git_ref(revision: &str) -> bool {
     !revision.is_empty()
         && revision.len() <= 180
         && !revision.contains("..")
-        && revision
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | '/'))
+        && revision.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | '/')
+        })
 }
 
 async fn github_json(
@@ -802,7 +981,9 @@ async fn resolve_github_commit(
         (default_branch.clone(), format!("commits/{default_branch}"))
     } else {
         if !valid_git_ref(revision) {
-            return Err(ApiError::UnprocessableEntity("plugin_invalid_source".into()));
+            return Err(ApiError::UnprocessableEntity(
+                "plugin_invalid_source".into(),
+            ));
         }
         (revision.to_owned(), format!("commits/{revision}"))
     };
@@ -828,13 +1009,14 @@ async fn inspect_repository(
     let repository = normalize_github_repository(&required_text(&payload, "repository")?)?;
     let revision = text(&payload, "revision");
     if !revision.is_empty() && !valid_git_ref(&revision) {
-        return Err(ApiError::UnprocessableEntity("plugin_invalid_source".into()));
+        return Err(ApiError::UnprocessableEntity(
+            "plugin_invalid_source".into(),
+        ));
     }
     let (resolved_ref, commit) = resolve_github_commit(&state, &repository, &revision).await?;
     let (owner, repo) = github_owner_repo(&repository)?;
-    let raw_manifest_url = format!(
-        "https://raw.githubusercontent.com/{owner}/{repo}/{commit}/csai-plugin.yaml"
-    );
+    let raw_manifest_url =
+        format!("https://raw.githubusercontent.com/{owner}/{repo}/{commit}/csai-plugin.yaml");
     let mut manifest = github_json(&state, &raw_manifest_url, true)
         .await
         .ok()
@@ -887,17 +1069,17 @@ async fn inspect_repository(
             {
                 candidates.push("container".to_owned());
             }
-            if matches!(lower.as_str(), "go.mod" | "cargo.toml" | "package.json" | "pyproject.toml")
-                && !candidates.iter().any(|item| item == "git")
+            if matches!(
+                lower.as_str(),
+                "go.mod" | "cargo.toml" | "package.json" | "pyproject.toml"
+            ) && !candidates.iter().any(|item| item == "git")
             {
                 candidates.push("git".to_owned());
             }
         }
     }
     if let Some(manifest_value) = manifest.as_ref()
-        && let Some(distributions) = manifest_value
-            .get("distribution")
-            .and_then(Value::as_array)
+        && let Some(distributions) = manifest_value.get("distribution").and_then(Value::as_array)
     {
         for distribution in distributions {
             let driver = text(distribution, "type");
@@ -934,13 +1116,11 @@ async fn inspect_repository(
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let expires = now + chrono::Duration::minutes(20);
-    sqlx::query(
-        "DELETE FROM plugin_import_inspections WHERE expires_at <= ?",
-    )
-    .bind(now.to_rfc3339())
-    .execute(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?;
+    sqlx::query("DELETE FROM plugin_import_inspections WHERE expires_at <= ?")
+        .bind(now.to_rfc3339())
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
     sqlx::query(
         "INSERT INTO plugin_import_inspections (id, actor_user_id, inspection_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -966,14 +1146,16 @@ async fn driver_probe(driver: &str, compose: bool) -> Value {
             "code": "ready",
             "guidance": "Release artifacts can be downloaded and verified on this host.",
         }),
-        "git" => probe_command(
-            "git",
-            &["--version"],
-            "Git is required to clone and build source plugins.",
-            "Install Git and ensure it is available in PATH.",
-            "https://git-scm.com/downloads",
-        )
-        .await,
+        "git" => {
+            probe_command(
+                "git",
+                &["--version"],
+                "Git is required to clone and build source plugins.",
+                "Install Git and ensure it is available in PATH.",
+                "https://git-scm.com/downloads",
+            )
+            .await
+        }
         "container" => {
             let docker = probe_command(
                 "docker",
@@ -1100,7 +1282,9 @@ async fn download_digest(url: &str) -> Result<String, ApiError> {
     Ok(hex::encode(hash.finalize()))
 }
 
-fn parse_image_reference(image: &str) -> Result<(String, String, String, Option<String>), ApiError> {
+fn parse_image_reference(
+    image: &str,
+) -> Result<(String, String, String, Option<String>), ApiError> {
     let image = image.trim();
     if image.is_empty() || image.chars().any(char::is_whitespace) {
         return Err(ApiError::UnprocessableEntity(
@@ -1118,9 +1302,9 @@ fn parse_image_reference(image: &str) -> Result<(String, String, String, Option<
         (image, None)
     };
     let last_slash = without_digest.rfind('/');
-    let tag_start = without_digest.rfind(':').filter(|index| {
-        last_slash.is_none_or(|slash| *index > slash)
-    });
+    let tag_start = without_digest
+        .rfind(':')
+        .filter(|index| last_slash.is_none_or(|slash| *index > slash));
     let (repository, tag) = if let Some(index) = tag_start {
         (
             without_digest[..index].to_owned(),
@@ -1139,20 +1323,29 @@ fn parse_image_reference(image: &str) -> Result<(String, String, String, Option<
     } else if repository.contains('/') {
         ("registry-1.docker.io".into(), repository.clone())
     } else {
-        ("registry-1.docker.io".into(), format!("library/{repository}"))
+        (
+            "registry-1.docker.io".into(),
+            format!("library/{repository}"),
+        )
     };
-    Ok((repository, registry, remote_repository, declared_digest.or(Some(tag))))
+    Ok((
+        repository,
+        registry,
+        remote_repository,
+        declared_digest.or(Some(tag)),
+    ))
 }
 
 async fn resolve_image_digest(image: &str) -> Result<(String, String), ApiError> {
     let (repository, registry, remote_repository, reference) = parse_image_reference(image)?;
-    if let Some(reference) = reference.as_ref().filter(|value| value.starts_with("sha256:")) {
+    if let Some(reference) = reference
+        .as_ref()
+        .filter(|value| value.starts_with("sha256:"))
+    {
         return Ok((repository, reference.clone()));
     }
     let reference = reference.unwrap_or_else(|| "latest".into());
-    let url = format!(
-        "https://{registry}/v2/{remote_repository}/manifests/{reference}"
-    );
+    let url = format!("https://{registry}/v2/{remote_repository}/manifests/{reference}");
     let client = reqwest::Client::new();
     let accept = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
     let mut response = client
@@ -1169,9 +1362,8 @@ async fn resolve_image_digest(image: &str) -> Result<(String, String), ApiError>
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let realm = challenge_value(&challenge, "realm").ok_or_else(|| {
-            ApiError::UnprocessableEntity("plugin_artifact_unavailable".into())
-        })?;
+        let realm = challenge_value(&challenge, "realm")
+            .ok_or_else(|| ApiError::UnprocessableEntity("plugin_artifact_unavailable".into()))?;
         let mut token_url = Url::parse(&realm)
             .map_err(|_| ApiError::UnprocessableEntity("plugin_artifact_unavailable".into()))?;
         {
@@ -1286,9 +1478,7 @@ async fn lock_artifact(
                 .unwrap_or_default();
             let asset = assets
                 .iter()
-                .find(|asset| {
-                    text(asset, "os") == host_os() && text(asset, "arch") == host_arch()
-                })
+                .find(|asset| text(asset, "os") == host_os() && text(asset, "arch") == host_arch())
                 .ok_or_else(|| {
                     ApiError::UnprocessableEntity("plugin_artifact_unavailable".into())
                 })?;
@@ -1300,7 +1490,11 @@ async fn lock_artifact(
             } else {
                 "declared_checksum"
             };
-            if digest.len() != 64 || !digest.chars().all(|character| character.is_ascii_hexdigit()) {
+            if digest.len() != 64
+                || !digest
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit())
+            {
                 return Err(ApiError::UnprocessableEntity(
                     "plugin_artifact_unavailable".into(),
                 ));
@@ -1362,8 +1556,7 @@ async fn lock_artifact(
                 .unwrap_or_default()
             {
                 let requested_image = text(&service, "image");
-                let (repository, manifest_digest) =
-                    resolve_image_digest(&requested_image).await?;
+                let (repository, manifest_digest) = resolve_image_digest(&requested_image).await?;
                 services.push(json!({
                     "name": text(&service, "name"),
                     "requestedImage": requested_image,
@@ -1395,9 +1588,7 @@ async fn create_plan(
         ));
     }
     let driver = text(&payload, "driver");
-    if !driver.is_empty()
-        && !matches!(driver.as_str(), "auto" | "release" | "git" | "container")
-    {
+    if !driver.is_empty() && !matches!(driver.as_str(), "auto" | "release" | "git" | "container") {
         return Err(ApiError::UnprocessableEntity(
             "plugin_invalid_request".into(),
         ));
@@ -1414,7 +1605,10 @@ async fn create_plan(
     let now = chrono::Utc::now();
     let mut inspected = None;
     let manifest_input = if !catalog_id.is_empty() {
-        if payload.get("manifest").is_some_and(|value| !value.is_null()) {
+        if payload
+            .get("manifest")
+            .is_some_and(|value| !value.is_null())
+        {
             return Err(ApiError::UnprocessableEntity(
                 "plugin_invalid_request".into(),
             ));
@@ -1453,9 +1647,7 @@ async fn create_plan(
                 .get("manifest")
                 .filter(|value| !value.is_null())
                 .cloned()
-                .ok_or_else(|| {
-                    ApiError::UnprocessableEntity("plugin_manifest_required".into())
-                })?,
+                .ok_or_else(|| ApiError::UnprocessableEntity("plugin_manifest_required".into()))?,
         }
     };
     let (manifest, manifest_digest) = validate_manifest(&manifest_input)?;
@@ -1482,14 +1674,8 @@ async fn create_plan(
                 .to_string()
         }
     };
-    let (artifact, platform, compose) = lock_artifact(
-        &state,
-        &manifest,
-        &driver,
-        &isolation,
-        inspected.as_ref(),
-    )
-    .await?;
+    let (artifact, platform, compose) =
+        lock_artifact(&state, &manifest, &driver, &isolation, inspected.as_ref()).await?;
     let artifact_digest = sha256_hex(
         &serde_json::to_vec(&artifact)
             .map_err(|_| ApiError::Internal("failed to serialize artifact".into()))?,
@@ -1539,13 +1725,11 @@ async fn create_plan(
     } else {
         inspection_id
     };
-    sqlx::query(
-        "DELETE FROM plugin_install_plans WHERE expires_at <= ? AND approved_at IS NULL",
-    )
-    .bind(now.to_rfc3339())
-    .execute(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?;
+    sqlx::query("DELETE FROM plugin_install_plans WHERE expires_at <= ? AND approved_at IS NULL")
+        .bind(now.to_rfc3339())
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
     sqlx::query(
         "INSERT INTO plugin_install_plans (id, install_id, inspection_id, actor_user_id, manifest_json, manifest_digest, policy_json, plan_json, plan_digest, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -1562,11 +1746,7 @@ async fn create_plan(
     .execute(state.db.pool())
     .await
     .map_err(DatabaseError::from)?;
-    let probe = driver_probe(
-        artifact["driver"].as_str().unwrap_or_default(),
-        compose,
-    )
-    .await;
+    let probe = driver_probe(artifact["driver"].as_str().unwrap_or_default(), compose).await;
     Ok(Json(json!({
         "plan": plan,
         "plan_digest": plan_digest,
@@ -1656,9 +1836,9 @@ fn operation_row(row: &sqlx::sqlite::SqliteRow) -> Value {
 fn valid_idempotency_key(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
-        && value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '-'))
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '-')
+        })
 }
 
 async fn queue_plugin_operation(
@@ -1703,6 +1883,7 @@ async fn queue_plugin_operation(
             "plugin_invalid_request".into(),
         ));
     }
+    let request_digest = sha256_hex(payload.to_string().as_bytes());
     if let Some(existing) = sqlx::query(
         "SELECT id, install_id, actor_user_id, kind, idempotency_key, plan_digest, version_id, request_digest, purge_data, error_code, status, checkpoint, created_at, updated_at FROM plugin_operations WHERE install_id = ? AND idempotency_key = ?",
     )
@@ -1712,8 +1893,14 @@ async fn queue_plugin_operation(
     .await
     .map_err(DatabaseError::from)?
     {
+        if existing.get::<String, _>("actor_user_id") != authenticated.0.user.id
+            || existing.get::<String, _>("request_digest") != request_digest
+        {
+            return Err(ApiError::Conflict("plugin_operation_conflict".into()));
+        }
         return Ok(operation_row(&existing));
     }
+    let runtime_owns_queue = ensure_plugin_lease(state).await?;
     let active = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM plugin_operations WHERE install_id = ? AND status IN ('queued','running')",
     )
@@ -1760,13 +1947,12 @@ async fn queue_plugin_operation(
             .unwrap_or_default()
             .to_owned();
         if kind == "install" {
-            let existing = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM plugin_installs WHERE id = ?",
-            )
-            .bind(install_id)
-            .fetch_one(state.db.pool())
-            .await
-            .map_err(DatabaseError::from)?;
+            let existing =
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM plugin_installs WHERE id = ?")
+                    .bind(install_id)
+                    .fetch_one(state.db.pool())
+                    .await
+                    .map_err(DatabaseError::from)?;
             if existing > 0 {
                 return Err(ApiError::Conflict("plugin_operation_conflict".into()));
             }
@@ -1789,7 +1975,7 @@ async fn queue_plugin_operation(
             .map_err(DatabaseError::from)?;
         } else {
             let existing = sqlx::query(
-                "SELECT plugin_id, source_identity, observed_state FROM plugin_installs WHERE id = ?",
+                "SELECT plugin_id, source_identity, observed_state, active_version_id FROM plugin_installs WHERE id = ?",
             )
             .bind(install_id)
             .fetch_optional(state.db.pool())
@@ -1799,18 +1985,14 @@ async fn queue_plugin_operation(
             if existing.get::<String, _>("plugin_id") != manifest_id
                 || existing.get::<String, _>("source_identity") != repository
                 || existing.get::<String, _>("observed_state") == "removed"
+                || existing
+                    .try_get::<Option<String>, _>("active_version_id")
+                    .ok()
+                    .flatten()
+                    .is_none_or(|value| value.trim().is_empty())
             {
                 return Err(ApiError::Conflict("plugin_manifest_source_mismatch".into()));
             }
-            sqlx::query(
-                "UPDATE plugin_installs SET desired_state = 'running', observed_state = 'installing', driver = ?, last_error_code = NULL, updated_at = ? WHERE id = ?",
-            )
-            .bind(&driver)
-            .bind(&now)
-            .bind(install_id)
-            .execute(state.db.pool())
-            .await
-            .map_err(DatabaseError::from)?;
         }
         let manifest_json = plan_row.get::<String, _>("manifest_json");
         let artifact_digest = sha256_hex(
@@ -1818,32 +2000,46 @@ async fn queue_plugin_operation(
                 .map_err(|_| ApiError::Conflict("plugin_plan_stale".into()))?,
         );
         let artifact_identity = artifact_digest.clone();
-        let storage_key = plugin_root(state)
-            .join("installs")
-            .join(install_id)
-            .join("versions")
-            .join(Uuid::new_v4().to_string())
-            .to_string_lossy()
-            .to_string();
-        version_id = uuid::Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO plugin_versions (id, install_id, version, manifest_json, manifest_digest, artifact_identity, artifact_digest, driver, storage_key, approval_json, plan_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        version_id = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM plugin_versions WHERE install_id = ? AND manifest_digest = ? AND artifact_identity = ? AND artifact_digest = ? AND driver = ?",
         )
-        .bind(&version_id)
         .bind(install_id)
-        .bind(&version)
-        .bind(&manifest_json)
         .bind(plan_row.get::<String, _>("manifest_digest"))
         .bind(&artifact_identity)
         .bind(&artifact_digest)
         .bind(&driver)
-        .bind(&storage_key)
-        .bind(plan_row.get::<String, _>("policy_json"))
-        .bind(plan_row.get::<String, _>("plan_json"))
-        .bind(&now)
-        .execute(state.db.pool())
+        .fetch_optional(state.db.pool())
         .await
-        .map_err(DatabaseError::from)?;
+        .map_err(DatabaseError::from)?
+        .unwrap_or_default();
+        if version_id.is_empty() {
+            let storage_key = plugin_root(state)
+                .join("installs")
+                .join(install_id)
+                .join("versions")
+                .join(Uuid::new_v4().to_string())
+                .to_string_lossy()
+                .to_string();
+            version_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO plugin_versions (id, install_id, version, manifest_json, manifest_digest, artifact_identity, artifact_digest, driver, storage_key, approval_json, plan_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&version_id)
+            .bind(install_id)
+            .bind(&version)
+            .bind(&manifest_json)
+            .bind(plan_row.get::<String, _>("manifest_digest"))
+            .bind(&artifact_identity)
+            .bind(&artifact_digest)
+            .bind(&driver)
+            .bind(&storage_key)
+            .bind(plan_row.get::<String, _>("policy_json"))
+            .bind(plan_row.get::<String, _>("plan_json"))
+            .bind(&now)
+            .execute(state.db.pool())
+            .await
+            .map_err(DatabaseError::from)?;
+        }
         sqlx::query(
             "UPDATE plugin_install_plans SET approved_at = COALESCE(approved_at, ?), consumed_at = ? WHERE id = ?",
         )
@@ -1867,7 +2063,7 @@ async fn queue_plugin_operation(
     .bind(&idempotency_key)
     .bind(&plan_digest)
     .bind(&version_id)
-    .bind(sha256_hex(payload.to_string().as_bytes()))
+    .bind(&request_digest)
     .bind(i64::from(purge_data))
     .bind(&now)
     .bind(&now)
@@ -1877,19 +2073,20 @@ async fn queue_plugin_operation(
     append_plugin_log(state, install_id, &format!("Queued {kind} operation"))
         .await
         .ok();
-    let operation_state = state.clone();
-    let spawned_operation_id = operation_id.clone();
-    tokio::spawn(async move {
-        execute_operation(operation_state, spawned_operation_id).await;
-    });
+    if runtime_owns_queue {
+        state.plugin_runtime.wake.notify_waiters();
+    } else {
+        let operation_state = state.clone();
+        let spawned_operation_id = operation_id.clone();
+        tokio::spawn(async move {
+            execute_operation(operation_state, spawned_operation_id).await;
+        });
+    }
     let row = operation_by_id(state, &operation_id).await?;
     Ok(operation_row(&row))
 }
 
-async fn operation_by_id(
-    state: &AppState,
-    id: &str,
-) -> Result<sqlx::sqlite::SqliteRow, ApiError> {
+async fn operation_by_id(state: &AppState, id: &str) -> Result<sqlx::sqlite::SqliteRow, ApiError> {
     sqlx::query(
         "SELECT id, install_id, actor_user_id, kind, idempotency_key, plan_digest, version_id, request_digest, purge_data, error_code, status, checkpoint, created_at, updated_at FROM plugin_operations WHERE id = ?",
     )
@@ -1958,12 +2155,7 @@ async fn get_operation(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let row = operation_by_id(&state, &id).await?;
-    authorize_install(
-        &state,
-        &authenticated,
-        &row.get::<String, _>("install_id"),
-    )
-    .await?;
+    authorize_install(&state, &authenticated, &row.get::<String, _>("install_id")).await?;
     Ok(Json(operation_row(&row)))
 }
 
@@ -1972,12 +2164,13 @@ async fn append_plugin_log(
     install_id: &str,
     message: &str,
 ) -> Result<(), ApiError> {
+    let message = sanitize_plugin_log(message);
     let now = sqlite_time_now();
     sqlx::query(
         "INSERT INTO plugin_runtime_logs (install_id, message, created_at) VALUES (?, ?, ?)",
     )
     .bind(install_id)
-    .bind(message)
+    .bind(&message)
     .bind(&now)
     .execute(state.db.pool())
     .await
@@ -1996,7 +2189,18 @@ async fn append_plugin_log(
 
 async fn set_install_failure(state: &AppState, install_id: &str, code: &str) {
     let _ = sqlx::query(
-        "UPDATE plugin_installs SET observed_state = 'failed', last_error_code = ?, updated_at = ? WHERE id = ?",
+        "UPDATE plugin_installs SET observed_state = 'failed', endpoint_ref = NULL, observed_port = NULL, last_error_code = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(code)
+    .bind(sqlite_time_now())
+    .bind(install_id)
+    .execute(state.db.pool())
+    .await;
+}
+
+async fn set_install_cleanup_pending(state: &AppState, install_id: &str, code: &str) {
+    let _ = sqlx::query(
+        "UPDATE plugin_installs SET observed_state = 'cleanup_pending', endpoint_ref = NULL, observed_port = NULL, last_error_code = ?, updated_at = ? WHERE id = ?",
     )
     .bind(code)
     .bind(sqlite_time_now())
@@ -2024,27 +2228,22 @@ async fn execute_operation(state: AppState, operation_id: String) {
         "start" => run_start_operation(&state, &install_id).await,
         "stop" => run_stop_operation(&state, &install_id, false).await,
         "restart" => match run_stop_operation(&state, &install_id, false).await {
-            Ok(()) => run_start_operation(&state, &install_id).await,
+            Ok(()) => match run_start_operation(&state, &install_id).await {
+                Ok(()) => Ok(()),
+                Err(code) => {
+                    if stop_plugin_versions(&state, &install_id, false)
+                        .await
+                        .is_err()
+                    {
+                        Err("plugin_cleanup_pending".to_owned())
+                    } else {
+                        Err(code)
+                    }
+                }
+            },
             Err(code) => Err(code),
         },
-        "uninstall" => {
-            let purge = row.get::<i64, _>("purge_data") != 0;
-            let result = run_stop_operation(&state, &install_id, purge).await;
-            if result.is_ok() {
-                let _ = sqlx::query(
-                    "UPDATE plugin_installs SET desired_state = 'removed', observed_state = 'removed', endpoint_ref = NULL, observed_port = NULL, last_error_code = NULL, updated_at = ? WHERE id = ?",
-                )
-                .bind(sqlite_time_now())
-                .bind(&install_id)
-                .execute(state.db.pool())
-                .await;
-                let _ = sqlx::query("DELETE FROM plugin_gateway_keys WHERE install_id = ?")
-                    .bind(&install_id)
-                    .execute(state.db.pool())
-                    .await;
-            }
-            result
-        }
+        "uninstall" => run_uninstall_operation(&state, &row).await,
         _ => Err("plugin_invalid_operation".to_owned()),
     };
     match &result {
@@ -2066,7 +2265,22 @@ async fn execute_operation(state: AppState, operation_id: String) {
             .bind(&operation_id)
             .execute(state.db.pool())
             .await;
-            set_install_failure(&state, &install_id, code).await;
+            if code == "plugin_cleanup_pending" {
+                set_install_cleanup_pending(&state, &install_id, code).await;
+            } else {
+                let observed = sqlx::query_scalar::<_, String>(
+                    "SELECT observed_state FROM plugin_installs WHERE id = ?",
+                )
+                .bind(&install_id)
+                .fetch_optional(state.db.pool())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+                if observed != "healthy" && observed != "stopped" {
+                    set_install_failure(&state, &install_id, code).await;
+                }
+            }
             append_plugin_log(
                 &state,
                 &install_id,
@@ -2128,6 +2342,119 @@ fn copy_directory_contents(source: &FsPath, destination: &FsPath) -> std::io::Re
     Ok(())
 }
 
+fn plugin_install_root(state: &AppState, install_id: &str) -> PathBuf {
+    plugin_root(state).join("installs").join(install_id)
+}
+
+fn plugin_snapshot_path(install_root: &FsPath, version_id: &str) -> PathBuf {
+    install_root.join(format!(".rollback-{version_id}"))
+}
+
+fn copy_snapshot_tree(
+    source: &FsPath,
+    destination: &FsPath,
+    remaining: &mut u64,
+    entries: &mut usize,
+) -> Result<(), String> {
+    std::fs::create_dir_all(destination).map_err(|_| "plugin_snapshot_failed".to_owned())?;
+    for entry in std::fs::read_dir(source).map_err(|_| "plugin_snapshot_failed".to_owned())? {
+        let entry = entry.map_err(|_| "plugin_snapshot_failed".to_owned())?;
+        *entries += 1;
+        if *entries > MAX_SNAPSHOT_FILES {
+            return Err("plugin_snapshot_limit".into());
+        }
+        let metadata = std::fs::symlink_metadata(entry.path())
+            .map_err(|_| "plugin_snapshot_failed".to_owned())?;
+        if metadata.file_type().is_symlink()
+            || (!metadata.is_dir() && !metadata.file_type().is_file())
+        {
+            return Err("plugin_snapshot_unsupported_entry".into());
+        }
+        let target = destination.join(entry.file_name());
+        if metadata.is_dir() {
+            copy_snapshot_tree(&entry.path(), &target, remaining, entries)?;
+            continue;
+        }
+        let size = metadata.len();
+        if size > *remaining {
+            return Err("plugin_snapshot_limit".into());
+        }
+        std::fs::copy(entry.path(), target).map_err(|_| "plugin_snapshot_failed".to_owned())?;
+        *remaining -= size;
+    }
+    Ok(())
+}
+
+fn snapshot_plugin_data(install_root: &FsPath, version_id: &str) -> Result<(), String> {
+    if install_root.as_os_str().is_empty() || version_id.trim().is_empty() {
+        return Err("plugin_snapshot_unsupported_entry".into());
+    }
+    let data = install_root.join("data");
+    std::fs::create_dir_all(&data).map_err(|_| "plugin_snapshot_failed".to_owned())?;
+    let temporary = install_root.join(format!(".snapshot-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temporary).map_err(|_| "plugin_snapshot_failed".to_owned())?;
+    let mut remaining = MAX_SNAPSHOT_BYTES;
+    let mut entries = 0usize;
+    let copied = copy_snapshot_tree(&data, &temporary, &mut remaining, &mut entries);
+    if let Err(code) = copied {
+        let _ = std::fs::remove_dir_all(&temporary);
+        return Err(code);
+    }
+    let snapshot = plugin_snapshot_path(install_root, version_id);
+    if snapshot.exists() {
+        std::fs::remove_dir_all(&snapshot).map_err(|_| "plugin_snapshot_failed".to_owned())?;
+    }
+    std::fs::rename(&temporary, &snapshot).map_err(|_| {
+        let _ = std::fs::remove_dir_all(&temporary);
+        "plugin_snapshot_failed".to_owned()
+    })
+}
+
+fn restore_plugin_data(install_root: &FsPath, version_id: &str) -> Result<(), String> {
+    if install_root.as_os_str().is_empty() || version_id.trim().is_empty() {
+        return Err("plugin_snapshot_unsupported_entry".into());
+    }
+    let snapshot = plugin_snapshot_path(install_root, version_id);
+    let data = install_root.join("data");
+    let failed = install_root.join(format!(".failed-data-{version_id}"));
+    if !snapshot.exists() {
+        let _ = std::fs::remove_dir_all(&failed);
+        return Ok(());
+    }
+    if failed.exists() {
+        std::fs::remove_dir_all(&failed).map_err(|_| "plugin_snapshot_failed".to_owned())?;
+    }
+    if data.exists() {
+        std::fs::rename(&data, &failed).map_err(|_| "plugin_snapshot_failed".to_owned())?;
+    }
+    if std::fs::rename(&snapshot, &data).is_err() {
+        if failed.exists() {
+            let _ = std::fs::rename(&failed, &data);
+        }
+        return Err("plugin_snapshot_failed".into());
+    }
+    let _ = std::fs::remove_dir_all(&failed);
+    Ok(())
+}
+
+async fn stop_native_process(state: &AppState, install_id: &str) -> Result<(), String> {
+    let Some(mut process) = state
+        .plugin_runtime
+        .processes
+        .lock()
+        .await
+        .remove(install_id)
+    else {
+        return Ok(());
+    };
+    let _ = process.child.start_kill();
+    match tokio::time::timeout(Duration::from_secs(5), process.child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(_)) => Err("plugin_cleanup_pending".into()),
+        Err(_) => Err("plugin_cleanup_pending".into()),
+    }
+}
+
 fn extracted_path(root: &FsPath, strip_components: usize) -> PathBuf {
     if strip_components == 0 {
         return root.to_path_buf();
@@ -2158,8 +2485,8 @@ fn extract_release_archive(
     std::fs::create_dir_all(&temp_dir).map_err(|_| "plugin_install_failed".to_owned())?;
     match format {
         "tar_gz" => {
-            let file =
-                std::fs::File::open(archive_path).map_err(|_| "plugin_install_failed".to_owned())?;
+            let file = std::fs::File::open(archive_path)
+                .map_err(|_| "plugin_install_failed".to_owned())?;
             let decoder = flate2::read::GzDecoder::new(file);
             let mut archive = tar::Archive::new(decoder);
             archive
@@ -2167,8 +2494,8 @@ fn extract_release_archive(
                 .map_err(|_| "plugin_install_failed".to_owned())?;
         }
         "zip" => {
-            let file =
-                std::fs::File::open(archive_path).map_err(|_| "plugin_install_failed".to_owned())?;
+            let file = std::fs::File::open(archive_path)
+                .map_err(|_| "plugin_install_failed".to_owned())?;
             let mut archive =
                 zip::ZipArchive::new(file).map_err(|_| "plugin_install_failed".to_owned())?;
             for index in 0..archive.len() {
@@ -2372,16 +2699,11 @@ async fn prepare_native_artifact(
     }
     let expected_digest = text(&plan["artifact"], "sha256");
     let url = text(&plan["artifact"], "assetURL");
-    let archive_path =
-        download_release_artifact(&url, &expected_digest, version_dir).await?;
+    let archive_path = download_release_artifact(&url, &expected_digest, version_dir).await?;
     let asset = distribution
         .get("assets")
         .and_then(Value::as_array)
-        .and_then(|assets| {
-            assets
-                .iter()
-                .find(|asset| text(asset, "url") == url)
-        })
+        .and_then(|assets| assets.iter().find(|asset| text(asset, "url") == url))
         .cloned()
         .unwrap_or_else(|| json!({}));
     let format = text(&asset, "format");
@@ -2403,7 +2725,10 @@ fn load_or_create_plugin_secrets(
     install_id: &str,
     manifest: &Value,
 ) -> Result<BTreeMap<String, String>, String> {
-    let data_dir = plugin_root(state).join("installs").join(install_id).join("data");
+    let data_dir = plugin_root(state)
+        .join("installs")
+        .join(install_id)
+        .join("data");
     std::fs::create_dir_all(&data_dir).map_err(|_| "plugin_install_failed".to_owned())?;
     let path = data_dir.join("secrets.json");
     let mut secrets: BTreeMap<String, String> = std::fs::read_to_string(&path)
@@ -2494,7 +2819,9 @@ fn resolve_secret_env(
         if let Some(options) = definition.get("options").and_then(Value::as_object) {
             let mut pairs = options
                 .iter()
-                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_owned()))
+                })
                 .collect::<Vec<_>>();
             pairs.sort();
             if !pairs.is_empty() {
@@ -2650,7 +2977,10 @@ fn apply_config_template(
         .get("merge")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mut original = target.exists().then(|| std::fs::read(&target).ok()).flatten();
+    let mut original = target
+        .exists()
+        .then(|| std::fs::read(&target).ok())
+        .flatten();
     if original.is_none() {
         let source = text(template, "sourcePath");
         if !source.is_empty() {
@@ -2912,10 +3242,7 @@ async fn prepare_gateway_env(
             let mut rendered = BTreeMap::new();
             if let Some(mapping) = template.get("values").and_then(Value::as_object) {
                 for (pointer, slot) in mapping {
-                    if let Some(value) = slot
-                        .as_str()
-                        .and_then(|slot| values.get(slot))
-                    {
+                    if let Some(value) = slot.as_str().and_then(|slot| values.get(slot)) {
                         rendered.insert(pointer.clone(), Value::String(value.clone()));
                     }
                 }
@@ -2935,15 +3262,19 @@ async fn prepare_gateway_env(
 }
 
 fn find_free_port() -> Result<u16, String> {
-    let listener =
-        std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "plugin_install_failed".to_owned())?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|_| "plugin_install_failed".to_owned())?;
     listener
         .local_addr()
         .map(|address| address.port())
         .map_err(|_| "plugin_install_failed".to_owned())
 }
 
-fn native_entrypoint(manifest: &Value, plan: &Value, version_dir: &FsPath) -> Result<PathBuf, String> {
+fn native_entrypoint(
+    manifest: &Value,
+    plan: &Value,
+    version_dir: &FsPath,
+) -> Result<PathBuf, String> {
     let mut entrypoint = manifest
         .pointer("/launch/entrypoint")
         .and_then(Value::as_str)
@@ -2974,11 +3305,7 @@ fn native_entrypoint(manifest: &Value, plan: &Value, version_dir: &FsPath) -> Re
     Ok(path)
 }
 
-async fn health_check_url(
-    url: &str,
-    ready_header_check: bool,
-    ready_token: Option<&str>,
-) -> bool {
+async fn health_check_url(url: &str, ready_header_check: bool, ready_token: Option<&str>) -> bool {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build();
@@ -3024,13 +3351,9 @@ async fn wait_for_health(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    append_plugin_log(
-        state,
-        install_id,
-        &format!("Health check failed for {url}"),
-    )
-    .await
-    .ok();
+    append_plugin_log(state, install_id, &format!("Health check failed for {url}"))
+        .await
+        .ok();
     Err("plugin_install_failed".into())
 }
 
@@ -3068,7 +3391,10 @@ async fn start_native_plugin(
             let _ = std::fs::set_permissions(&entrypoint, permissions);
         }
     }
-    let data_dir = plugin_root(state).join("installs").join(install_id).join("data");
+    let data_dir = plugin_root(state)
+        .join("installs")
+        .join(install_id)
+        .join("data");
     std::fs::create_dir_all(&data_dir).map_err(|_| "plugin_install_failed".to_owned())?;
     let secrets = load_or_create_plugin_secrets(state, install_id, manifest)?;
     let port = find_free_port()?;
@@ -3079,7 +3405,10 @@ async fn start_native_plugin(
         .unwrap_or("/");
     let mut environment = HashMap::new();
     environment.insert("CSAI_PLUGIN_INSTALL_ID".into(), install_id.to_owned());
-    environment.insert("CSAI_DATA_DIR".into(), data_dir.to_string_lossy().to_string());
+    environment.insert(
+        "CSAI_DATA_DIR".into(),
+        data_dir.to_string_lossy().to_string(),
+    );
     environment.insert("CSAI_LISTEN_HOST".into(), listen_host.into());
     environment.insert("CSAI_LISTEN_PORT".into(), port.to_string());
     if let Some(static_env) = manifest
@@ -3097,13 +3426,7 @@ async fn start_native_plugin(
             if let Some(token) = value.as_str() {
                 environment.insert(
                     key.clone(),
-                    runtime_env_value(
-                        token,
-                        listen_host,
-                        port,
-                        &data_dir,
-                        web_base_path,
-                    ),
+                    runtime_env_value(token, listen_host, port, &data_dir, web_base_path),
                 );
             }
         }
@@ -3115,7 +3438,10 @@ async fn start_native_plugin(
         for (key, definition) in secret_env {
             let raw = resolve_secret_env(definition, &secrets, manifest)
                 .ok_or_else(|| "plugin_install_failed".to_owned())?;
-            environment.insert(key.clone(), placeholder_secret_env(definition, &raw, &data_dir)?);
+            environment.insert(
+                key.clone(),
+                placeholder_secret_env(definition, &raw, &data_dir)?,
+            );
         }
     }
     let origin = format!("http://127.0.0.1:{}", state.config.server.port);
@@ -3131,7 +3457,8 @@ async fn start_native_plugin(
         )
         .await?,
     );
-    let ready_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes());
+    let ready_token =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes());
     environment.insert("CSAI_PLUGIN_READY_TOKEN".into(), ready_token.clone());
     let work_dir = manifest
         .pointer("/launch/workDir")
@@ -3155,6 +3482,7 @@ async fn start_native_plugin(
         .envs(&environment)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    stop_native_process(state, install_id).await?;
     let mut child = command
         .spawn()
         .map_err(|_| "plugin_install_failed".to_owned())?;
@@ -3164,14 +3492,16 @@ async fn start_native_plugin(
     if let Some(stderr) = child.stderr.take() {
         spawn_log_reader(state.clone(), install_id.to_owned(), stderr);
     }
-    running_processes()
-        .lock()
-        .await
-        .insert(install_id.to_owned(), RunningProcess { child });
-    if let Err(code) = wait_for_health(state, install_id, port, manifest, Some(&ready_token)).await {
-        if let Some(mut process) = running_processes().lock().await.remove(install_id) {
-            let _ = process.child.kill().await;
-        }
+    state.plugin_runtime.processes.lock().await.insert(
+        install_id.to_owned(),
+        RunningProcess {
+            child,
+            ready_token: Some(ready_token.clone()),
+        },
+    );
+    if let Err(code) = wait_for_health(state, install_id, port, manifest, Some(&ready_token)).await
+    {
+        let _ = stop_native_process(state, install_id).await;
         return Err(code);
     }
     Ok(port)
@@ -3210,10 +3540,7 @@ async fn load_version_bundle(
     ))
 }
 
-async fn mark_install_starting(
-    state: &AppState,
-    install_id: &str,
-) -> Result<i64, String> {
+async fn mark_install_starting(state: &AppState, install_id: &str) -> Result<i64, String> {
     let current = sqlx::query_scalar::<_, i64>(
         "SELECT generation FROM plugin_installs WHERE id = ? AND observed_state <> 'removed'",
     )
@@ -3274,52 +3601,106 @@ async fn run_install_operation(
     state: &AppState,
     row: &sqlx::sqlite::SqliteRow,
 ) -> Result<(), String> {
+    let kind = row.get::<String, _>("kind");
     let install_id = row.get::<String, _>("install_id");
     let version_id = row.get::<String, _>("version_id");
     let (manifest, plan, version_dir, driver) =
         load_version_bundle(state, &install_id, &version_id).await?;
-    std::fs::create_dir_all(&version_dir)
-        .map_err(|_| "plugin_install_failed".to_owned())?;
-    let generation = mark_install_starting(state, &install_id).await?;
+    let install = sqlx::query(
+        "SELECT desired_state, observed_state, active_version_id FROM plugin_installs WHERE id = ?",
+    )
+    .bind(&install_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|_| "plugin_install_failed".to_owned())?
+    .ok_or_else(|| "plugin_record_not_found".to_owned())?;
+    let old_desired = install.get::<String, _>("desired_state");
+    let old_version_id = install
+        .try_get::<Option<String>, _>("active_version_id")
+        .ok()
+        .flatten()
+        .filter(|value| !value.trim().is_empty());
+    std::fs::create_dir_all(&version_dir).map_err(|_| "plugin_install_failed".to_owned())?;
     append_plugin_log(
         state,
         &install_id,
-        &format!("Installing plugin version with {driver} driver (generation {generation})"),
+        &format!("Preparing plugin version with {driver} driver"),
     )
     .await
     .ok();
-    let port = match driver.as_str() {
-        "release" | "git" => {
-            prepare_native_artifact(
-                state,
-                &install_id,
-                &manifest,
-                &plan,
-                &version_dir,
-            )
-            .await?;
-            start_native_plugin(
-                state,
-                &install_id,
-                &manifest,
-                &plan,
-                &version_dir,
-                generation,
-            )
-            .await?
+    prepare_version_artifact(state, &install_id, &manifest, &plan, &version_dir, &driver).await?;
+    let install_root = plugin_install_root(state, &install_id);
+    if kind == "upgrade" {
+        snapshot_plugin_data(&install_root, &version_id)?;
+        mark_install_stopping(state, &install_id).await?;
+        if stop_plugin_versions(state, &install_id, false)
+            .await
+            .is_err()
+        {
+            return Err("plugin_cleanup_pending".into());
         }
-        "container" => {
-            start_container_plugin(
-                state,
-                &install_id,
-                &manifest,
-                &plan,
-                &version_dir,
-                generation,
-            )
-            .await?
+    }
+    let generation = mark_install_starting(state, &install_id).await?;
+    let port = match start_loaded_version(
+        state,
+        &install_id,
+        &manifest,
+        &plan,
+        &version_dir,
+        &driver,
+        generation,
+    )
+    .await
+    {
+        Ok(port) => port,
+        Err(error) => {
+            let cleanup_ok = stop_plugin_versions(state, &install_id, false)
+                .await
+                .is_ok();
+            if kind == "upgrade" {
+                let restore_ok = restore_plugin_data(&install_root, &version_id).is_ok();
+                if cleanup_ok && restore_ok {
+                    if old_desired == "running"
+                        && let Some(old_version_id) = old_version_id.as_deref()
+                    {
+                        match reload_and_start_version(state, &install_id, old_version_id).await {
+                            Ok(()) => {
+                                append_plugin_log(
+                                    state,
+                                    &install_id,
+                                    "Previous plugin version restored",
+                                )
+                                .await
+                                .ok();
+                                return Err("plugin_upgrade_failed".into());
+                            }
+                            Err(()) => {
+                                let _ = stop_plugin_versions(state, &install_id, false).await;
+                                return Err("plugin_cleanup_pending".into());
+                            }
+                        }
+                    }
+                    if let Some(old_version_id) = old_version_id.as_deref() {
+                        let _ = sqlx::query(
+                            "UPDATE plugin_installs SET active_version_id = ?, desired_state = ?, observed_state = 'stopped', endpoint_ref = NULL, observed_port = NULL, last_error_code = ?, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(old_version_id)
+                        .bind(if old_desired == "running" { "stopped" } else { old_desired.as_str() })
+                        .bind(&error)
+                        .bind(sqlite_time_now())
+                        .bind(&install_id)
+                        .execute(state.db.pool())
+                        .await;
+                    }
+                    return Err("plugin_upgrade_failed".into());
+                }
+                return Err("plugin_cleanup_pending".into());
+            }
+            if cleanup_ok {
+                return Err(error);
+            }
+            return Err("plugin_cleanup_pending".into());
         }
-        _ => return Err("plugin_artifact_unavailable".into()),
     };
     mark_install_healthy(state, &install_id, Some(&version_id), port).await?;
     append_plugin_log(
@@ -3343,31 +3724,46 @@ async fn run_start_operation(state: &AppState, install_id: &str) -> Result<(), S
         .ok_or_else(|| "plugin_artifact_unavailable".to_owned())?;
     let (manifest, plan, version_dir, driver) =
         load_version_bundle(state, install_id, &version_id).await?;
+    let observed = install.get::<String, _>("observed_state");
+    let observed_port = install
+        .try_get::<Option<i64>, _>("observed_port")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if observed == "healthy"
+        && (1..=u16::MAX as i64).contains(&observed_port)
+        && version_health_ok(state, install_id, &manifest, observed_port as u16).await
+    {
+        return Ok(());
+    }
+    if stop_plugin_versions(state, install_id, false)
+        .await
+        .is_err()
+    {
+        return Err("plugin_cleanup_pending".into());
+    }
     let generation = mark_install_starting(state, install_id).await?;
-    let port = match driver.as_str() {
-        "release" | "git" => {
-            start_native_plugin(
-                state,
-                install_id,
-                &manifest,
-                &plan,
-                &version_dir,
-                generation,
-            )
-            .await?
+    let port = match start_loaded_version(
+        state,
+        install_id,
+        &manifest,
+        &plan,
+        &version_dir,
+        &driver,
+        generation,
+    )
+    .await
+    {
+        Ok(port) => port,
+        Err(error) => {
+            if stop_plugin_versions(state, install_id, false)
+                .await
+                .is_err()
+            {
+                return Err("plugin_cleanup_pending".into());
+            }
+            return Err(error);
         }
-        "container" => {
-            start_container_plugin(
-                state,
-                install_id,
-                &manifest,
-                &plan,
-                &version_dir,
-                generation,
-            )
-            .await?
-        }
-        _ => return Err("plugin_artifact_unavailable".into()),
     };
     mark_install_healthy(state, install_id, None, port).await?;
     Ok(())
@@ -3376,69 +3772,20 @@ async fn run_start_operation(state: &AppState, install_id: &str) -> Result<(), S
 async fn run_stop_operation(
     state: &AppState,
     install_id: &str,
-    purge_data: bool,
+    _purge_data: bool,
 ) -> Result<(), String> {
-    let row = sqlx::query(
-        "SELECT driver, active_version_id FROM plugin_installs WHERE id = ?",
-    )
-    .bind(install_id)
-    .fetch_optional(state.db.pool())
-    .await
-    .map_err(|_| "plugin_install_failed".to_owned())?
-    .ok_or_else(|| "plugin_record_not_found".to_owned())?;
-    let driver = row.get::<String, _>("driver");
-    let version_id = row
-        .try_get::<Option<String>, _>("active_version_id")
-        .ok()
-        .flatten();
-    match driver.as_str() {
-        "container" => {
-            if let Some(version_id) = version_id.as_deref()
-                && let Ok((_, _, version_dir, _)) =
-                    load_version_bundle(state, install_id, version_id).await
-            {
-                let compose = version_dir.join("compose.yaml");
-                if compose.exists() {
-                    ensure_docker_available().await?;
-                    run_command_logged(
-                        state,
-                        install_id,
-                        "docker",
-                        &[
-                            "compose".into(),
-                            "-f".into(),
-                            compose.to_string_lossy().to_string(),
-                            "down".into(),
-                            "--remove-orphans".into(),
-                        ],
-                        Some(&version_dir),
-                        Duration::from_secs(180),
-                    )
-                    .await?;
-                }
-            }
-        }
-        _ => {
-            if let Some(mut process) = running_processes().lock().await.remove(install_id) {
-                let _ = process.child.kill().await;
-                let _ = process.child.wait().await;
-            }
-        }
+    mark_install_stopping(state, install_id).await?;
+    if stop_plugin_versions(state, install_id, false)
+        .await
+        .is_err()
+    {
+        return Err("plugin_cleanup_pending".into());
     }
-    if purge_data {
-        let data_dir = plugin_root(state)
-            .join("installs")
-            .join(install_id)
-            .join("data");
-        if data_dir.exists() {
-            std::fs::remove_dir_all(&data_dir)
-                .map_err(|_| "plugin_install_failed".to_owned())?;
-        }
-    }
-    let _ = sqlx::query("DELETE FROM plugin_gateway_keys WHERE install_id = ?")
+    sqlx::query("DELETE FROM plugin_gateway_keys WHERE install_id = ?")
         .bind(install_id)
         .execute(state.db.pool())
-        .await;
+        .await
+        .map_err(|_| "plugin_install_failed".to_owned())?;
     sqlx::query(
         "UPDATE plugin_installs SET desired_state = 'stopped', observed_state = 'stopped', endpoint_ref = NULL, observed_port = NULL, last_error_code = NULL, updated_at = ? WHERE id = ?",
     )
@@ -3448,6 +3795,378 @@ async fn run_stop_operation(
     .await
     .map_err(|_| "plugin_install_failed".to_owned())?;
     Ok(())
+}
+
+async fn run_uninstall_operation(
+    state: &AppState,
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<(), String> {
+    let install_id = row.get::<String, _>("install_id");
+    let purge = row.get::<i64, _>("purge_data") != 0;
+    mark_install_stopping(state, &install_id).await?;
+    if stop_plugin_versions(state, &install_id, true)
+        .await
+        .is_err()
+    {
+        return Err("plugin_cleanup_pending".into());
+    }
+    sqlx::query("DELETE FROM plugin_gateway_keys WHERE install_id = ?")
+        .bind(&install_id)
+        .execute(state.db.pool())
+        .await
+        .map_err(|_| "plugin_install_failed".to_owned())?;
+    if purge {
+        let root = plugin_install_root(state, &install_id);
+        if root.exists() {
+            std::fs::remove_dir_all(&root).map_err(|_| "plugin_cleanup_pending".to_owned())?;
+        }
+    }
+    sqlx::query(
+        "UPDATE plugin_installs SET desired_state = 'removed', observed_state = 'removed', active_version_id = NULL, endpoint_ref = NULL, observed_port = NULL, last_error_code = NULL, updated_at = ? WHERE id = ?",
+    )
+    .bind(sqlite_time_now())
+    .bind(&install_id)
+    .execute(state.db.pool())
+    .await
+    .map_err(|_| "plugin_install_failed".to_owned())?;
+    Ok(())
+}
+
+async fn prepare_version_artifact(
+    state: &AppState,
+    install_id: &str,
+    manifest: &Value,
+    plan: &Value,
+    version_dir: &PathBuf,
+    driver: &str,
+) -> Result<(), String> {
+    match driver {
+        "release" | "git" => {
+            prepare_native_artifact(state, install_id, manifest, plan, version_dir).await
+        }
+        "container" => ensure_docker_available().await,
+        _ => Err("plugin_artifact_unavailable".into()),
+    }
+}
+
+async fn start_loaded_version(
+    state: &AppState,
+    install_id: &str,
+    manifest: &Value,
+    plan: &Value,
+    version_dir: &PathBuf,
+    driver: &str,
+    generation: i64,
+) -> Result<u16, String> {
+    match driver {
+        "release" | "git" => {
+            start_native_plugin(state, install_id, manifest, plan, version_dir, generation).await
+        }
+        "container" => {
+            start_container_plugin(state, install_id, manifest, plan, version_dir, generation).await
+        }
+        _ => Err("plugin_artifact_unavailable".into()),
+    }
+}
+
+async fn reload_and_start_version(
+    state: &AppState,
+    install_id: &str,
+    version_id: &str,
+) -> Result<(), ()> {
+    let (manifest, plan, version_dir, driver) = load_version_bundle(state, install_id, version_id)
+        .await
+        .map_err(|_| ())?;
+    let generation = mark_install_starting(state, install_id)
+        .await
+        .map_err(|_| ())?;
+    let port = start_loaded_version(
+        state,
+        install_id,
+        &manifest,
+        &plan,
+        &version_dir,
+        &driver,
+        generation,
+    )
+    .await
+    .map_err(|_| ())?;
+    mark_install_healthy(state, install_id, Some(version_id), port)
+        .await
+        .map_err(|_| ())
+}
+
+async fn stop_plugin_versions(
+    state: &AppState,
+    install_id: &str,
+    remove_versions: bool,
+) -> Result<(), String> {
+    stop_native_process(state, install_id).await?;
+    let versions = sqlx::query(
+        "SELECT id, driver, storage_key FROM plugin_versions WHERE install_id = ? ORDER BY created_at DESC",
+    )
+    .bind(install_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|_| "plugin_cleanup_pending".to_owned())?;
+    for version in &versions {
+        if version.get::<String, _>("driver") != "container" {
+            continue;
+        }
+        let version_dir = PathBuf::from(version.get::<String, _>("storage_key"));
+        let compose = version_dir.join("compose.yaml");
+        if !compose.exists() {
+            continue;
+        }
+        ensure_docker_available().await?;
+        run_command_logged(
+            state,
+            install_id,
+            "docker",
+            &[
+                "compose".into(),
+                "-f".into(),
+                compose.to_string_lossy().to_string(),
+                "down".into(),
+                "--remove-orphans".into(),
+            ],
+            Some(&version_dir),
+            Duration::from_secs(180),
+        )
+        .await?;
+    }
+    if remove_versions {
+        for version in &versions {
+            let version_dir = PathBuf::from(version.get::<String, _>("storage_key"));
+            if version_dir.as_os_str().is_empty() || !version_dir.exists() {
+                continue;
+            }
+            std::fs::remove_dir_all(&version_dir)
+                .map_err(|_| "plugin_cleanup_pending".to_owned())?;
+        }
+    }
+    Ok(())
+}
+
+async fn version_health_ok(
+    state: &AppState,
+    install_id: &str,
+    manifest: &Value,
+    port: u16,
+) -> bool {
+    let health_path = manifest
+        .pointer("/web/healthPath")
+        .and_then(Value::as_str)
+        .unwrap_or("/");
+    let ready_header = manifest
+        .pointer("/web/readyHeaderCheck")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ready_token = if ready_header {
+        state
+            .plugin_runtime
+            .processes
+            .lock()
+            .await
+            .get(install_id)
+            .and_then(|process| process.ready_token.clone())
+    } else {
+        None
+    };
+    health_check_url(
+        &format!("http://127.0.0.1:{port}{health_path}"),
+        ready_header,
+        ready_token.as_deref(),
+    )
+    .await
+}
+
+async fn mark_install_stopping(state: &AppState, install_id: &str) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE plugin_installs SET observed_state = 'stopping', endpoint_ref = NULL, observed_port = NULL, last_error_code = NULL, updated_at = ? WHERE id = ?",
+    )
+    .bind(sqlite_time_now())
+    .bind(install_id)
+    .execute(state.db.pool())
+    .await
+    .map_err(|_| "plugin_install_failed".to_owned())?;
+    Ok(())
+}
+
+async fn reconcile_plugin_runtime(state: &AppState, start: bool) {
+    let interrupted = sqlx::query(
+        "SELECT id, install_id, kind, version_id FROM plugin_operations WHERE status = 'running'",
+    )
+    .fetch_all(state.db.pool())
+    .await
+    .unwrap_or_default();
+    for operation in &interrupted {
+        let _ = sqlx::query(
+            "UPDATE plugin_operations SET status = 'failed', checkpoint = 'failed', error_code = 'plugin_operation_interrupted', lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(sqlite_time_now())
+        .bind(operation.get::<String, _>("id"))
+        .execute(state.db.pool())
+        .await;
+    }
+    let installs = sqlx::query(
+        "SELECT id, desired_state, observed_state, active_version_id FROM plugin_installs \
+         WHERE observed_state NOT IN ('stopped', 'removed') OR desired_state = 'running'",
+    )
+    .fetch_all(state.db.pool())
+    .await
+    .unwrap_or_default();
+    for install in installs {
+        let install_id = install.get::<String, _>("id");
+        let desired = install.get::<String, _>("desired_state");
+        let observed = install.get::<String, _>("observed_state");
+        let mut active_version = install
+            .try_get::<Option<String>, _>("active_version_id")
+            .ok()
+            .flatten()
+            .filter(|value| !value.trim().is_empty());
+        let interrupted_upgrade = interrupted.iter().find(|operation| {
+            operation.get::<String, _>("install_id") == install_id
+                && operation.get::<String, _>("kind") == "upgrade"
+        });
+        let interrupted_install = interrupted.iter().find(|operation| {
+            operation.get::<String, _>("install_id") == install_id
+                && operation.get::<String, _>("kind") == "install"
+        });
+        if active_version.is_none()
+            && let Some(operation) = interrupted_install
+        {
+            let version_id = operation.get::<String, _>("version_id");
+            if !version_id.trim().is_empty() {
+                active_version = Some(version_id);
+            }
+        }
+        if stop_plugin_versions(state, &install_id, false)
+            .await
+            .is_err()
+        {
+            let _ = sqlx::query(
+                "UPDATE plugin_installs SET observed_state = 'cleanup_pending', endpoint_ref = NULL, observed_port = NULL, last_error_code = 'plugin_cleanup_pending', updated_at = ? WHERE id = ?",
+            )
+            .bind(sqlite_time_now())
+            .bind(&install_id)
+            .execute(state.db.pool())
+            .await;
+            continue;
+        }
+        let mut restore_version = interrupted_upgrade
+            .map(|operation| operation.get::<String, _>("version_id"))
+            .filter(|value| !value.trim().is_empty());
+        if restore_version.is_none() && observed == "cleanup_pending" {
+            restore_version = sqlx::query_scalar::<_, String>(
+                "SELECT version_id FROM plugin_operations WHERE install_id = ? AND status = 'failed' AND kind = 'upgrade' AND version_id <> '' ORDER BY updated_at DESC, id DESC LIMIT 1",
+            )
+            .bind(&install_id)
+            .fetch_optional(state.db.pool())
+            .await
+            .ok()
+            .flatten();
+        }
+        if let Some(version_id) = restore_version
+            && restore_plugin_data(&plugin_install_root(state, &install_id), &version_id).is_err()
+        {
+            let _ = sqlx::query(
+                "UPDATE plugin_installs SET observed_state = 'cleanup_pending', endpoint_ref = NULL, observed_port = NULL, last_error_code = 'plugin_cleanup_pending', updated_at = ? WHERE id = ?",
+            )
+            .bind(sqlite_time_now())
+            .bind(&install_id)
+            .execute(state.db.pool())
+            .await;
+            continue;
+        }
+        let _ = sqlx::query(
+            "UPDATE plugin_installs SET observed_state = 'stopped', active_version_id = ?, endpoint_ref = NULL, observed_port = NULL, last_error_code = NULL, updated_at = ? WHERE id = ? AND observed_state <> 'removed'",
+        )
+        .bind(active_version.as_deref())
+        .bind(sqlite_time_now())
+        .bind(&install_id)
+        .execute(state.db.pool())
+        .await;
+        if start
+            && desired == "running"
+            && let Some(version_id) = active_version.as_deref()
+        {
+            if load_version_bundle(state, &install_id, version_id)
+                .await
+                .is_err()
+            {
+                let _ = sqlx::query(
+                    "UPDATE plugin_installs SET observed_state = 'stopped', last_error_code = 'plugin_recovery_unavailable', updated_at = ? WHERE id = ?",
+                )
+                .bind(sqlite_time_now())
+                .bind(&install_id)
+                .execute(state.db.pool())
+                .await;
+                continue;
+            }
+            if reload_and_start_version(state, &install_id, version_id)
+                .await
+                .is_err()
+            {
+                let cleanup_ok = stop_plugin_versions(state, &install_id, false)
+                    .await
+                    .is_ok();
+                let _ = sqlx::query(
+                    "UPDATE plugin_installs SET observed_state = ?, endpoint_ref = NULL, observed_port = NULL, last_error_code = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(if cleanup_ok {
+                    "failed"
+                } else {
+                    "cleanup_pending"
+                })
+                .bind(if cleanup_ok {
+                    "plugin_recovery_failed"
+                } else {
+                    "plugin_cleanup_pending"
+                })
+                .bind(sqlite_time_now())
+                .bind(&install_id)
+                .execute(state.db.pool())
+                .await;
+            }
+        }
+    }
+}
+
+async fn observe_plugin_runtime(state: &AppState) {
+    let installs = sqlx::query(
+        "SELECT id, active_version_id, observed_port FROM plugin_installs WHERE observed_state = 'healthy' AND active_version_id IS NOT NULL",
+    )
+    .fetch_all(state.db.pool())
+    .await
+    .unwrap_or_default();
+    for install in installs {
+        let install_id = install.get::<String, _>("id");
+        let version_id = install.get::<String, _>("active_version_id");
+        let port = install
+            .try_get::<Option<i64>, _>("observed_port")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let healthy = if !(1..=u16::MAX as i64).contains(&port) {
+            false
+        } else if let Ok((manifest, _, _, _)) =
+            load_version_bundle(state, &install_id, &version_id).await
+        {
+            version_health_ok(state, &install_id, &manifest, port as u16).await
+        } else {
+            false
+        };
+        if !healthy {
+            let _ = sqlx::query(
+                "UPDATE plugin_installs SET observed_state = 'degraded', endpoint_ref = NULL, observed_port = NULL, last_error_code = 'plugin_runtime_unhealthy', updated_at = ? WHERE id = ? AND observed_state = 'healthy'",
+            )
+            .bind(sqlite_time_now())
+            .bind(&install_id)
+            .execute(state.db.pool())
+            .await;
+        }
+    }
 }
 
 async fn read_log_entries(
@@ -3541,9 +4260,7 @@ async fn read_logs(
                 Ok(entries) => {
                     for entry in entries {
                         cursor = entry["id"].as_i64().unwrap_or(cursor);
-                        let frame = format!(
-                            "id: {cursor}\nevent: log\ndata: {entry}\n\n"
-                        );
+                        let frame = format!("id: {cursor}\nevent: log\ndata: {entry}\n\n");
                         if tx.send(Ok(frame)).await.is_err() {
                             return;
                         }
@@ -3646,10 +4363,7 @@ async fn start_container_plugin(
         .get("containerPort")
         .and_then(Value::as_u64)
         .unwrap_or(80) as u16;
-    let origin = format!(
-        "http://host.docker.internal:{}",
-        state.config.server.port
-    );
+    let origin = format!("http://host.docker.internal:{}", state.config.server.port);
     let gateway_env = prepare_gateway_env(
         state,
         install_id,
@@ -3756,10 +4470,7 @@ async fn start_container_plugin(
             );
         }
         if let Some(depends_on) = service.get("depends_on").and_then(Value::as_object) {
-            compose_service.insert(
-                "depends_on".into(),
-                Value::Object(depends_on.clone()),
-            );
+            compose_service.insert("depends_on".into(), Value::Object(depends_on.clone()));
         }
         if let Some(resources) = service.get("resources") {
             if let Some(memory) = resources.get("memoryMiB").and_then(Value::as_u64) {
@@ -3808,19 +4519,30 @@ async fn start_container_plugin(
                     "interval".into(),
                     json!(format!(
                         "{}s",
-                        healthcheck.get("intervalSeconds").and_then(Value::as_u64).unwrap_or(5)
+                        healthcheck
+                            .get("intervalSeconds")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(5)
                     )),
                 );
                 check.insert(
                     "timeout".into(),
                     json!(format!(
                         "{}s",
-                        healthcheck.get("timeoutSeconds").and_then(Value::as_u64).unwrap_or(3)
+                        healthcheck
+                            .get("timeoutSeconds")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(3)
                     )),
                 );
                 check.insert(
                     "retries".into(),
-                    json!(healthcheck.get("retries").and_then(Value::as_u64).unwrap_or(5)),
+                    json!(
+                        healthcheck
+                            .get("retries")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(5)
+                    ),
                 );
                 if let Some(start_period) = healthcheck
                     .get("startPeriodSeconds")
@@ -3838,8 +4560,7 @@ async fn start_container_plugin(
         "services": Value::Object(compose_services),
     });
     let compose_path = version_dir.join("compose.yaml");
-    let raw = serde_yaml::to_string(&compose)
-        .map_err(|_| "plugin_install_failed".to_owned())?;
+    let raw = serde_yaml::to_string(&compose).map_err(|_| "plugin_install_failed".to_owned())?;
     std::fs::write(&compose_path, raw).map_err(|_| "plugin_install_failed".to_owned())?;
     run_command_logged(
         state,
@@ -3857,9 +4578,7 @@ async fn start_container_plugin(
         Duration::from_secs(300),
     )
     .await?;
-    if let Err(code) =
-        wait_for_health(state, install_id, web_port, manifest, None).await
-    {
+    if let Err(code) = wait_for_health(state, install_id, web_port, manifest, None).await {
         let _ = run_command_logged(
             state,
             install_id,
@@ -3909,7 +4628,9 @@ fn origin_header_matches(headers: &HeaderMap, expected: &str) -> bool {
     let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) else {
         return true;
     };
-    origin.trim_end_matches('/').eq_ignore_ascii_case(expected.trim_end_matches('/'))
+    origin
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(expected.trim_end_matches('/'))
 }
 
 async fn embed_session(
@@ -3926,7 +4647,9 @@ async fn embed_session(
         .ok()
         .flatten();
     if port.is_none() || (state_name != "healthy" && state_name != "starting") {
-        return Err(ApiError::ServiceUnavailable("plugin_web_unavailable".into()));
+        return Err(ApiError::ServiceUnavailable(
+            "plugin_web_unavailable".into(),
+        ));
     }
     let expected_origin = request_origin(&state, &headers);
     if !origin_header_matches(&headers, &expected_origin) {
@@ -3937,12 +4660,7 @@ async fn embed_session(
     let ticket = opaque_token();
     let ticket_hash = sha256_hex(ticket.as_bytes());
     let now_unix = chrono::Utc::now().timestamp();
-    let mut transaction = state
-        .db
-        .pool()
-        .begin()
-        .await
-        .map_err(DatabaseError::from)?;
+    let mut transaction = state.db.pool().begin().await.map_err(DatabaseError::from)?;
     sqlx::query("DELETE FROM plugin_embed_sessions WHERE expires_at <= ?")
         .bind(now_unix)
         .execute(&mut *transaction)
@@ -3968,7 +4686,9 @@ async fn embed_session(
     .await
     .map_err(DatabaseError::from)?;
     if active_sessions + active_tickets >= 2048 {
-        return Err(ApiError::ServiceUnavailable("plugin_web_unavailable".into()));
+        return Err(ApiError::ServiceUnavailable(
+            "plugin_web_unavailable".into(),
+        ));
     }
     sqlx::query(
         "INSERT INTO plugin_embed_tickets (ticket_hash, install_id, generation, expires_at) VALUES (?, ?, ?, ?)",
@@ -4052,9 +4772,8 @@ async fn exchange_embed_ticket(
     let cookie_name = embed_cookie_name(&grant_install_id);
     let path = format!("/api/plugins/proxy/{}", grant_install_id);
     let secure = request_origin(&state, &headers).starts_with("https://");
-    let mut cookie = format!(
-        "{cookie_name}={session_token}; Path={path}; Max-Age=7200; HttpOnly; SameSite=Lax"
-    );
+    let mut cookie =
+        format!("{cookie_name}={session_token}; Path={path}; Max-Age=7200; HttpOnly; SameSite=Lax");
     if secure {
         cookie.push_str("; Secure");
     }
@@ -4152,7 +4871,10 @@ fn filter_forward_cookies(headers: &HeaderMap) -> Option<String> {
 }
 
 fn rewrite_set_cookie(raw: &str, prefix: &str) -> Option<String> {
-    let mut parts = raw.split(';').map(str::trim).filter(|part| !part.is_empty());
+    let mut parts = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty());
     let name_value = parts.next()?.to_owned();
     let mut output = vec![name_value];
     let mut has_path = false;
@@ -4161,12 +4883,22 @@ fn rewrite_set_cookie(raw: &str, prefix: &str) -> Option<String> {
         if lower.starts_with("domain=") {
             continue;
         }
-        if let Some(path) = part.strip_prefix("Path=").or_else(|| part.strip_prefix("path=")) {
+        if let Some(path) = part
+            .strip_prefix("Path=")
+            .or_else(|| part.strip_prefix("path="))
+        {
             has_path = true;
             if path == "/" || path.is_empty() {
                 output.push(format!("Path={prefix}"));
             } else {
-                output.push(format!("Path={prefix}{}", if path.starts_with('/') { path.to_owned() } else { format!("/{path}") }));
+                output.push(format!(
+                    "Path={prefix}{}",
+                    if path.starts_with('/') {
+                        path.to_owned()
+                    } else {
+                        format!("/{path}")
+                    }
+                ));
             }
         } else {
             output.push(part.to_owned());
@@ -4218,7 +4950,9 @@ async fn proxy_inner(
         .flatten()
         .ok_or_else(|| ApiError::ServiceUnavailable("plugin_web_unavailable".into()))?;
     if observed != "healthy" && observed != "starting" {
-        return Err(ApiError::ServiceUnavailable("plugin_web_unavailable".into()));
+        return Err(ApiError::ServiceUnavailable(
+            "plugin_web_unavailable".into(),
+        ));
     }
     proxy_authorized(
         &state,
@@ -4259,8 +4993,17 @@ async fn proxy_inner(
         builder = builder.header("cookie", cookie);
     }
     builder = builder
-        .header("x-forwarded-host", headers.get("host").and_then(|value| value.to_str().ok()).unwrap_or_default())
-        .header("x-forwarded-prefix", format!("/api/plugins/proxy/{install_id}"));
+        .header(
+            "x-forwarded-host",
+            headers
+                .get("host")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default(),
+        )
+        .header(
+            "x-forwarded-prefix",
+            format!("/api/plugins/proxy/{install_id}"),
+        );
     let response = builder
         .body(body)
         .send()
@@ -4620,9 +5363,7 @@ async fn patch_llm(
         .try_get::<Option<String>, _>("active_version_id")
         .ok()
         .flatten()
-        .ok_or_else(|| {
-            ApiError::UnprocessableEntity("plugin_llm_binding_invalid".into())
-        })?;
+        .ok_or_else(|| ApiError::UnprocessableEntity("plugin_llm_binding_invalid".into()))?;
     let (manifest, _, _, _) = load_version_bundle(&state, &install_id, &version_id)
         .await
         .map_err(|_| ApiError::UnprocessableEntity("plugin_llm_binding_invalid".into()))?;
@@ -4827,7 +5568,10 @@ mod tests {
             rendered["providers"]["zg-endpoint"]["baseUrl"],
             "http://127.0.0.1:8080/api/plugins/gateway/demo/v1"
         );
-        assert_eq!(rendered["providers"]["zg-endpoint"]["apiKey"], "gateway-secret");
+        assert_eq!(
+            rendered["providers"]["zg-endpoint"]["apiKey"],
+            "gateway-secret"
+        );
         assert_eq!(
             rendered["providers"]["zg-endpoint"]["models"][0]["input"],
             json!(["text", "image"])
@@ -4848,8 +5592,8 @@ mod tests {
             apply_config_template(&env_template, &env_values, &version_dir, &data_dir),
             Ok(true)
         );
-        let env = std::fs::read_to_string(version_dir.join(".csai-model/.env"))
-            .expect("rendered env");
+        let env =
+            std::fs::read_to_string(version_dir.join(".csai-model/.env")).expect("rendered env");
         assert!(env.contains("PLUGIN_MODE=gateway"));
         assert!(env.contains("API_KEY=abc123"));
 
@@ -4858,16 +5602,59 @@ mod tests {
             "targetDir": "version",
             "format": "json"
         });
-        assert!(apply_config_template(
-            &traversal,
-            &BTreeMap::new(),
-            &version_dir,
-            &data_dir
-        )
-        .is_err());
+        assert!(
+            apply_config_template(&traversal, &BTreeMap::new(), &version_dir, &data_dir).is_err()
+        );
+    }
+
+    #[test]
+    fn plugin_logs_redact_bearer_json_and_dsn_credentials() {
+        let sanitized = sanitize_plugin_log(
+            "Authorization: Bearer fixture-secret {\"password\":\"fixture-secret\"} postgres://user:fixture-secret@db/app\u{0007}",
+        );
+        assert!(!sanitized.contains("fixture-secret"));
+        assert!(sanitized.contains("Authorization: Bearer [redacted]"));
+        assert!(sanitized.contains("\"password\":\"[redacted]\""));
+        assert!(sanitized.contains("postgres://[redacted]@"));
+        assert!(!sanitized.contains('\u{0007}'));
+    }
+
+    #[test]
+    fn plugin_data_snapshot_round_trip_restores_deleted_and_changed_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let install_root = temp.path().join("install");
+        let data = install_root.join("data");
+        std::fs::create_dir_all(data.join("nested")).expect("data dir");
+        std::fs::write(data.join("state.txt"), "before").expect("state");
+        std::fs::write(data.join("nested/removed.txt"), "keep").expect("nested");
+        snapshot_plugin_data(&install_root, "v2").expect("snapshot");
+        std::fs::write(data.join("state.txt"), "after").expect("change");
+        std::fs::remove_file(data.join("nested/removed.txt")).expect("delete");
+        restore_plugin_data(&install_root, "v2").expect("restore");
+        assert_eq!(
+            std::fs::read_to_string(data.join("state.txt")).expect("state"),
+            "before"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("nested/removed.txt")).expect("restored"),
+            "keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_data_snapshot_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let install_root = temp.path().join("install");
+        let data = install_root.join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        std::fs::write(temp.path().join("outside"), "secret").expect("outside");
+        symlink(temp.path().join("outside"), data.join("link")).expect("symlink");
+        assert_eq!(
+            snapshot_plugin_data(&install_root, "v1"),
+            Err("plugin_snapshot_unsupported_entry".into())
+        );
     }
 }
-
-
-
-

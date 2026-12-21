@@ -11,19 +11,19 @@ import { useDebounced, useResource } from '../../components/hooks';
 import {
     ErrorBanner, PageHeader, SectionCard, confirmAction, toastError, toastSuccess, toastWarning
 } from '../../components/ui';
-import SavedViews from './components/SavedViews';
-import AssetFilterBar, { additionalFilters, emptyAssetFilters } from './components/AssetFilterBar';
-import AssetTable from './components/AssetTable';
-import AssetDetailDrawer from './components/AssetDetailDrawer';
-import AssetEditorModal from './components/AssetEditorModal';
-import AssetImportModal from './components/AssetImportModal';
-import AssetMergeModal from './components/AssetMergeModal';
-import AssetProjectModal from './components/AssetProjectModal';
-import AssetBulkEditModal from './components/AssetBulkEditModal';
-import { useAssetProjects } from './components/useAssetProjects';
-import { applyScanStateParam } from './components/assetConstants';
+import SavedViews from '../../components/assets/SavedViews';
+import AssetFilterBar, { additionalFilters, emptyAssetFilters } from '../../components/assets/AssetFilterBar';
+import AssetTable from '../../components/assets/AssetTable';
+import AssetDetailDrawer from '../../components/assets/AssetDetailDrawer';
+import AssetEditorModal from '../../components/assets/AssetEditorModal';
+import AssetImportModal from '../../components/assets/AssetImportModal';
+import AssetMergeModal from '../../components/assets/AssetMergeModal';
+import AssetProjectModal from '../../components/assets/AssetProjectModal';
+import AssetBulkEditModal from '../../components/assets/AssetBulkEditModal';
+import { useAssetProjects } from '../../components/assets/useAssetProjects';
+import { applyScanStateParam } from '../../components/assets/assetConstants';
 import { writeWorkbook } from '../../lib/table-files';
-import { assetExportRows, assetsToCsv, downloadTextFile } from './components/assetCsv';
+import { assetExportRows, assetsToCsv, downloadTextFile } from '../../components/assets/assetCsv';
 import './page.css';
 
 const { Text } = Typography;
@@ -162,7 +162,9 @@ function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams
 
     const changeScope = value => {
         if (value === scope) return;
-        const next = new URLSearchParams();
+        const next = new URLSearchParams(searchParams);
+        next.delete('project_id');
+        next.delete('scope');
         if (value?.startsWith('project:')) next.set('project_id', value.slice('project:'.length));
         else if (value) next.set('scope', value);
         setSearchParams(next);
@@ -328,7 +330,7 @@ function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams
         }
         const qs = new URLSearchParams({ create: '1' });
         if (selectedProjectId) qs.set('project_id', selectedProjectId);
-        navigate(`/asm-scan?${qs}`);
+        navigate(`/assets?tab=asm&${qs}`);
     };
 
     if (!canRead) {
@@ -371,8 +373,12 @@ function AssetLibraryWorkspace({ projectId, scope, projectResource, searchParams
                 <SavedViews filters={filters} scope={scope} onApply={view => {
                     const nextFilters = { ...emptyAssetFilters(), ...view.filters };
                     if (view.scope === scope) { changeFilters(nextFilters); return; }
-                    const params = view.scope.startsWith('project:') ? { project_id: view.scope.slice(8) } : { scope: view.scope };
-                    setSearchParams(params, { state: { assetFilters: nextFilters } });
+                    const next = new URLSearchParams(searchParams);
+                    next.delete('project_id');
+                    next.delete('scope');
+                    if (view.scope.startsWith('project:')) next.set('project_id', view.scope.slice(8));
+                    else next.set('scope', view.scope);
+                    setSearchParams(next, { state: { assetFilters: nextFilters } });
                 }} />
             }>
                 <AssetFilterBar

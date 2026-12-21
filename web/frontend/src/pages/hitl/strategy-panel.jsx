@@ -17,7 +17,6 @@ const { Text } = Typography;
 export default function StrategyPanel({ canWrite, initialConversationId = '', refreshKey = 0 }) {
     const t = useT();
     const config = useResource(() => api.get('/hitl/default-config'), [refreshKey]);
-    const reviewerRes = useResource(() => api.get('/hitl/default-reviewer'), [refreshKey]);
     const strategy = useResource(() => api.get('/hitl/audit-strategy'), [refreshKey]);
 
     const [mode, setMode] = useState('off');
@@ -42,9 +41,9 @@ export default function StrategyPanel({ canWrite, initialConversationId = '', re
     }, [config.data]);
 
     useEffect(() => {
-        const source = reviewerRes.data?.defaultReviewer ?? config.data?.defaultReviewer;
+        const source = config.data?.defaultReviewer;
         if (source) setReviewer(source === 'audit_agent' ? 'audit_agent' : 'human');
-    }, [config.data, reviewerRes.data]);
+    }, [config.data]);
 
     useEffect(() => {
         if (!strategy.data) return;
@@ -84,16 +83,18 @@ export default function StrategyPanel({ canWrite, initialConversationId = '', re
     const saveReviewer = useCallback(async () => {
         setSavingReviewer(true);
         try {
-            await api.put('/hitl/default-reviewer', { reviewer });
+            const payload = await api.put('/hitl/default-reviewer', { reviewer });
             toastSuccess(t('hitl.pageReviewerSaved', null, '默认审批方已保存'));
-            reviewerRes.reload({ silent: true });
+            if (payload?.defaultReviewer) {
+                setReviewer(payload.defaultReviewer === 'audit_agent' ? 'audit_agent' : 'human');
+            }
             config.reload({ silent: true });
         } catch (error) {
             toastError(error, t('hitl.review.reviewerError'));
         } finally {
             setSavingReviewer(false);
         }
-    }, [config.reload, reviewer, reviewerRes.reload, t]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [config.reload, reviewer, t]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const saveStrategy = useCallback(async () => {
         setSavingStrategy(true);

@@ -20,20 +20,7 @@ export function transportOf(config) {
     return String(config.type || config.transport || (config.command ? 'stdio' : 'http')).toLowerCase();
 }
 
-export function toolKeyOf(tool) {
-    if (!tool) return '';
-    if (tool.is_external && tool.external_mcp) return `${tool.external_mcp}::${tool.name}`;
-    return tool.name || '';
-}
-
 export function sourceLabel(tool, t) {
     if (!tool) return '—';
     return tool.is_external ? t('mcp.originExternal', { name: tool.external_mcp || t('mcp.originUnknown') }) : t('mcp.originInternal');
-}
-
-export function parseToolListInput(text) {
-    return String(text || '')
-        .split(/[\n,;]/)
-        .map(item => item.trim())
-        .filter(Boolean);
 }

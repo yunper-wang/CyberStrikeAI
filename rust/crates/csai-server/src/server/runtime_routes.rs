@@ -1,0 +1,866 @@
+use super::*;
+
+pub(super) async fn runtime_run_status(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(run_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let Some(entry) = state.runtime.run(&run_id) else {
+        let record = state
+            .db
+            .get_agent_run(&run_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+        ensure_conversation_access(&state, &authenticated.0, &record.conversation_id).await?;
+        let events = state.db.list_agent_run_events(&run_id).await?;
+        return Ok(Json(persisted_run_response(&record, events)));
+    };
+    ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
+    let events = entry.history();
+    let mut response = json!({
+        "runId": run_id,
+        "conversationId": entry.conversation_id(),
+        "status": "running",
+        "events": events,
+    });
+    if let Some(completion) = entry.completion() {
+        match completion {
+            RunCompletion::Completed(completed) => {
+                response["status"] = json!("completed");
+                response["response"] = json!(&*completed);
+            }
+            RunCompletion::Failed(error) => {
+                response["status"] = json!("failed");
+                response["error"] = json!(error);
+            }
+            RunCompletion::TimedOut => {
+                response["status"] = json!("timeout");
+            }
+        }
+    }
+    Ok(Json(response))
+}
+
+pub(super) fn persisted_run_response(record: &AgentRunRecord, events: Vec<Value>) -> Value {
+    let mut response = json!({
+        "runId": record.run_id,
+        "conversationId": record.conversation_id,
+        "status": record.status,
+        "events": events,
+    });
+    match record.status.as_str() {
+        "completed" | "cancelled" => {
+            if let Some(completed) = record.result.get("response") {
+                response["response"] = completed.clone();
+            }
+        }
+        "failed" | "timeout" | "interrupted" => {
+            let error = record
+                .result
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("run did not complete");
+            response["error"] = json!(error);
+        }
+        _ => {}
+    }
+    response
+}
+
+pub(super) fn persisted_terminal_event(record: &AgentRunRecord) -> Value {
+    match record.status.as_str() {
+        "completed" | "cancelled" => json!({
+            "type": "completed",
+            "run_id": record.run_id,
+            "response": record.result.get("response").cloned().unwrap_or(Value::Null),
+        }),
+        "timeout" => json!({
+            "type": "timed_out",
+            "run_id": record.run_id,
+        }),
+        "failed" | "interrupted" => json!({
+            "type": "failed",
+            "run_id": record.run_id,
+            "error": record
+                .result
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("run did not complete"),
+        }),
+        _ => json!({
+            "type": "failed",
+            "run_id": record.run_id,
+            "error": "run is not active in this server",
+        }),
+    }
+}
+
+pub(super) async fn set_conversation_pinned(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<SetPinnedRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:write")?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    if !state.db.set_pinned(&id, payload.pinned).await? {
+        return Err(ApiError::NotFound("conversation not found".into()));
+    }
+    Ok(Json(json!({ "message": "更新成功" })))
+}
+
+pub(super) async fn set_conversation_project(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<SetProjectRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:write")?;
+    ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    let project_id = payload.project_id.trim();
+    ensure_project_access(&state, &authenticated.0, project_id).await?;
+    if !state.db.set_project(&id, project_id).await? {
+        return Err(ApiError::NotFound("conversation not found".into()));
+    }
+    Ok(Json(json!({ "success": true, "projectId": project_id })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RuntimeEvidenceQuery {
+    mission_id: Option<String>,
+    run_id: Option<String>,
+    conversation_id: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct RuntimeMissionQuery {
+    limit: Option<usize>,
+}
+
+pub(super) async fn runtime_missions(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<RuntimeMissionQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    let missions = state
+        .runtime
+        .list_missions(&authenticated.0.user.id, query.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(json!({
+        "count": missions.len(),
+        "missions": missions,
+    })))
+}
+
+pub(super) async fn runtime_mission_run(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(payload): Json<MissionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    let result = state
+        .runtime
+        .run_mission(&authenticated.0.user.id, payload)
+        .await?;
+    Ok(Json(json!({ "mission": result })))
+}
+
+pub(super) async fn runtime_mission_status(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(mission_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    let checkpoint = state
+        .runtime
+        .mission_status(&authenticated.0.user.id, &mission_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("mission not found".into()))?;
+    Ok(Json(json!({ "mission": checkpoint })))
+}
+
+pub(super) async fn runtime_evidence_list(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Query(query): Query<RuntimeEvidenceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let mission_id = query
+        .mission_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let run_id = query
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let conversation_id = query
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if mission_id.is_some() && (run_id.is_some() || conversation_id.is_some()) {
+        return Err(ApiError::BadRequest(
+            "missionId cannot be combined with runId or conversationId".into(),
+        ));
+    }
+    if let Some(mission_id) = mission_id {
+        let evidence = state
+            .runtime
+            .evidence_for_mission(
+                &authenticated.0.user.id,
+                mission_id,
+                query.limit.unwrap_or(100),
+            )
+            .await?
+            .ok_or_else(|| ApiError::NotFound("mission not found".into()))?;
+        return Ok(Json(json!({
+            "missionId": mission_id,
+            "count": evidence.len(),
+            "evidence": evidence,
+        })));
+    }
+    if run_id.is_none() && conversation_id.is_none() {
+        return Err(ApiError::BadRequest(
+            "missionId, runId, or conversationId is required".into(),
+        ));
+    }
+    let access_conversation_id = if let Some(conversation_id) = conversation_id {
+        conversation_id.to_owned()
+    } else if let Some(run_id) = run_id {
+        let record = state
+            .db
+            .get_agent_run(run_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+        record.conversation_id
+    } else {
+        unreachable!("validated above");
+    };
+    ensure_conversation_access(&state, &authenticated.0, &access_conversation_id).await?;
+    let evidence = state
+        .runtime
+        .evidence(run_id, conversation_id, query.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(json!({
+        "runId": run_id,
+        "conversationId": conversation_id.unwrap_or(&access_conversation_id),
+        "count": evidence.len(),
+        "evidence": evidence,
+    })))
+}
+
+pub(super) async fn prepare_runtime_chat_request(
+    state: &AppState,
+    authenticated: &Authenticated,
+    payload: &mut ChatRequest,
+) -> Result<(), ApiError> {
+    if payload.hitl.is_some() || payload.require_human_approval.is_some() {
+        require(&authenticated.0, "hitl:write")?;
+    }
+    for attachment in &mut payload.attachments {
+        attachment.server_path = crate::chat_uploads::authorize_chat_attachment(
+            state,
+            authenticated,
+            &attachment.server_path,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn runtime_chat(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(mut payload): Json<ChatRequest>,
+) -> Result<Json<ChatResponse>, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    require(&authenticated.0, "chat:write")?;
+    if let Some(conversation_id) = payload.conversation_id.as_deref()
+        && !conversation_id.is_empty()
+    {
+        ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
+    }
+    prepare_runtime_chat_request(&state, &authenticated, &mut payload).await?;
+    let response = state
+        .runtime
+        .chat(&authenticated.0.user.id, payload)
+        .await?;
+    Ok(Json(response))
+}
+
+pub(super) fn sse_frame(value: &Value) -> Vec<u8> {
+    let payload = serde_json::to_string(value)
+        .unwrap_or_else(|_| r#"{"type":"error","message":"failed to encode stream event"}"#.into());
+    format!("data: {payload}\n\n").into_bytes()
+}
+
+pub(super) fn run_event_to_stream_event(event: &agent_core::RunEvent, accumulated: &mut String) -> Value {
+    match event {
+        agent_core::RunEvent::TextDelta { text, .. } => {
+            accumulated.push_str(text);
+            json!({
+                "type": "response_delta",
+                "message": text,
+                "data": {"accumulated": accumulated},
+            })
+        }
+        agent_core::RunEvent::ThinkingDelta { text, .. } => json!({
+            "type": "thinking_stream_delta",
+            "message": text,
+            "data": {"text": text},
+        }),
+        agent_core::RunEvent::ToolCallRequested { call } => json!({
+            "type": "tool_call",
+            "message": format!("calling {}", call.name),
+            "data": {
+                "toolName": call.name,
+                "arguments": call.arguments,
+                "toolCallId": call.id,
+            },
+        }),
+        agent_core::RunEvent::ToolApprovalRequested { execution_id, call } => json!({
+            "type": "hitl_interrupt",
+            "message": format!("approval required for {}", call.name),
+            "data": {
+                "executionId": execution_id,
+                "toolName": call.name,
+                "arguments": call.arguments,
+                "toolCallId": call.id,
+            },
+        }),
+        agent_core::RunEvent::ToolApprovalResolved {
+            execution_id,
+            approved,
+            reason,
+        } => json!({
+            "type": if *approved { "hitl_resumed" } else { "hitl_rejected" },
+            "message": reason.clone().unwrap_or_default(),
+            "data": {"executionId": execution_id, "approved": approved},
+        }),
+        agent_core::RunEvent::ToolExecutionStarted {
+            call_id,
+            execution_id,
+            name,
+        } => json!({
+            "type": "progress",
+            "message": format!("executing {name}"),
+            "data": {
+                "toolName": name,
+                "toolCallId": call_id,
+                "executionId": execution_id,
+            },
+        }),
+        agent_core::RunEvent::ToolProgress {
+            call_id,
+            execution_id,
+            tool_name,
+            message,
+        } => json!({
+            "type": "progress",
+            "message": message,
+            "data": {
+                "toolName": tool_name,
+                "toolCallId": call_id,
+                "executionId": execution_id,
+                "progress": true,
+            },
+        }),
+        agent_core::RunEvent::ToolExecutionReused { call_id, result } => json!({
+            "type": "tool_result",
+            "message": result.content,
+            "data": {
+                "toolCallId": call_id,
+                "isError": result.is_error,
+                "reused": true,
+            },
+        }),
+        agent_core::RunEvent::ToolExecutionFinished { call_id, result } => json!({
+            "type": "tool_result",
+            "message": result.content,
+            "data": {
+                "toolCallId": call_id,
+                "isError": result.is_error,
+                "reused": false,
+            },
+        }),
+        agent_core::RunEvent::ModelRetry {
+            attempt,
+            max_attempts,
+            delay_ms,
+            error,
+        } => json!({
+            "type": "progress",
+            "message": format!("model retry {attempt}/{max_attempts}"),
+            "data": {
+                "attempt": attempt,
+                "maxAttempts": max_attempts,
+                "delayMs": delay_ms,
+                "error": error,
+            },
+        }),
+        agent_core::RunEvent::ModelFailover {
+            from_model,
+            to_model,
+            reason,
+            ..
+        } => json!({
+            "type": "progress",
+            "message": format!("switching model from {from_model} to {to_model}"),
+            "data": {
+                "fromModel": from_model,
+                "toModel": to_model,
+                "reason": reason,
+            },
+        }),
+        agent_core::RunEvent::ContextCompacted {
+            original_messages,
+            compacted_messages,
+            ..
+        } => json!({
+            "type": "progress",
+            "message": "context compacted",
+            "data": {
+                "originalMessages": original_messages,
+                "compactedMessages": compacted_messages,
+            },
+        }),
+        agent_core::RunEvent::StepBudgetWarning { remaining_turns } => json!({
+            "type": "progress",
+            "message": if *remaining_turns == 0 {
+                "step budget exhausted; requesting final answer".to_owned()
+            } else {
+                format!("{remaining_turns} tool iteration(s) remaining")
+            },
+            "data": {"remainingTurns": remaining_turns},
+        }),
+        agent_core::RunEvent::EvidenceRecorded {
+            evidence_id,
+            execution_id,
+            tool_name,
+            is_error,
+        } => json!({
+            "type": "progress",
+            "message": format!("evidence recorded for {tool_name}"),
+            "data": {
+                "evidenceId": evidence_id,
+                "executionId": execution_id,
+                "toolName": tool_name,
+                "isError": is_error,
+            },
+        }),
+        agent_core::RunEvent::Usage { usage } => json!({
+            "type": "usage",
+            "message": "",
+            "data": usage,
+        }),
+        agent_core::RunEvent::RunFailed { error } => json!({
+            "type": "progress",
+            "message": error,
+            "data": {"error": error},
+        }),
+        _ => json!({
+            "type": "progress",
+            "message": "",
+            "data": event,
+        }),
+    }
+}
+
+pub(super) async fn runtime_stream(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Json(mut payload): Json<ChatRequest>,
+) -> Result<Response, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    require(&authenticated.0, "chat:write")?;
+    if let Some(conversation_id) = payload.conversation_id.as_deref()
+        && !conversation_id.is_empty()
+    {
+        ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
+    }
+    prepare_runtime_chat_request(&state, &authenticated, &mut payload).await?;
+    let started = state
+        .runtime
+        .start_chat(&authenticated.0.user.id, payload)
+        .await?;
+    let run_id = started.run_id.clone();
+    let conversation_id = started.conversation_id.clone();
+    let entry = started.entry;
+    let mut revision_receiver = entry.revision_receiver();
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(128);
+    tokio::spawn(async move {
+        let _ = sender
+            .send(Ok(sse_frame(&json!({
+                "type": "conversation",
+                "message": "",
+                "data": {
+                    "conversationId": conversation_id,
+                    "runId": run_id,
+                },
+            }))))
+            .await;
+        let mut sent = 0usize;
+        let mut accumulated = String::new();
+        loop {
+            revision_receiver.borrow_and_update();
+            let history = entry.history();
+            for event in history.iter().skip(sent) {
+                let stream_event = run_event_to_stream_event(event, &mut accumulated);
+                if sender.send(Ok(sse_frame(&stream_event))).await.is_err() {
+                    return;
+                }
+            }
+            sent = history.len();
+            if let Some(completion) = entry.completion() {
+                match completion {
+                    RunCompletion::Completed(response) => {
+                        let response_event = json!({
+                            "type": "response",
+                            "message": response.assistant_message.content,
+                            "data": {
+                                "conversationId": response.conversation_id,
+                                "runId": response.run_id,
+                                "messageId": response.assistant_message.id,
+                                "finalized": true,
+                                "stopReason": response.stop_reason,
+                                "usage": response.usage,
+                                "response": response,
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&response_event))).await;
+                        let done = json!({
+                            "type": "done",
+                            "message": "",
+                            "data": {
+                                "conversationId": response.conversation_id,
+                                "runId": response.run_id,
+                                "status": "completed",
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&done))).await;
+                    }
+                    RunCompletion::Failed(error) => {
+                        let error_event = json!({
+                            "type": "error",
+                            "message": error,
+                            "data": {
+                                "conversationId": conversation_id,
+                                "runId": run_id,
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&error_event))).await;
+                        let done = json!({
+                            "type": "done",
+                            "message": "",
+                            "data": {
+                                "conversationId": conversation_id,
+                                "runId": run_id,
+                                "status": "failed",
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&done))).await;
+                    }
+                    RunCompletion::TimedOut => {
+                        let error_event = json!({
+                            "type": "error",
+                            "message": "runtime timed out",
+                            "data": {
+                                "conversationId": conversation_id,
+                                "runId": run_id,
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&error_event))).await;
+                        let done = json!({
+                            "type": "done",
+                            "message": "",
+                            "data": {
+                                "conversationId": conversation_id,
+                                "runId": run_id,
+                                "status": "failed",
+                            },
+                        });
+                        let _ = sender.send(Ok(sse_frame(&done))).await;
+                    }
+                }
+                return;
+            }
+            if sender.is_closed() || revision_receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receiver);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(stream))
+        .map_err(|error| ApiError::Internal(error.to_string()))
+}
+
+pub(super) async fn runtime_tools(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    Ok(Json(json!({
+        "tools": state.runtime.all_tool_specs().await,
+    })))
+}
+
+pub(super) async fn start_runtime_run(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    headers: HeaderMap,
+    Json(mut payload): Json<ChatRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    require(&authenticated.0, "chat:write")?;
+    if let Some(conversation_id) = payload.conversation_id.as_deref()
+        && !conversation_id.is_empty()
+    {
+        ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
+    }
+    prepare_runtime_chat_request(&state, &authenticated, &mut payload).await?;
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|_| ApiError::BadRequest("Idempotency-Key must be valid UTF-8".into()))
+        })
+        .transpose()?;
+    match state
+        .runtime
+        .start_chat_idempotent(
+            &authenticated.0.user.id,
+            payload,
+            idempotency_key.as_deref(),
+        )
+        .await?
+    {
+        StartChatOutcome::Started(started) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "runId": started.run_id,
+                "conversationId": started.conversation_id,
+                "userMessage": started.user_message,
+                "status": "running",
+                "statusUrl": format!("/api/agent/runs/{}", started.run_id),
+            })),
+        )),
+        StartChatOutcome::Existing(record) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "runId": record.run_id,
+                "conversationId": record.conversation_id,
+                "assistantMessageId": record.assistant_message_id,
+                "status": record.status,
+                "statusUrl": format!("/api/agent/runs/{}", record.run_id),
+            })),
+        )),
+    }
+}
+
+pub(super) async fn runtime_run_events(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(run_id): Path<String>,
+) -> Result<Response, ApiError> {
+    require(&authenticated.0, "chat:read")?;
+    let Some(entry) = state.runtime.run(&run_id) else {
+        let record = state
+            .db
+            .get_agent_run(&run_id)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("run not found".into()))?;
+        ensure_conversation_access(&state, &authenticated.0, &record.conversation_id).await?;
+        let events = state.db.list_agent_run_events(&run_id).await?;
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(128);
+        tokio::spawn(async move {
+            for event in events {
+                let line = json!({
+                    "type": "event",
+                    "run_id": run_id,
+                    "event": event,
+                });
+                if sender
+                    .send(Ok(format!("{line}\n").into_bytes()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let terminal = persisted_terminal_event(&record);
+            let _ = sender.send(Ok(format!("{terminal}\n").into_bytes())).await;
+        });
+        let stream = ReceiverStream::new(receiver);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/x-ndjson")
+            .header("cache-control", "no-cache")
+            .body(Body::from_stream(stream))
+            .map_err(|error| ApiError::Internal(error.to_string()));
+    };
+    ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
+    let mut revision_receiver = entry.revision_receiver();
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(128);
+    tokio::spawn(async move {
+        let mut sent = 0usize;
+        loop {
+            revision_receiver.borrow_and_update();
+            let history = entry.history();
+            for event in history.iter().skip(sent) {
+                let Ok(line) = serde_json::to_string(&json!({
+                    "type": "event",
+                    "run_id": run_id,
+                    "event": event,
+                })) else {
+                    continue;
+                };
+                if sender
+                    .send(Ok(format!("{line}\n").into_bytes()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            sent = history.len();
+            if let Some(completion) = entry.completion() {
+                let terminal = match completion {
+                    RunCompletion::Completed(response) => json!({
+                        "type": "completed",
+                        "run_id": run_id,
+                        "response": response,
+                    }),
+                    RunCompletion::Failed(error) => json!({
+                        "type": "failed",
+                        "run_id": run_id,
+                        "error": error,
+                    }),
+                    RunCompletion::TimedOut => json!({
+                        "type": "timed_out",
+                        "run_id": run_id,
+                    }),
+                };
+                let _ = sender.send(Ok(format!("{terminal}\n").into_bytes())).await;
+                return;
+            }
+            if sender.is_closed() || revision_receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receiver);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/x-ndjson")
+        .header("cache-control", "no-cache")
+        .body(Body::from_stream(stream))
+        .map_err(|error| ApiError::Internal(error.to_string()))
+}
+
+pub(super) async fn runtime_run_control(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(run_id): Path<String>,
+    Json(payload): Json<RunControlRequest>,
+) -> Result<StatusCode, ApiError> {
+    require(&authenticated.0, "agent:execute")?;
+    let Some(entry) = state.runtime.run(&run_id) else {
+        if let Some(record) = state.db.get_agent_run(&run_id).await? {
+            ensure_conversation_access(&state, &authenticated.0, &record.conversation_id).await?;
+            return Err(ApiError::Conflict("run is no longer active".into()));
+        }
+        return Err(ApiError::NotFound("run not found".into()));
+    };
+    ensure_conversation_access(&state, &authenticated.0, entry.conversation_id()).await?;
+    let accepted = match payload.action.as_str() {
+        "cancel" => entry.cancel(),
+        "steer" => {
+            let text = payload.text.unwrap_or_default();
+            if text.trim().is_empty() {
+                return Err(ApiError::BadRequest("steer requires text".into()));
+            }
+            entry.steer(text)
+        }
+        "approve" => {
+            let execution_id = valid_execution_id(payload.execution_id)?;
+            entry.approve(execution_id)
+        }
+        "deny" => {
+            let execution_id = valid_execution_id(payload.execution_id)?;
+            entry.deny(
+                execution_id,
+                payload
+                    .reason
+                    .filter(|reason| !reason.trim().is_empty())
+                    .unwrap_or_else(|| "denied".into()),
+            )
+        }
+        action => {
+            return Err(ApiError::BadRequest(format!(
+                "unsupported control action: {action}"
+            )));
+        }
+    };
+    if accepted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::Conflict(
+            "run is no longer accepting control".into(),
+        ))
+    }
+}
+
+pub(super) fn valid_execution_id(execution_id: Option<String>) -> Result<String, ApiError> {
+    execution_id
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ApiError::BadRequest("executionId is required".into()))
+}
+
+pub(super) async fn ensure_conversation_access(
+    state: &AppState,
+    session: &Session,
+    id: &str,
+) -> Result<(), ApiError> {
+    crate::access::ensure_conversation_access(
+        state,
+        session,
+        id,
+        None,
+        crate::access::MissingResource::Reject,
+    )
+    .await
+}
+
+pub(super) async fn ensure_project_access(
+    state: &AppState,
+    session: &Session,
+    project_id: &str,
+) -> Result<(), ApiError> {
+    crate::access::ensure_project_access(
+        state,
+        session,
+        project_id,
+        None,
+        crate::access::MissingResource::Allow,
+    )
+    .await
+}
+
+pub(super) fn require(session: &Session, permission: &str) -> Result<(), ApiError> {
+    ensure_permission(session, permission)
+}
+

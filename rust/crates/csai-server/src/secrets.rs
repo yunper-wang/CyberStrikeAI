@@ -79,12 +79,20 @@ pub fn decrypt_for_state(state: &AppState, ciphertext: &str) -> Result<String, A
     }
     let nonce = parts
         .next()
-        .and_then(|value| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value).ok())
+        .and_then(|value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(value)
+                .ok()
+        })
         .filter(|value| value.len() == 12)
         .ok_or_else(|| ApiError::Internal("invalid secret nonce".into()))?;
     let encrypted = parts
         .next()
-        .and_then(|value| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value).ok())
+        .and_then(|value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(value)
+                .ok()
+        })
         .ok_or_else(|| ApiError::Internal("invalid secret ciphertext".into()))?;
     if parts.next().is_some() {
         return Err(ApiError::Internal("invalid secret ciphertext".into()));

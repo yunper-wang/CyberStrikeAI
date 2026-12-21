@@ -679,6 +679,17 @@
 
 .chat-plan { display: flex; flex-direction: column; gap: 10px; }
 .chat-plan-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-plan-live { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 2px; }
+.chat-plan-live-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--semi-color-fill-0);
+    border: 1px solid var(--semi-color-border);
+    overflow-wrap: anywhere;
+}
 
 .chat-plan-list { display: flex; flex-direction: column; gap: 6px; }
 .chat-plan-item {

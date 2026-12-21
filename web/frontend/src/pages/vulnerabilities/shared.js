@@ -1,9 +1,10 @@
 /**
  * 漏洞页共用常量与工具：
- * 枚举取自 internal/database/vulnerability.go（severity / status 注释），
- * 查询参数取自 internal/handler/vulnerability.go 的 parseVulnerabilityListFilter。
+ * 枚举取自 rust/crates/csai-server/src/vulnerabilities.rs（severity / status 校验），
+ * 查询参数与 Rust 漏洞列表 handler 的过滤字段保持一致。
  */
 import { SEVERITY_LABEL } from '../../lib/format';
+export { percentOf } from '../../lib/format';
 
 export const SEVERITY_CODES = ['critical', 'high', 'medium', 'low', 'info'];
 export const STATUS_CODES = ['open', 'confirmed', 'fixed', 'ignored', 'false_positive'];
@@ -98,12 +99,6 @@ export function statsQuery(filters) {
 
 export function hasActiveFilters(filters) {
     return FILTER_KEYS.some(key => String(filters?.[key] ?? '').trim() !== '');
-}
-
-export function percentOf(count, total) {
-    const value = Number(count) || 0;
-    const base = Number(total) || 0;
-    return base > 0 ? Math.round((value / base) * 100) : 0;
 }
 
 /** 漏洞的主目标：target 原文 + 解析后的 host（后端 targets[]）。 */

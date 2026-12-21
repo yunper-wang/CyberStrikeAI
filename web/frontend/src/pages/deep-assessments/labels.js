@@ -1,8 +1,6 @@
 /** 深度测评页面共用的状态文案、进度换算与动作可用性判断。 */
 import { translate } from '../../lib/messages.js';
 
-export const PAGE_SIZE = 20;
-
 export const STATUS_LABEL = {
     draft: '草稿',
     running: '执行中',
@@ -38,7 +36,7 @@ export const KIND_LABEL = {
     step: '探索意图',
     observation: '观察',
     receipt: '执行回执',
-    memory: 'Pi 摘要',
+    memory: 'Agent 摘要',
     digest: '历史归档',
     guidance: '人工线索',
     fact: '事实',
@@ -213,14 +211,6 @@ export function countsProgress(counts, total) {
     const size = Number.isFinite(total) && total > 0 ? total : Object.values(safeCounts).reduce((sum, value) => sum + Number(value || 0), 0);
     const percent = size > 0 ? Math.round((done / size) * 100) : 0;
     return { done, total: size, percent: Math.min(100, Math.max(0, percent)) };
-}
-
-export function stepsProgress(task) {
-    const counts = {};
-    (task?.steps || []).forEach(step => {
-        counts[step.status] = (counts[step.status] || 0) + 1;
-    });
-    return countsProgress(counts, (task?.steps || []).length);
 }
 
 export function formatElapsed(seconds, t) {

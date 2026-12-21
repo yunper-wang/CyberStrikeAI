@@ -1,6 +1,6 @@
 /**
  * WebShell 文件浏览辅助：解析 `ls -la` / Windows `dir` 输出并处理路径拼接。
- * 解析规则与旧版 web/static/js/webshell.js 的 parseWebshellListItems 保持一致。
+ * 解析规则与 rust/crates/csai-server/src/webshell.rs 的目录输出格式保持一致。
  */
 
 const MONTH_INDEX = {

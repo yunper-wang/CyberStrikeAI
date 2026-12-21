@@ -29,7 +29,7 @@ export default defineConfig({
         serviceWorkers: 'block',
         actionTimeout: 10_000,
         navigationTimeout: 30_000,
-        screenshot: { mode: 'on', fullPage: true },
+        screenshot: { mode: 'only-on-failure', fullPage: true },
         trace: 'retain-on-failure'
     },
     webServer: {

@@ -12,15 +12,15 @@ use agent_tools::{ToolError, ToolExecutor, ToolRegistry};
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -144,7 +144,8 @@ impl RunEntry {
             state.finished_at = Some(Instant::now());
         }
         drop(state);
-        self.version.send_modify(|version| *version = version.wrapping_add(1));
+        self.version
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     fn snapshot_from(&self, cursor: usize) -> (Vec<RunEvent>, bool) {
@@ -195,11 +196,7 @@ impl ToolBridge {
 
 #[async_trait]
 impl ToolExecutor for ToolBridge {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         let (sender, receiver) = oneshot::channel();
         {
             let mut pending = self
@@ -280,9 +277,7 @@ impl Host {
         Ok(Self::new(runtime))
     }
 
-    pub fn from_env_with_tool_executor(
-        fallback: Arc<dyn ToolExecutor>,
-    ) -> Result<Self, HostError> {
+    pub fn from_env_with_tool_executor(fallback: Arc<dyn ToolExecutor>) -> Result<Self, HostError> {
         let provider = provider_from_env(true)?;
         let sessions = sessions_from_env();
         let tools = ToolRegistry::new().with_fallback(fallback);
@@ -292,9 +287,7 @@ impl Host {
 
     pub fn start(&self, request: RunRequest) -> Result<String, HostError> {
         if request.run_id.trim().is_empty() {
-            return Err(HostError::InvalidInput(
-                "run_id must not be empty".into(),
-            ));
+            return Err(HostError::InvalidInput("run_id must not be empty".into()));
         }
         let run_id = request.run_id.clone();
         let (mut events, entry, join) = {
@@ -348,15 +341,19 @@ impl Host {
                 entry.control.steer(text);
             }
             ControlAction::Approve => {
-                let execution_id = command.execution_id.filter(|id| !id.trim().is_empty()).ok_or_else(
-                    || HostError::InvalidInput("approve requires execution_id".into()),
-                )?;
+                let execution_id = command
+                    .execution_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidInput("approve requires execution_id".into())
+                    })?;
                 entry.control.approve(execution_id);
             }
             ControlAction::Deny => {
-                let execution_id = command.execution_id.filter(|id| !id.trim().is_empty()).ok_or_else(
-                    || HostError::InvalidInput("deny requires execution_id".into()),
-                )?;
+                let execution_id = command
+                    .execution_id
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| HostError::InvalidInput("deny requires execution_id".into()))?;
                 entry.control.deny(
                     execution_id,
                     command.reason.unwrap_or_else(|| "denied by host".into()),
@@ -417,10 +414,7 @@ impl Host {
     }
 }
 
-fn prune_finished_runs(
-    runs: &mut HashMap<String, Arc<RunEntry>>,
-    max_retained_runs: usize,
-) {
+fn prune_finished_runs(runs: &mut HashMap<String, Arc<RunEntry>>, max_retained_runs: usize) {
     if runs.len() <= max_retained_runs {
         return;
     }
@@ -439,7 +433,10 @@ fn prune_finished_runs(
 }
 
 fn is_terminal(event: &RunEvent) -> bool {
-    matches!(event, RunEvent::RunFinished { .. } | RunEvent::RunFailed { .. })
+    matches!(
+        event,
+        RunEvent::RunFinished { .. } | RunEvent::RunFailed { .. }
+    )
 }
 
 fn provider_from_env(allow_routing: bool) -> Result<Arc<dyn ModelProvider>, HostError> {
@@ -507,11 +504,7 @@ pub async fn serve_stdio_bridged() -> Result<(), HostError> {
     .await
 }
 
-pub async fn serve_jsonl<R, W>(
-    host: Host,
-    reader: R,
-    writer: W,
-) -> Result<(), HostError>
+pub async fn serve_jsonl<R, W>(host: Host, reader: R, writer: W) -> Result<(), HostError>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -554,11 +547,10 @@ where
         let input = match serde_json::from_str::<HostInput>(&line) {
             Ok(input) => input,
             Err(error) => {
-                let _ = output_tx
-                    .send(HostOutput::Error {
-                        run_id: None,
-                        message: format!("invalid JSON input: {error}"),
-                    });
+                let _ = output_tx.send(HostOutput::Error {
+                    run_id: None,
+                    message: format!("invalid JSON input: {error}"),
+                });
                 continue;
             }
         };
@@ -585,19 +577,17 @@ where
                             });
                         }
                         Err(error) => {
-                            let _ = output_tx
-                                .send(HostOutput::Error {
-                                    run_id: Some(run_id),
-                                    message: error.to_string(),
-                                });
-                        }
-                    },
-                    Err(error) => {
-                        let _ = output_tx
-                            .send(HostOutput::Error {
+                            let _ = output_tx.send(HostOutput::Error {
                                 run_id: Some(run_id),
                                 message: error.to_string(),
                             });
+                        }
+                    },
+                    Err(error) => {
+                        let _ = output_tx.send(HostOutput::Error {
+                            run_id: Some(run_id),
+                            message: error.to_string(),
+                        });
                     }
                 }
             }
@@ -617,11 +607,10 @@ where
                         reason,
                     },
                 ) {
-                    let _ = output_tx
-                        .send(HostOutput::Error {
-                            run_id: Some(run_id),
-                            message: error.to_string(),
-                        });
+                    let _ = output_tx.send(HostOutput::Error {
+                        run_id: Some(run_id),
+                        message: error.to_string(),
+                    });
                 }
             }
             HostInput::ToolResult {
@@ -789,8 +778,8 @@ async fn run_events(
 ) -> Result<Response, ApiError> {
     let stream = state.host.subscribe_events(&run_id)?;
     let body_stream = stream.map(|event| {
-        let mut bytes = serde_json::to_vec(&event)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let mut bytes =
+            serde_json::to_vec(&event).map_err(|error| std::io::Error::other(error.to_string()))?;
         bytes.push(b'\n');
         Ok::<Bytes, std::io::Error>(Bytes::from(bytes))
     });
@@ -825,9 +814,9 @@ impl IntoResponse for ApiError {
             HostError::RunExists(_) => StatusCode::CONFLICT,
             HostError::RunNotFound(_) => StatusCode::NOT_FOUND,
             HostError::Provider(_) => StatusCode::BAD_GATEWAY,
-            HostError::Io(_)
-            | HostError::Serialization(_)
-            | HostError::Task(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            HostError::Io(_) | HostError::Serialization(_) | HostError::Task(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         };
         (status, Json(json!({ "error": self.0.to_string() }))).into_response()
     }

@@ -4,8 +4,8 @@ use std::time::UNIX_EPOCH;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::HeaderValue;
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::Response;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -13,22 +13,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::server::{ApiError, AppState, Authenticated};
+use crate::server::{ApiError, AppState, Authenticated, require_permission};
 
 const REDUCTION_PREFIX: &str = "__reduction__/";
 const WORKSPACE_PREFIX: &str = "__workspace__/";
 const ARTIFACT_PREFIX: &str = "__conversation_artifact__/";
 const MAX_EDIT_BYTES: usize = 2 * 1024 * 1024;
-
-fn require_permission(authenticated: &Authenticated, permission: &str) -> Result<(), ApiError> {
-    if authenticated.0.has_permission(permission) {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden(format!(
-            "missing permission: {permission}"
-        )))
-    }
-}
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -129,7 +119,8 @@ fn normalize_relative(path: &str) -> Result<String, ApiError> {
 fn resolve_path(state: &AppState, path: &str) -> Result<ResolvedPath, ApiError> {
     let roots = roots(state);
     let trimmed = path.trim();
-    let (root, source, relative_input) = if let Some(rest) = trimmed.strip_prefix(REDUCTION_PREFIX) {
+    let (root, source, relative_input) = if let Some(rest) = trimmed.strip_prefix(REDUCTION_PREFIX)
+    {
         (roots.reduction, "reduction", rest)
     } else if let Some(rest) = trimmed.strip_prefix(WORKSPACE_PREFIX) {
         (roots.workspace, "workspace", rest)
@@ -197,7 +188,8 @@ async fn can_access_path(
         }
         let parts = relative.split('/').collect::<Vec<_>>();
         let conversation_id = parts.get(1).copied();
-        let Some(conversation_id) = conversation_id.filter(|id| !id.is_empty() && *id != "_manual") else {
+        let Some(conversation_id) = conversation_id.filter(|id| !id.is_empty() && *id != "_manual")
+        else {
             return Ok(false);
         };
         return Ok(state
@@ -334,7 +326,11 @@ fn walk_files(current: &Path, files: &mut Vec<(PathBuf, bool)>) {
     for entry in entries.flatten() {
         let path = entry.path();
         let is_dir = path.is_dir();
-        if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with('.')) {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
             continue;
         }
         files.push((path.clone(), is_dir));
@@ -392,17 +388,25 @@ async fn collect_items(
                         String::new()
                     },
                 )
-            } else if matches!(source, "reduction" | "workspace") && parts.first() == Some(&"conversations") {
+            } else if matches!(source, "reduction" | "workspace")
+                && parts.first() == Some(&"conversations")
+            {
                 (
                     String::new(),
                     parts.get(1).copied().unwrap_or_default().to_owned(),
-                    parts.get(2..parts.len() - 1).map(|parts| parts.join("/")).unwrap_or_default(),
+                    parts
+                        .get(2..parts.len() - 1)
+                        .map(|parts| parts.join("/"))
+                        .unwrap_or_default(),
                 )
             } else if source == "conversation_artifact" {
                 (
                     String::new(),
                     parts.first().copied().unwrap_or_default().to_owned(),
-                    parts.get(1..parts.len() - 1).map(|parts| parts.join("/")).unwrap_or_default(),
+                    parts
+                        .get(1..parts.len() - 1)
+                        .map(|parts| parts.join("/"))
+                        .unwrap_or_default(),
                 )
             } else {
                 (String::new(), String::new(), String::new())
@@ -450,7 +454,7 @@ pub async fn list_chat_uploads(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    require_permission(&authenticated, "chat:read")?;
+    require_permission(&authenticated, "files:read")?;
     let (mut files, folders) = collect_items(
         &state,
         &authenticated,
@@ -459,7 +463,12 @@ pub async fn list_chat_uploads(
     )
     .await?;
     let source = query.source.as_deref().unwrap_or_default().trim();
-    let search = query.search.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+    let search = query
+        .search
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     files.retain(|file| {
         (source.is_empty() || file["source"] == source)
             && (search.is_empty()
@@ -496,7 +505,7 @@ pub async fn download_chat_upload(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Response, ApiError> {
-    require_permission(&authenticated, "chat:read")?;
+    require_permission(&authenticated, "files:read")?;
     let path = query.path.unwrap_or_default();
     if path.trim().is_empty() {
         return Err(ApiError::BadRequest("path is required".into()));
@@ -518,17 +527,17 @@ pub async fn download_chat_upload(
         .and_then(|name| name.to_str())
         .unwrap_or("download")
         .to_owned();
-    if resolved
-        .absolute
-        .extension()
-        .is_none()
+    if resolved.absolute.extension().is_none()
         && resolved.source != "upload"
         && resolved.source != "workspace"
     {
         filename.push_str(".txt");
     }
-    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", filename.replace('"', "_")))
-        .map_err(|_| ApiError::Internal("invalid filename".into()))?;
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}\"",
+        filename.replace('"', "_")
+    ))
+    .map_err(|_| ApiError::Internal("invalid filename".into()))?;
     let mut response = Response::new(Body::from(bytes));
     response
         .headers_mut()
@@ -545,7 +554,7 @@ pub async fn resolve_chat_upload_path(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    require_permission(&authenticated, "chat:read")?;
+    require_permission(&authenticated, "files:read")?;
     let path = query.path.unwrap_or_default();
     if !path.trim().is_empty() && !can_access_path(&state, &authenticated, &path).await? {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
@@ -571,7 +580,7 @@ pub async fn delete_chat_upload(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    require_permission(&authenticated, "chat:delete")?;
+    require_permission(&authenticated, "files:delete")?;
     let path = payload
         .get("path")
         .and_then(Value::as_str)
@@ -592,7 +601,10 @@ pub async fn delete_chat_upload(
             .map_err(|error| ApiError::Internal(error.to_string()))?;
     }
     if resolved.source == "upload" {
-        let prefix = format!("{}/%", resolved.relative.replace('%', "\\%").replace('_', "\\_"));
+        let prefix = format!(
+            "{}/%",
+            resolved.relative.replace('%', "\\%").replace('_', "\\_")
+        );
         sqlx::query("DELETE FROM chat_upload_artifacts WHERE relative_path = ? OR relative_path LIKE ? ESCAPE '\\'")
             .bind(&resolved.relative)
             .bind(prefix)
@@ -608,7 +620,7 @@ pub async fn mkdir_chat_upload(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    require_permission(&authenticated, "chat:write")?;
+    require_permission(&authenticated, "files:write")?;
     let name = payload
         .get("name")
         .and_then(Value::as_str)
@@ -650,7 +662,9 @@ pub async fn mkdir_chat_upload(
     }
     std::fs::create_dir_all(&resolved.absolute)
         .map_err(|error| ApiError::Internal(error.to_string()))?;
-    Ok(Json(json!({ "ok": true, "relativePath": resolved.relative })))
+    Ok(Json(
+        json!({ "ok": true, "relativePath": resolved.relative }),
+    ))
 }
 
 pub async fn rename_chat_upload(
@@ -658,7 +672,7 @@ pub async fn rename_chat_upload(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    require_permission(&authenticated, "chat:write")?;
+    require_permission(&authenticated, "files:write")?;
     let path = payload
         .get("path")
         .and_then(Value::as_str)
@@ -696,9 +710,7 @@ pub async fn rename_chat_upload(
         .unwrap_or(false);
     if no_replace {
         if !source_metadata.is_file() {
-            return Err(ApiError::BadRequest(
-                "仅可重命名上传的普通文件".into(),
-            ));
+            return Err(ApiError::BadRequest("仅可重命名上传的普通文件".into()));
         }
         if target.exists() {
             return Err(ApiError::Conflict("该名称已存在".into()));
@@ -718,7 +730,10 @@ pub async fn rename_chat_upload(
         .map_err(|_| ApiError::Internal("invalid target path".into()))?
         .to_string_lossy()
         .replace('\\', "/");
-    let old_prefix = format!("{}/", resolved.relative.replace('%', "\\%").replace('_', "\\_"));
+    let old_prefix = format!(
+        "{}/",
+        resolved.relative.replace('%', "\\%").replace('_', "\\_")
+    );
     let new_prefix = format!("{target_relative}/");
     sqlx::query(
         r#"
@@ -747,7 +762,7 @@ pub async fn get_chat_upload_content(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    require_permission(&authenticated, "chat:read")?;
+    require_permission(&authenticated, "files:read")?;
     let path = query.path.unwrap_or_default();
     if !can_access_path(&state, &authenticated, &path).await? {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
@@ -761,10 +776,12 @@ pub async fn get_chat_upload_content(
     if metadata.len() > MAX_EDIT_BYTES as u64 {
         return Err(ApiError::Internal("file too large for editor".into()));
     }
-    let bytes = std::fs::read(&resolved.absolute)
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let bytes =
+        std::fs::read(&resolved.absolute).map_err(|error| ApiError::Internal(error.to_string()))?;
     if bytes.contains(&0) {
-        return Err(ApiError::BadRequest("binary file not editable in UI".into()));
+        return Err(ApiError::BadRequest(
+            "binary file not editable in UI".into(),
+        ));
     }
     let content = String::from_utf8(bytes.clone())
         .map_err(|_| ApiError::BadRequest("binary file not editable in UI".into()))?;
@@ -779,7 +796,7 @@ pub async fn put_chat_upload_content(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    require_permission(&authenticated, "chat:write")?;
+    require_permission(&authenticated, "files:write")?;
     let path = payload
         .get("path")
         .and_then(Value::as_str)
@@ -814,8 +831,7 @@ pub async fn put_chat_upload_content(
         .parent()
         .ok_or_else(|| ApiError::BadRequest("invalid path".into()))?;
     let temporary = parent.join(format!(".upload-edit-{}", Uuid::new_v4()));
-    std::fs::write(&temporary, content)
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    std::fs::write(&temporary, content).map_err(|error| ApiError::Internal(error.to_string()))?;
     if let Err(error) = std::fs::rename(&temporary, &resolved.absolute) {
         let _ = std::fs::remove_file(&temporary);
         return Err(ApiError::Internal(error.to_string()));
@@ -834,7 +850,11 @@ fn unique_upload_name(filename: &str) -> String {
     } else {
         basename
     };
-    let suffix = format!("_{}_{}", Utc::now().format("%H%M%S"), &Uuid::new_v4().simple().to_string()[..6]);
+    let suffix = format!(
+        "_{}_{}",
+        Utc::now().format("%H%M%S"),
+        &Uuid::new_v4().simple().to_string()[..6]
+    );
     if let Some((stem, extension)) = basename.rsplit_once('.') {
         format!("{stem}{suffix}.{extension}")
     } else {
@@ -847,7 +867,7 @@ pub async fn upload_chat_upload(
     authenticated: Authenticated,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
-    require_permission(&authenticated, "chat:write")?;
+    require_permission(&authenticated, "files:write")?;
     let mut file_name = None;
     let mut file_bytes = None;
     let mut conversation_id = String::new();
@@ -938,13 +958,12 @@ pub async fn upload_chat_upload(
     } else {
         conversation_id.trim().to_owned()
     };
-    let conversation_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?)",
-    )
-    .bind(&artifact_conversation)
-    .fetch_one(state.db.pool())
-    .await
-    .map_err(crate::db::DatabaseError::from)?;
+    let conversation_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?)")
+            .bind(&artifact_conversation)
+            .fetch_one(state.db.pool())
+            .await
+            .map_err(crate::db::DatabaseError::from)?;
     if conversation_exists {
         sqlx::query(
             r#"
@@ -1058,7 +1077,7 @@ pub async fn export_chat_uploads(
     authenticated: Authenticated,
     Query(query): Query<ChatUploadsQuery>,
 ) -> Result<Response, ApiError> {
-    require_permission(&authenticated, "chat:read")?;
+    require_permission(&authenticated, "files:read")?;
     let (files, _) = collect_items(
         &state,
         &authenticated,
@@ -1067,7 +1086,12 @@ pub async fn export_chat_uploads(
     )
     .await?;
     let source = query.source.as_deref().unwrap_or_default().trim();
-    let search = query.search.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+    let search = query
+        .search
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     let files = files
         .into_iter()
         .filter(|file| {
@@ -1109,7 +1133,13 @@ pub async fn export_chat_uploads(
         let zip_name = if source == "upload" {
             relative.to_owned()
         } else {
-            format!("internal/{source}/{}", relative.split_once('/').map(|(_, rest)| rest).unwrap_or(relative))
+            format!(
+                "internal/{source}/{}",
+                relative
+                    .split_once('/')
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(relative)
+            )
         };
         entries.push((zip_name, data));
     }

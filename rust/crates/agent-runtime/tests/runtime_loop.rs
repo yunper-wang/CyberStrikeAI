@@ -3,13 +3,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agent_core::{
-    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext,
-    ToolResult, Usage,
+    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext, ToolResult, Usage,
 };
 use agent_provider::testing::ScriptedProvider;
 use agent_provider::{
-    ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError,
-    ToolCallDelta,
+    ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
 };
 use agent_runtime::{AgentRuntime, RunHandle};
 use agent_session::{InMemorySessionStore, SessionStore};
@@ -144,9 +142,7 @@ async fn executes_tool_and_continues_to_final_answer() {
     assert_eq!(outcome.turns, 2);
     assert_eq!(provider.calls(), 2);
     assert!(outcome.history.iter().any(|message| {
-        message.role == Role::Tool
-            && message.text() == "ping"
-            && message.is_error == Some(false)
+        message.role == Role::Tool && message.text() == "ping" && message.is_error == Some(false)
     }));
     assert!(emitted.iter().any(|event| matches!(
         event,
@@ -244,9 +240,8 @@ async fn registered_tool_must_be_exposed_to_execute() {
         events,
         control: _,
         join,
-    } = runtime.start(
-        RunRequest::new("run-hidden", "conv-hidden", model(), "go").with_tools(Vec::new()),
-    );
+    } = runtime
+        .start(RunRequest::new("run-hidden", "conv-hidden", model(), "go").with_tools(Vec::new()));
 
     let _events = collect_events(events).await;
     let outcome = join.await.expect("task panicked").expect("run failed");
@@ -310,8 +305,11 @@ async fn reused_provider_tool_call_id_is_rewritten_per_invocation() {
         Arc::new(tools),
         Arc::new(InMemorySessionStore::new()),
     );
-    let RunHandle { events, control: _, join } =
-        runtime.start(RunRequest::new("run-reuse", "conv-reuse", model(), "go"));
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new("run-reuse", "conv-reuse", model(), "go"));
     let _events = collect_events(events).await;
     let outcome = join.await.expect("task panicked").expect("run failed");
 

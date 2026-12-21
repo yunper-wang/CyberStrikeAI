@@ -79,9 +79,9 @@ fn skills_directory(state: &AppState) -> PathBuf {
 fn valid_skill_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
-        && name
-            .chars()
-            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-')
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        })
 }
 
 fn validate_skill_name(name: &str) -> Result<(), ApiError> {
@@ -187,13 +187,16 @@ fn version_from_manifest(manifest: &Map<String, Value>) -> String {
 }
 
 fn tags_from_manifest(manifest: &Map<String, Value>) -> Vec<String> {
-    string_list(manifest.get("tags")).into_iter().chain(
-        manifest
-            .get("metadata")
-            .and_then(|metadata| metadata.get("tags"))
-            .map(|tags| string_list(Some(tags)))
-            .unwrap_or_default(),
-    ).collect()
+    string_list(manifest.get("tags"))
+        .into_iter()
+        .chain(
+            manifest
+                .get("metadata")
+                .and_then(|metadata| metadata.get("tags"))
+                .map(|tags| string_list(Some(tags)))
+                .unwrap_or_default(),
+        )
+        .collect()
 }
 
 fn walk_package(root: &Path, current: &Path, files: &mut Vec<PackageFile>) -> Result<(), ApiError> {
@@ -263,7 +266,10 @@ fn sections(body: &str) -> Vec<Section> {
     body.lines()
         .filter_map(|line| {
             let trimmed = line.trim_start();
-            let level = trimmed.chars().take_while(|character| *character == '#').count();
+            let level = trimmed
+                .chars()
+                .take_while(|character| *character == '#')
+                .count();
             if !(1..=6).contains(&level) {
                 return None;
             }
@@ -302,7 +308,11 @@ fn modified_time(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn load_skill(root: &Path, name: &str, content_override: Option<String>) -> Result<(ParsedSkill, PathBuf), ApiError> {
+fn load_skill(
+    root: &Path,
+    name: &str,
+    content_override: Option<String>,
+) -> Result<(ParsedSkill, PathBuf), ApiError> {
     let directory = skill_directory(root, name)?;
     let path = directory.join("SKILL.md");
     let raw = std::fs::read_to_string(&path)
@@ -388,13 +398,22 @@ pub async fn list_skills(
                 continue;
             };
             let haystack = [
-                summary.get("id").and_then(Value::as_str).unwrap_or_default(),
-                summary.get("name").and_then(Value::as_str).unwrap_or_default(),
+                summary
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                summary
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
                 summary
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
-                summary.get("path").and_then(Value::as_str).unwrap_or_default(),
+                summary
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
                 summary
                     .get("version")
                     .and_then(Value::as_str)
@@ -411,7 +430,11 @@ pub async fn list_skills(
     let total = skills.len();
     let limit = query.limit.unwrap_or(20).clamp(1, 10_000);
     let offset = query.offset.unwrap_or(0);
-    let page = skills.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+    let page = skills
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
     Ok(Json(json!({
         "skills": page,
         "total": total,
@@ -443,9 +466,7 @@ pub async fn get_skill(
     }
     let depth = query.depth.unwrap_or_else(|| "full".into());
     if depth != "full" && depth != "summary" {
-        return Err(ApiError::BadRequest(
-            "depth 仅支持 summary 或 full".into(),
-        ));
+        return Err(ApiError::BadRequest("depth 仅支持 summary 或 full".into()));
     }
     let section = query.section.unwrap_or_default();
     let (mut skill, directory) = load_skill(&root, &name, None)?;
@@ -455,7 +476,12 @@ pub async fn get_skill(
             .body
             .split(&heading)
             .nth(1)
-            .map(|part| part.lines().take_while(|line| !line.starts_with("## ")).collect::<Vec<_>>().join("\n"))
+            .map(|part| {
+                part.lines()
+                    .take_while(|line| !line.starts_with("## "))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
             .unwrap_or_default();
     }
     let files = package_files(&directory)?;
@@ -563,7 +589,9 @@ pub async fn delete_skill(
     let directory = skill_directory(&root, &name)?;
     std::fs::remove_dir_all(directory)
         .map_err(|error| ApiError::Internal(format!("删除 skill 失败: {error}")))?;
-    Ok(Json(json!({ "message": "skill已删除", "affected_roles": [] })))
+    Ok(Json(
+        json!({ "message": "skill已删除", "affected_roles": [] }),
+    ))
 }
 
 pub async fn list_skill_files(

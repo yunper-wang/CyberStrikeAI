@@ -1,4 +1,5 @@
 mod context;
+mod coordination;
 mod evidence;
 mod mission;
 mod output_policy;
@@ -19,9 +20,17 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub use runtime::AgentRuntime;
 pub use context::{
     CompactionResult, ContextCompactor, ModelSummarizingCompactor, SlidingWindowCompactor,
+};
+pub use coordination::{
+    CoordinationError, CoordinationService, EXIT_TOOL_NAME, ExitRecord, ExitStatus, ExitTool,
+    PLAN_BOARD_TOOL_NAMES, PlanBoard, PlanBoardTool, PlanTask, PlanTaskStatus,
+    TASK_CREATE_TOOL_NAME, TASK_GET_TOOL_NAME, TASK_LIST_TOOL_NAME, TASK_UPDATE_TOOL_NAME,
+    TRANSFER_TOOL_NAME, TransferRecord, TransferStatus, TransferTool, WRITE_TODOS_TOOL_NAME,
+    exit_tool_spec, is_orchestration_control_tool, orchestration_tool_specs, plan_board_tool_specs,
+    task_create_tool_spec, task_get_tool_spec, task_list_tool_spec, task_update_tool_spec,
+    transfer_tool_spec, validate_orchestration_tool_allowlist, write_todos_tool_spec,
 };
 pub use evidence::{
     EvidenceRecord, EvidenceSource, EvidenceStore, EvidenceStoreError, InMemoryEvidenceStore,
@@ -34,7 +43,10 @@ pub use mission::{
     MissionWorkerResult,
 };
 pub use output_policy::ToolOutputPolicy;
-pub use subagent::{SUBAGENT_TOOL_NAME, SubagentTool, subagent_tool_spec};
+pub use runtime::AgentRuntime;
+pub use subagent::{
+    SUBAGENT_TOOL_NAME, SubagentTool, TASK_TOOL_NAME, subagent_tool_spec, task_tool_spec,
+};
 pub use task_spec::ScopedTaskSpec;
 pub use virtual_tools::{
     CODEMODE_NAME, CodemodeCall, TOOL_SEARCH_NAME, codemode_spec, parse_codemode_calls,
@@ -74,11 +86,7 @@ impl RunControl {
         self.resolve_approval(execution_id, ApprovalDecision::approved())
     }
 
-    pub fn deny(
-        &self,
-        execution_id: impl Into<String>,
-        reason: impl Into<String>,
-    ) -> bool {
+    pub fn deny(&self, execution_id: impl Into<String>, reason: impl Into<String>) -> bool {
         self.resolve_approval(execution_id, ApprovalDecision::denied(reason))
     }
 

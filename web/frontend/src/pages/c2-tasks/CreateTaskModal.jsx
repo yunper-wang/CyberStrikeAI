@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { Button, Form, Space, Typography } from '@douyinfe/semi-ui';
 import { Drawer } from '../../components/ui';
 import { useT } from '../../lib/i18n';
-import { TASK_TYPES } from '../c2-sessions/components/c2-shared';
+import { TASK_TYPES } from '../../components/c2/c2-shared';
 
 const { Text } = Typography;
 

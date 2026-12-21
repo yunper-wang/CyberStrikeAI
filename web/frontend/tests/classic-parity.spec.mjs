@@ -32,7 +32,7 @@ test('chat shortcuts and vulnerability downloads keep the row and precise filter
 test('knowledge refresh scans and a full rebuild uses query mode', async ({ page, mockApi }) => {
     mockApi.respond('POST', '/api/knowledge/scan', { json: { items_to_index: 1 } });
     mockApi.respond('POST', '/api/knowledge/index', { json: { mode: 'full' } });
-    const main = await visit(page, 'knowledge-management');
+    const main = await visit(page, 'knowledge?tab=management');
     await main.getByRole('button', { name: /刷新/ }).first().click();
     await expect.poll(() => mockApi.calls('POST', '/api/knowledge/scan').length).toBe(1);
     await main.getByRole('button', { name: '全量重建' }).click();
@@ -66,7 +66,7 @@ test('edits and renames an uploaded note and returns to its conversation', async
 
 test('asset Excel files round trip through the import preview and workbook downloads', async ({ page, mockApi }) => {
     mockApi.respond('GET', '/api/assets', { json: { assets: [{ id: 'one', target: 'example.org', host: 'example.org' }], total: 1 } });
-    const main = await visit(page, 'asset-library');
+    const main = await visit(page, 'assets?tab=library');
     const exported = await downloaded(page, () => main.getByRole('button', { name: label('assets.exportXlsx') }).click());
     const book = read(exported.data);
     expect(utils.sheet_to_csv(book.Sheets.Assets)).toContain('example.org');
@@ -84,7 +84,7 @@ test('saved asset views survive reload and restore classic named filters', async
         if (!localStorage.getItem('cyberstrike.asset_saved_views')) localStorage.setItem('cyberstrike.asset_saved_views',
             JSON.stringify([{ name: '旧视图', values: { 'asset-search': 'archived-note', 'asset-country-filter': 'CN' } }]));
     });
-    const main = await visit(page, 'asset-library');
+    const main = await visit(page, 'assets?tab=library');
     await main.getByRole('combobox', { name: label('assets.savedViews') }).click();
     await page.getByRole('option', { name: '旧视图' }).click();
     await expect.poll(() => mockApi.calls('GET', '/api/assets').some(req => req.query.includes('country=CN') && req.query.includes('q=archived-note'))).toBe(true);
@@ -101,7 +101,7 @@ test('saved asset views survive reload and restore classic named filters', async
 test('exports the current fixture result page in CSV, JSON and XLSX', async ({ page, mockApi }) => {
     const result = { provider: 'fofa', query: 'sample', fields: ['host', 'title'], results: [{ host: 'example.org', title: '样例,含逗号' }], page: 1, size: 10, total: 1 };
     mockApi.respond('POST', '/api/fofa/search', { json: result });
-    const main = await visit(page, 'info-collect');
+    const main = await visit(page, 'assets?tab=collection');
     await main.locator('textarea.info-collect-query, .info-collect-query textarea').fill('sample');
     await main.getByRole('button', { name: new RegExp(label('infoCollectPage.confirm') + '$') }).click();
     await expect(main.getByText('样例,含逗号', { exact: true }).first()).toBeVisible();

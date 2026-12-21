@@ -12,8 +12,8 @@ import {
     confirmAction, toastError, toastSuccess
 } from '../../components/ui';
 import { formatDateTime } from '../../lib/format';
-import * as c2 from '../c2-sessions/components/c2-api';
-import { LISTENER_STATUS_COLOR, listenerStatusLabel, listenerTypeLabel } from '../c2-sessions/components/c2-shared';
+import * as c2 from '../../components/c2/c2-api';
+import { LISTENER_STATUS_COLOR, listenerStatusLabel, listenerTypeLabel } from '../../components/c2/c2-shared';
 import ListenerForm from './ListenerForm';
 import './page.css';
 

@@ -1,8 +1,8 @@
 use std::sync::{Arc, RwLock};
 
 use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec};
-use agent_tools::{ToolError, ToolExecutor, ToolRegistry};
 use agent_tool_recipes::RecipeExecutor;
+use agent_tools::{ToolError, ToolExecutor, ToolRegistry};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -21,9 +21,11 @@ pub struct RuntimeToolset {
     external_mcp: ExternalMcpManager,
     config_document: Arc<RwLock<serde_yaml::Value>>,
     db: Database,
+    shared: Option<Arc<crate::server::SharedState>>,
 }
 
 impl RuntimeToolset {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         builtin: ToolRegistry,
         recipes: Arc<RecipeExecutor>,
@@ -32,6 +34,7 @@ impl RuntimeToolset {
         external_mcp: ExternalMcpManager,
         config_document: Arc<RwLock<serde_yaml::Value>>,
         db: Database,
+        shared: Option<Arc<crate::server::SharedState>>,
     ) -> Self {
         Self {
             builtin: Arc::new(builtin),
@@ -41,29 +44,55 @@ impl RuntimeToolset {
             external_mcp,
             config_document,
             db,
+            shared,
         }
     }
 
     pub fn base_specs() -> Vec<ToolSpec> {
-        vec![
+        let mut specs = vec![
             web_search_spec(),
             asset_search_spec(),
             query_execution_result_spec(),
-        ]
+        ];
+        specs.extend(crate::business_tools::specs());
+        specs
     }
 
     pub async fn external_specs(&self) -> Vec<ToolSpec> {
         self.external_mcp.connected_specs().await
     }
 
+    pub(crate) async fn external_entries(&self) -> Vec<(String, crate::external_mcp::McpTool)> {
+        self.external_mcp.connected_entries().await
+    }
+
+    pub(crate) fn internal_tool_enabled(&self, name: &str) -> bool {
+        let document = self
+            .config_document
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::tool_settings::internal_tool_enabled(&document, name)
+    }
+
     pub async fn execute(&self, call: ToolCall, context: ToolContext) -> ToolResult {
         if context.cancel.is_cancelled() {
             return ToolResult::error("tool call cancelled");
         }
-        let guard = self
-            .guard
-            .check(&call.name, &call.arguments)
-            .await;
+        if !call.name.starts_with("mcp__") && !self.internal_tool_enabled(&call.name) {
+            return ToolResult::error(format!("tool is disabled: {}", call.name));
+        }
+        if let Err(error) = crate::project_context::evaluate_project_scope(
+            &self.db,
+            context.project_id.as_deref(),
+            context.resource_conversation_id(),
+            &call.name,
+            &call.arguments,
+        )
+        .await
+        {
+            return ToolResult::error(error);
+        }
+        let guard = self.guard.check(&call.name, &call.arguments).await;
         if guard.get("blocked").and_then(Value::as_bool) == Some(true) {
             let message = guard
                 .pointer("/match/message")
@@ -80,6 +109,15 @@ impl RuntimeToolset {
             "query_execution_result" => {
                 self.execute_query_execution_result(&call.arguments, &context)
                     .await
+            }
+            _ if crate::business_tools::is_business_tool(&call.name) => {
+                crate::business_tools::execute(
+                    self.shared.as_ref(),
+                    &call.name,
+                    &call.arguments,
+                    &context,
+                )
+                .await
             }
             name if name.starts_with("mcp__") => {
                 match crate::external_mcp::call_connected_tool(
@@ -139,10 +177,8 @@ impl RuntimeToolset {
             .read()
             .map(|document| document.clone())
             .unwrap_or(serde_yaml::Value::Null);
-        match crate::fofa::search_configured(
-            &document, provider, query, size, page, fields, full,
-        )
-        .await
+        match crate::fofa::search_configured(&document, provider, query, size, page, fields, full)
+            .await
         {
             Ok(value) => json_result(value),
             Err(error) => ToolResult::error(error),
@@ -165,7 +201,7 @@ impl RuntimeToolset {
             "#,
         )
         .bind(execution_id)
-        .bind(&context.conversation_id)
+        .bind(context.resource_conversation_id())
         .fetch_optional(self.db.pool())
         .await;
         let row = match row {
@@ -215,7 +251,11 @@ impl RuntimeToolset {
         let total_lines = lines.len();
         let total_pages = total_lines.div_ceil(limit);
         let offset = page.saturating_sub(1).saturating_mul(limit);
-        let page_lines = lines.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+        let page_lines = lines
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
         json_result(json!({
             "execution_id": execution_id,
             "total_lines": total_lines,
@@ -229,17 +269,14 @@ impl RuntimeToolset {
 
 #[async_trait]
 impl ToolExecutor for RuntimeToolset {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         Ok(RuntimeToolset::execute(self, call, context).await)
     }
 }
 
 fn json_result(value: Value) -> ToolResult {
-    let mut result = ToolResult::ok(serde_json::to_string(&value).unwrap_or_else(|_| value.to_string()));
+    let mut result =
+        ToolResult::ok(serde_json::to_string(&value).unwrap_or_else(|_| value.to_string()));
     result.structured = Some(value);
     result
 }
@@ -264,7 +301,8 @@ fn web_search_spec() -> ToolSpec {
 fn asset_search_spec() -> ToolSpec {
     ToolSpec {
         name: "asset_search".into(),
-        description: "Query configured FOFA, ZoomEye, Quake or Shodan asset search providers.".into(),
+        description: "Query configured FOFA, ZoomEye, Quake or Shodan asset search providers."
+            .into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -312,12 +350,9 @@ mod tests {
         let database = Database::connect(root.join("tools.db"))
             .await
             .expect("database");
-        let builtin = agent_builtin_tools::BuiltinToolset::new(
-            root.join("workspace"),
-            false,
-            false,
-        )
-        .expect("builtin tools");
+        let builtin =
+            agent_builtin_tools::BuiltinToolset::new(root.join("workspace"), false, false)
+                .expect("builtin tools");
         RuntimeToolset::new(
             builtin.registry,
             Arc::new(RecipeExecutor::new(Vec::new(), "", None)),
@@ -326,6 +361,7 @@ mod tests {
             ExternalMcpManager::default(),
             Arc::new(RwLock::new(serde_yaml::Value::Null)),
             database,
+            None,
         )
     }
 
@@ -333,12 +369,20 @@ mod tests {
         ToolContext {
             run_id: "run".into(),
             conversation_id: "conversation".into(),
+            resource_conversation_id: None,
             call_id: "call".into(),
             execution_id: "run:call".into(),
             cancel: CancellationToken::new(),
             session_entry_id: None,
+            events: None,
             model: None,
             tools: None,
+            orchestration: None,
+            orchestration_requires_plan: true,
+            specialists: Vec::new(),
+            owner_user_id: None,
+            project_id: None,
+            task_call_budget: None,
         }
     }
 

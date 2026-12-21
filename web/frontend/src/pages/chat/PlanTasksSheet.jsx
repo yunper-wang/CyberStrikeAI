@@ -20,6 +20,7 @@ function PlanTasksPanel({ plan, loading, onRefresh }) {
     const total = Number(plan?.total) || tasks.length;
     const completed = Number(plan?.completed) || tasks.filter(task => task.status === 'completed').length;
     const percent = total ? Math.round((completed / total) * 100) : 0;
+    const activeExecutions = Array.isArray(plan?.activeExecutions) ? plan.activeExecutions : [];
 
     return (
         <div className="chat-plan">
@@ -35,6 +36,26 @@ function PlanTasksPanel({ plan, loading, onRefresh }) {
             <Text type="tertiary" size="small">
                 {t('chat.planSummary', { total, done: completed }, `共 ${total} 项，已完成 ${completed} 项`)}
             </Text>
+            {plan?.running && (
+                <div className="chat-plan-live" aria-live="polite">
+                    {activeExecutions.length > 0 ? activeExecutions.map((execution, index) => (
+                        <div className="chat-plan-live-item" key={execution.id || index}>
+                            <Text size="small" strong>
+                                {t('chat.planActiveTool', { tool: execution.toolName || 'tool' }, `正在执行：${execution.toolName || 'tool'}`)}
+                            </Text>
+                            <Text type="tertiary" size="small">
+                                {execution.partialOutput || t('chat.planWaitingProgress', null, '正在等待子步骤返回…')}
+                            </Text>
+                        </div>
+                    )) : (
+                        <div className="chat-plan-live-item">
+                            <Text type="tertiary" size="small">
+                                {t('chat.planWaitingProgress', null, '正在等待子步骤返回…')}
+                            </Text>
+                        </div>
+                    )}
+                </div>
+            )}
             {!tasks.length && (
                 <Empty
                     title={t('chat.planEmpty', null, '暂无执行计划')}

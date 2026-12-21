@@ -249,7 +249,7 @@ export default function ConversationList({
         const stats = new Map();
         const visitEntry = (id, meta) => {
             if (!id) return;
-            const key = meta?.projectId || '__none__';
+            const key = meta?.projectId || '__unassigned__';
             const entry = stats.get(key) || { running: 0, unread: 0 };
             const running = runningSet.has(id);
             if (running) entry.running += 1;
@@ -266,10 +266,10 @@ export default function ConversationList({
         // 运行中的后台会话若尚未出现在当前分页，仍归入已知项目或默认组提示
         runningSet.forEach(id => {
             if (knownConversations?.has?.(id)) return;
-            const entry = stats.get('__none__') || { running: 0, unread: 0 };
+            const entry = stats.get('__unassigned__') || { running: 0, unread: 0 };
             entry.running += 1;
             if (id !== selectedId) entry.unread += 1;
-            stats.set('__none__', entry);
+            stats.set('__unassigned__', entry);
         });
         return stats;
     }, [knownConversations, list, runningSet, seen, seenAt, selectedId]);
@@ -443,7 +443,7 @@ export default function ConversationList({
                                 <IconFolder aria-hidden="true" />
                                 <span className="chat-conv-group-name">{group.title}</span>
                                 {(() => {
-                                    const stat = groupStats.get(group.projectId || '__none__');
+                                    const stat = groupStats.get(group.projectId || '__unassigned__');
                                     if (!stat || (!stat.running && !stat.unread)) return null;
                                     const unreadOnly = Math.max(0, stat.unread - stat.running);
                                     const summary = [

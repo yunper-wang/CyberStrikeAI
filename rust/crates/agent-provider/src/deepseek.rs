@@ -6,16 +6,16 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::sse::{SseDecoder, SseItem};
 use crate::{
     ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
     response_timeout, send_request, stream_idle_timeout,
 };
-use crate::sse::{SseDecoder, SseItem};
 
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 const MAX_ERROR_CHARS: usize = 2_000;
@@ -91,9 +91,7 @@ impl ModelProvider for DeepSeekProvider {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(&self.api_key);
         if api_key.trim().is_empty() {
-            return Err(ProviderError::Protocol(
-                "DeepSeek API key is empty".into(),
-            ));
+            return Err(ProviderError::Protocol("DeepSeek API key is empty".into()));
         }
 
         let base_url = request
@@ -126,7 +124,7 @@ impl ModelProvider for DeepSeekProvider {
             return Err(ProviderError::http_status(
                 "DeepSeek",
                 status.as_u16(),
-                truncate_text(&text, MAX_ERROR_CHARS)
+                truncate_text(&text, MAX_ERROR_CHARS),
             ));
         }
 
@@ -822,9 +820,7 @@ mod tests {
     fn synthesizes_finish_when_done_without_finish_reason() {
         let mut state = StreamState::default();
         let _ = state
-            .process_payload(
-                "{\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}",
-            )
+            .process_payload("{\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}")
             .expect("process");
         assert!(matches!(
             state.finish_on_done(),

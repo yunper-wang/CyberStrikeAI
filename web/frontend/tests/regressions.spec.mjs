@@ -80,7 +80,12 @@ test('chat: shows active plan details and reloads the current conversation on re
         running: true, total: 2, completed: 1, activeStep: 2, tasks: [
             { id: '1', subject: '整理现有资料', status: 'completed' },
             { id: '2', subject: '汇总检查结果', status: 'in_progress' }
-        ]
+        ],
+        activeExecutions: [{
+            id: 'exec-task-1',
+            toolName: 'subagent',
+            partialOutput: 'subagent running execute-python-script'
+        }]
     } });
     const main = await visit(page, `chat?conversation=${CONVERSATION.id}`);
     const header = main.locator('.chat-header');
@@ -88,7 +93,9 @@ test('chat: shows active plan details and reloads the current conversation on re
     const strip = main.locator('.chat-plan-strip');
     await expect(strip).toContainText('1/2');
     await strip.getByRole('button', { name: label('chat.planDetails', '详情') }).click();
-    await expect(page.getByRole('dialog', { name: label('chat.planTasks') })).toContainText('汇总检查结果');
+    const planDialog = page.getByRole('dialog', { name: label('chat.planTasks') });
+    await expect(planDialog).toContainText('汇总检查结果');
+    await expect(planDialog).toContainText('subagent running execute-python-script');
     await page.getByRole('dialog', { name: label('chat.planTasks') }).locator('.semi-sidesheet-close').click();
     const before = mockApi.calls('GET', path).length;
     await header.getByRole('button', { name: label('chat.refreshConversation') }).click();
@@ -96,14 +103,9 @@ test('chat: shows active plan details and reloads the current conversation on re
     expect(mockApi.writes()).toEqual([]);
 });
 
-test('legacy update bookmark opens the current settings tab', async ({ page, mockApi }) => {
-    mockApi.respond('GET', '/api/system/update', { json: { status: {} } });
-    mockApi.respond('GET', '/api/storage/meta', { json: {} });
-    mockApi.respond('GET', '/api/storage/status', { json: {} });
-    // Storage and update share the current section shell.
+test('removed legacy update bookmark returns 404', async ({ page }) => {
     await page.goto('/static/app/#system-update');
-    await expect(page).toHaveURL(/#\/settings\?section=update$/);
-    await expect.poll(() => mockApi.calls('GET', '/api/system/update').length).toBeGreaterThan(0);
+    await expect(page.getByText('404', { exact: true })).toBeVisible();
 });
 
 test('read notification does not add to unread count and its timestamp is shown', async ({ page, mockApi }) => {
@@ -282,11 +284,11 @@ test.describe('chat composer projects', () => {
         const input = main.getByRole('textbox', { name: label('chat.composerLabel', '对话内容') });
         await expect(context.getByRole('combobox')).toHaveCount(3);
         await input.fill(message);
-        await context.getByRole('combobox').filter({ hasText: label('chat.agentModePiSingle') }).click();
-        for (const key of ['chat.agentModePiSingle', 'chat.agentModeDeep', 'chat.agentModePlanExecuteLabel', 'chat.agentModeSupervisorLabel']) {
+        await context.getByRole('combobox').filter({ hasText: label('chat.agentModeRuntimeSingle') }).click();
+        for (const key of ['chat.agentModeRuntimeSingle', 'chat.agentModeDeep', 'chat.agentModePlanExecuteLabel', 'chat.agentModeSupervisorLabel']) {
             await expect(page.getByRole('listbox').getByText(label(key), { exact: true })).toBeVisible();
         }
-        await page.getByRole('listbox').getByText(label('chat.agentModePiSingle'), { exact: true }).click();
+        await page.getByRole('listbox').getByText(label('chat.agentModeRuntimeSingle'), { exact: true }).click();
         await context.getByRole('combobox').filter({ hasText: label('chat.defaultWorkspace', '默认工作区') }).click();
         await page.getByRole('listbox').getByText(PROJECT.name, { exact: true }).click();
         await expect(context.getByRole('combobox').filter({ hasText: PROJECT.name })).toBeVisible();

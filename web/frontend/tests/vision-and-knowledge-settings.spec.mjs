@@ -140,7 +140,7 @@ test.describe('vision and knowledge frontend configuration', () => {
             total_items: 0,
             indexed_items: 0
         } });
-        const main = await visit(page, 'knowledge-management');
+        const main = await visit(page, 'knowledge?tab=management');
         await expect(main.getByText('知识库功能未启用，请前往系统设置启用知识检索功能')).toBeVisible();
         await expect(main.getByRole('button', { name: '构建索引', exact: true })).toBeDisabled();
         await main.getByRole('button', { name: '前往启用知识库', exact: true }).click();

@@ -5,7 +5,7 @@ import { api } from '../../lib/http';
 import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
 import { Drawer, toastError, toastWarning } from '../../components/ui';
-import RecordGraph from '../graph/RecordGraph';
+import RecordGraph from '../../components/graph/RecordGraph';
 import { errText } from './helpers';
 
 const { Text } = Typography;

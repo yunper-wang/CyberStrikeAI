@@ -1,4 +1,4 @@
-import { api, getAuthToken } from '../../lib/http';
+import { api, consumeEventStream } from '../../lib/http';
 import { translate } from '../../lib/messages.js';
 
 export function newIdempotencyKey(prefix = 'op') {
@@ -189,44 +189,21 @@ export const pluginApi = {
  */
 export function streamPluginLogs(installId, { after = 0, onEntry, onError, onClose } = {}) {
     const controller = new AbortController();
-    const token = getAuthToken();
     const headers = { Accept: 'text/event-stream' };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const url = `/api/plugins/installs/${encodeURIComponent(installId)}/logs?after=${encodeURIComponent(String(after))}`;
 
     (async () => {
         try {
-            const response = await fetch(url, { method: 'GET', headers, signal: controller.signal });
-            if (response.status === 401) {
-                window.dispatchEvent(new CustomEvent('csai:unauthorized'));
-            }
-            if (!response.ok || !response.body) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                buffer += decoder.decode(value, { stream: true });
-                let idx;
-                while ((idx = buffer.indexOf('\n')) >= 0) {
-                    const line = buffer.slice(0, idx).replace(/\r$/, '');
-                    buffer = buffer.slice(idx + 1);
-                    if (!line.startsWith('data:')) continue;
-                    const raw = line.slice(5).trim();
-                    if (!raw) continue;
-                    try {
-                        onEntry?.(JSON.parse(raw));
-                    } catch {
-                        // ignore malformed keepalive payload
-                    }
-                }
-            }
+            const response = await api.raw(`/plugins/installs/${encodeURIComponent(installId)}/logs`, {
+                query: { after },
+                headers,
+                signal: controller.signal,
+                timeout: 0
+            });
+            if (!response.body) throw new Error('response body unavailable');
+            await consumeEventStream(response, onEntry);
             onClose?.();
         } catch (err) {
-            if (err?.name === 'AbortError') {
+            if (controller.signal.aborted || err?.name === 'AbortError') {
                 onClose?.();
                 return;
             }

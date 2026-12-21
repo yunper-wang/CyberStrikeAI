@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Button, SideSheet, Space, Table, Tag, Typography } from '@douyinfe/semi-ui';
 import { api, downloadFile } from '../../lib/http';
-import RecordGraph from '../graph/RecordGraph';
+import RecordGraph from '../../components/graph/RecordGraph';
 import { useT } from '../../lib/i18n';
 import { useResource } from '../../components/hooks';
 import { ErrorBanner, JsonViewer, KeyValueList, confirmAction, toastError, toastSuccess } from '../../components/ui';

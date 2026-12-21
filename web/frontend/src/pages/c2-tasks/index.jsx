@@ -3,25 +3,23 @@
  */
 import { useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Button, Input, Select, Space, Tag, Typography } from '@douyinfe/semi-ui';
+import { Button, Input, Select, Space, Tag } from '@douyinfe/semi-ui';
 import { IconPlus, IconRefresh } from '@douyinfe/semi-icons';
 import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
 import { useInterval, useResource } from '../../components/hooks';
 import {
     Drawer, PageHeader, SectionCard, StatGrid, DataTable, ErrorBanner,
-    confirmAction, toastError, toastSuccess
+    toastError, toastSuccess
 } from '../../components/ui';
-import { formatDateTime } from '../../lib/format';
-import * as c2 from '../c2-sessions/components/c2-api';
+import * as c2 from '../../components/c2/c2-api';
 import {
     TASK_STATUS_COLOR, TASK_TYPES, TimePresetBar, TimeText,
     formatDurationMs, presetToSince, taskStatusOptions
-} from '../c2-sessions/components/c2-shared';
+} from '../../components/c2/c2-shared';
+import { C2TaskDetail, useC2TaskActions } from '../../components/c2/task-ui';
 import CreateTaskModal from './CreateTaskModal';
 import './page.css';
-
-const { Text } = Typography;
 
 export default function C2TasksPage() {
     const t = useT();
@@ -37,7 +35,6 @@ export default function C2TasksPage() {
     const [preset, setPreset] = useState('all');
     const [sessionInput, setSessionInput] = useState(searchParams.get('session_id') || '');
     const [sessionFilter, setSessionFilter] = useState(searchParams.get('session_id') || '');
-    const [detail, setDetail] = useState(null);
     const [creating, setCreating] = useState(false);
     const [submitting, setSubmitting] = useState(false);
 
@@ -54,6 +51,7 @@ export default function C2TasksPage() {
     const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
     const total = Number(data?.total ?? tasks.length);
     const counts = data?.status_counts || {};
+    const { detail, setDetail, cancel, remove } = useC2TaskActions({ reload });
 
     useInterval(() => reload({ silent: true }), 5000);
 
@@ -73,7 +71,9 @@ export default function C2TasksPage() {
         setSessionInput('');
         setSessionFilter('');
         setPage(1);
-        setSearchParams(new URLSearchParams(), { replace: true });
+        const next = new URLSearchParams(searchParams);
+        next.delete('session_id');
+        setSearchParams(next, { replace: true });
     };
 
     const metrics = [
@@ -87,32 +87,6 @@ export default function C2TasksPage() {
             tone: 'warning'
         }
     ];
-
-    const cancel = async task => {
-        try {
-            await c2.cancelTask(task.id);
-            toastSuccess(t('c2.tasks.toastCancelled', null, '任务已取消'));
-            reload({ silent: true });
-        } catch (err) {
-            toastError(err);
-        }
-    };
-
-    const remove = task => {
-        confirmAction({
-            title: t('c2.tasks.deleteOne', null, '删除任务'),
-            content: t('c2.tasks.confirmDeleteOne', null, '确定从服务器删除该任务记录吗？此操作不可恢复。'),
-            onOk: async () => {
-                try {
-                    await c2.deleteTasks([task.id]);
-                    toastSuccess(t('c2.tasks.toastDeleted', null, '已删除 {{n}} 条').replace('{{n}}', '1'));
-                    reload();
-                } catch (err) {
-                    toastError(err);
-                }
-            }
-        });
-    };
 
     const waitForTask = async task => {
         try {
@@ -300,30 +274,7 @@ export default function C2TasksPage() {
                     </Space>
                 )}
             >
-                {detail && (
-                    <div className="c2-task-detail">
-                        <div className="c2-task-detail-meta">
-                            <span className="c2-mono">{detail.id}</span>
-                            <Tag size="small" color={TASK_STATUS_COLOR[detail.status] || 'grey'}>{detail.status}</Tag>
-                            <Text type="tertiary" size="small">{formatDateTime(detail.createdAt)}</Text>
-                            <Text type="tertiary" size="small">{formatDurationMs(detail.durationMs)}</Text>
-                        </div>
-                        <div className="c2-field-label">{t('c2.tasks.labelPayload', null, '参数')}</div>
-                        <pre className="c2-pre">{JSON.stringify(detail.payload || {}, null, 2)}</pre>
-                        {detail.resultText && (
-                            <>
-                                <div className="c2-field-label">{t('c2.tasks.labelResult', null, '输出')}</div>
-                                <pre className="c2-pre">{detail.resultText}</pre>
-                            </>
-                        )}
-                        {detail.error && (
-                            <>
-                                <div className="c2-field-label">{t('c2.tasks.labelError', null, '错误')}</div>
-                                <pre className="c2-pre c2-pre-error">{detail.error}</pre>
-                            </>
-                        )}
-                    </div>
-                )}
+                <C2TaskDetail detail={detail} />
             </Drawer>
         </div>
     );

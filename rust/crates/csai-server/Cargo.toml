@@ -27,6 +27,8 @@ dingtalk-stream-sdk = "0.2"
 encoding_rs.workspace = true
 flate2.workspace = true
 hex.workspace = true
+image.workspace = true
+ipnet = "2"
 jsonschema.workspace = true
 open-lark = { version = "0.14", default-features = false, features = ["im", "websocket"] }
 qqbot-sdk-rs = "0.6"
@@ -38,6 +40,7 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+psl.workspace = true
 sha2.workspace = true
 sha1.workspace = true
 sqlx.workspace = true

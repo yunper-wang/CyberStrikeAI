@@ -8,7 +8,7 @@ import { EvidencePanel } from '../evidence';
 const { Text, Title } = Typography;
 
 const MODE_TAG = {
-    single: { key: 'chat.agentModePiSingle', label: '单代理', color: 'blue' },
+    single: { key: 'chat.agentModeRuntimeSingle', label: '单代理', color: 'blue' },
     deep: { key: 'chat.agentModeDeep', label: 'Deep', color: 'purple' },
     plan_execute: { key: 'chat.agentModePlanExecuteLabel', label: 'Plan-Execute', color: 'orange' },
     supervisor: { key: 'chat.agentModeSupervisorLabel', label: 'Supervisor', color: 'green' }

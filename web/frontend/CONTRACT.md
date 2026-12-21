@@ -1,7 +1,8 @@
 # 前端契约（React 19 + Semi Design）
 
 所有页面都在 `web/frontend/src/pages/<页面 id>/` 下实现，入口固定为 `index.jsx`，默认导出页面组件。
-页面 id 与路由 `#/<页面 id>` 一一对应，清单见 `src/pages/registry.js` 与 `src/lib/nav.js`。
+规范页面清单见 `src/pages/registry.js` 与 `src/lib/nav.js`；一个功能域只允许一个规范工作台，
+旧页面路由已删除且不再提供别名；侧栏只暴露规范工作台入口，不得复制第二套实现。
 
 ## 唯一允许的公共依赖
 
@@ -36,6 +37,7 @@ import {
 
 `api` 用法：`api.get('/vulnerabilities', { page: 1, page_size: 20 })`、`api.post('/x', body)`、
 `api.put`、`api.del`。路径不带 `/api` 前缀（自动补）。返回值已解析 JSON，非 2xx 抛 `ApiError`。
+错误展示统一使用 `errorMessage` / `errorProp`；不要在各页面重复解析 `payload.error`。
 
 `useResource(loader, deps)` 返回 `{ data, loading, error, reload, setData }`，列表页统一用它。
 
@@ -52,9 +54,29 @@ import {
 
 ## 数据契约来源
 
-后端接口在 `internal/app/app.go`（`setupRoutes`）注册，响应结构看 `internal/handler/*.go`。
-旧前端调用方式在 `web/static/js/<模块>.js`，字段名与请求体以旧代码 + handler 为准，不要臆造字段。
-页面容器在 `web/templates/index.html`（`id="page-<id>"`）可查既有交互与字段提示。
+后端是 Rust `csai-server`，接口以源码中的 `Router::route` 为唯一来源：
+
+- `rust/crates/csai-server/src/server.rs`：主应用、认证、配置、资产、漏洞、工作流、深度测评等路由。
+- `rust/crates/csai-server/src/c2.rs`：C2 监听器、会话、任务、载荷、事件、流量伪装。
+- `rust/crates/csai-server/src/webshell.rs`：WebShell 连接、执行、文件与 AI 会话绑定。
+- `rust/crates/csai-server/src/plugin.rs`：能力平台目录、安装、运行、网关与 LLM 绑定。
+- `rust/crates/csai-server/src/compat.rs`：兼容接口与计划任务。
+- `rust/crates/csai-server/src/openapi.rs`：OpenAPI 文档来源。
+
+不要引用或恢复 Go 路由。字段名、请求体与状态码以 Rust handler / serde 结构为准；新增或修改调用后必须运行：
+
+```sh
+npm run audit:api
+```
+
+`audit:api` 同时校验路径、HTTP method 和重复路由，必须保持 0 未匹配；新增或改方法时先改 Rust 路由，再更新前端调用。
+
+## 工作台路由
+
+- 规范入口：`#/security?tab=…`、`#/assets?tab=…`、`#/c2?tab=…`、`#/mcp?tab=…`、`#/knowledge?tab=…`、`#/skills?tab=…`、`#/agents?tab=…`。
+- 旧页面路由已删除，不再注册兼容入口；访问 `#/c2-sessions`、`#/knowledge-management` 等会返回 404。
+- 新功能只能加到规范工作台及其 `?tab=` 视图，不得再写独立页面或隐藏别名。
+- 工具启停保存使用 `config:write`，外部 MCP 服务配置使用 `mcp:write`；读取工具清单允许 `config:read` 或 `mcp:read`。
 
 ## 页面完成标准
 
@@ -63,6 +85,7 @@ import {
 3. 深链接：按 id 定位的页面从 `useSearchParams()` 读取（如 `#/vulnerabilities?id=xxx`），操作后写回 URL。
 4. 不改 `src/pages/registry.js`、`src/lib/*`、`src/components/*`、`src/layout/*`、`src/styles/app.css`。
 5. 页面目录内可以任意拆分文件，单文件建议 < 500 行。
+6. 同一功能域只能有一个规范页面；旧路由别名不得引入新的 API 调用或第二套状态机。
 
 ## 自检（不要跑整站构建，避免与其他页面互相干扰）
 

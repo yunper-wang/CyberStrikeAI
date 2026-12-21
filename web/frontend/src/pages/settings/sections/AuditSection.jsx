@@ -19,7 +19,7 @@ import { LoadingBlock, Mono, PermissionBanner } from './common';
 
 const { Text } = Typography;
 
-/** 与 web/static/js/audit.js 及后端 category/action 取值一致。 */
+/** 与 rust/crates/csai-server/src/server.rs 的审计 category/action 取值一致。 */
 const ACTIONS_BY_CATEGORY = {
     auth: ['login', 'logout', 'change_password'],
     config: ['apply', 'update'],

@@ -17,10 +17,6 @@ import { formatDateTime } from '../lib/format';
 import { useInterval } from '../components/hooks';
 
 const { Text } = Typography;
-const sidebarSubmenuProps = {
-    position: 'right',
-    contentClassName: 'cs-nav-flyout'
-};
 
 function useIsMobile() {
     const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 900px)').matches);
@@ -36,21 +32,11 @@ function useIsMobile() {
 function buildNavItems(tree, t, hasPermission, hasAnyPermission) {
     return tree
         .filter(item => (!item.anyPermission || hasAnyPermission(item.anyPermission)) && (!item.permission || hasPermission(item.permission)))
-        .map(item => {
-            const children = item.children
-                ? item.children.filter(child => !child.permission || hasPermission(child.permission))
-                : null;
-            if (children && children.length === 0) return null;
-            return {
-                itemKey: children ? item.id : item.id,
-                text: t(item.i18n, null, item.fallback),
-                icon: item.icon ? <item.icon aria-hidden="true" /> : undefined,
-                items: children
-                    ? children.map(child => ({ itemKey: child.id, text: t(child.i18n, null, child.fallback) }))
-                    : undefined
-            };
-        })
-        .filter(Boolean);
+        .map(item => ({
+            itemKey: item.id,
+            text: t(item.i18n, null, item.fallback),
+            icon: item.icon ? <item.icon aria-hidden="true" /> : undefined
+        }));
 }
 
 function ThemeMenu({ position = 'bottomRight' }) {
@@ -159,9 +145,9 @@ function NotificationsBell({ navigate, position = 'bottomRight' }) {
         setVisible(false);
         if (item.type === 'vulnerability_created' && item.vulnerabilityId) navigate(`/vulnerabilities?id=${encodeURIComponent(item.vulnerabilityId)}`);
         else if ((item.type === 'task_completed' || item.type === 'long_running_tasks') && item.conversationId) navigate(`/chat?conversation=${encodeURIComponent(item.conversationId)}`);
-        else if (item.type === 'task_failed') navigate('/mcp-monitor');
-        else if (item.type === 'hitl_pending') navigate('/hitl');
-        else if (item.type === 'c2_session_online') navigate('/c2-sessions');
+        else if (item.type === 'task_failed') navigate('/mcp?tab=monitor');
+        else if (item.type === 'hitl_pending') navigate('/security?tab=hitl');
+        else if (item.type === 'c2_session_online') navigate('/c2?tab=sessions');
     };
 
     const content = (
@@ -291,26 +277,23 @@ export default function AppLayout() {
     const mobile = useIsMobile();
     const [collapsed, setCollapsed] = useState(() => localStorage.getItem('csai-nav-collapsed') === '1');
     const [drawerOpen, setDrawerOpen] = useState(false);
-    const [openKeys, setOpenKeys] = useState([]);
 
     const segments = location.pathname.replace(/^\//, '').split('/');
     const pageId = segments[0] || 'dashboard';
     const page = findPage(pageId);
-    const selectedKeys = useMemo(() => [pageId], [pageId]);
+    const selectedKeys = useMemo(() => [page?.workspace || pageId], [page, pageId]);
     const navItems = useMemo(() => buildNavItems(NAV_TREE, t, hasPermission, hasAnyPermission), [t, hasPermission, hasAnyPermission]);
 
     useEffect(() => {
         setDrawerOpen(false);
-        if (page?.parent) setOpenKeys(keys => keys.includes(page.parent) ? keys : [...keys, page.parent]);
-    }, [location.pathname, page?.parent]);
+    }, [location.pathname]);
 
     useEffect(() => {
         document.title = `${page ? t(page.i18n, null, page.fallback) : t('navGroups.workbench')} · CyberStrikeAI`;
     }, [page, t]);
 
     const onSelect = ({ itemKey }) => {
-        const search = location.search;
-        const carry = ['chat', 'vulnerabilities', 'settings', 'deep-assessments'].includes(itemKey) && pageId === itemKey ? search : '';
+        const carry = pageId === itemKey ? location.search : '';
         navigate(`/${itemKey}${carry}`);
     };
 
@@ -350,9 +333,6 @@ export default function AppLayout() {
                                 selectedKeys={selectedKeys}
                                 onSelect={onSelect}
                                 isCollapsed={compact}
-                                subDropdownProps={sidebarSubmenuProps}
-                                openKeys={openKeys}
-                                onOpenChange={({ openKeys: keys }) => setOpenKeys(keys)}
                             />
                         </section>
                     );

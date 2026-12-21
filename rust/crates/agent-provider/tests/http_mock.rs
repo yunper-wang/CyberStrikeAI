@@ -5,7 +5,7 @@ use agent_provider::{
     AnthropicProvider, ModelProvider, ModelRequest, ModelStreamEvent, OpenAIProvider,
 };
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -63,9 +63,7 @@ async fn respond_sse(stream: &mut TcpStream, payload: &str) {
     stream.shutdown().await.expect("shutdown response");
 }
 
-async fn collect_events(
-    mut stream: agent_provider::ModelStream,
-) -> Vec<ModelStreamEvent> {
+async fn collect_events(mut stream: agent_provider::ModelStream) -> Vec<ModelStreamEvent> {
     let mut events = Vec::new();
     while let Some(item) = stream.next().await {
         events.push(item.expect("stream item"));
@@ -114,10 +112,12 @@ async fn openai_provider_posts_chat_completions_and_decodes_sse() {
         .expect("server task");
 
     assert!(recorded.head.starts_with("POST /v1/chat/completions "));
-    assert!(recorded
-        .head
-        .to_ascii_lowercase()
-        .contains("authorization: bearer openai-key"));
+    assert!(
+        recorded
+            .head
+            .to_ascii_lowercase()
+            .contains("authorization: bearer openai-key")
+    );
     assert!(recorded.body.get("thinking").is_none());
     assert_eq!(recorded.body["stream"], true);
     assert!(events.iter().any(|event| matches!(
@@ -223,9 +223,11 @@ async fn provider_returns_when_response_headers_exceed_timeout() {
         Err(error) => error,
     };
 
-    assert!(error
-        .to_string()
-        .contains("did not return response headers within 80 ms"));
+    assert!(
+        error
+            .to_string()
+            .contains("did not return response headers within 80 ms")
+    );
     assert!(error.is_retryable());
 }
 
@@ -269,7 +271,11 @@ async fn provider_stops_when_sse_stream_becomes_idle() {
     .await
     .expect("idle timeout ran");
 
-    assert!(error.to_string().contains("stream idle timeout after 80 ms"));
+    assert!(
+        error
+            .to_string()
+            .contains("stream idle timeout after 80 ms")
+    );
     assert!(error.is_retryable());
 }
 
@@ -277,5 +283,7 @@ async fn provider_stops_when_sse_stream_becomes_idle() {
 fn provider_error_retryability_distinguishes_auth_and_transient_statuses() {
     assert!(!agent_provider::ProviderError::http_status("OpenAI", 401, "bad key").is_retryable());
     assert!(agent_provider::ProviderError::http_status("OpenAI", 429, "rate limit").is_retryable());
-    assert!(agent_provider::ProviderError::http_status("OpenAI", 503, "unavailable").is_retryable());
+    assert!(
+        agent_provider::ProviderError::http_status("OpenAI", 503, "unavailable").is_retryable()
+    );
 }

@@ -2,7 +2,10 @@
  * 项目页私有工具：分类/置信度字典、错误文本归一化、图谱配色。
  * 仅本项目目录内使用，不进入公共模块。
  */
+import { errorMessage, errorProp } from '../../lib/http.js';
 import { translate } from '../../lib/messages.js';
+
+export { errorProp };
 
 export const FACT_CATEGORIES = [
     { value: 'target' },
@@ -113,40 +116,14 @@ export function nodeTypeLabel(t, type) {
 
 export const EDGE_TYPE_HINTS = ['discovered_on', 'depends_on', 'leads_to', 'enables', 'exploits'];
 
-/**
- * ApiError 的 message 可能是对象（工作流包等接口返回 {error:{code,message}}）。
- * 统一压成可展示字符串，避免把对象塞进 Banner/Toast。
- */
 export function errText(error, fallback = translate('projects.operationFailed', null, '操作失败')) {
-    if (!error) return fallback;
-    if (typeof error === 'string') return error;
-    const payload = error.payload;
-    if (payload && typeof payload === 'object') {
-        const body = payload.error;
-        if (typeof body === 'string' && body) return body;
-        if (body && typeof body === 'object') {
-            const message = typeof body.message === 'string' ? body.message : '';
-            const code = typeof body.code === 'string' ? body.code : '';
-            if (message) return code ? translate('projects.errorWithCode', { message, code }, '{{message}}（{{code}}）') : message;
-        }
-        if (typeof payload.message === 'string' && payload.message) return payload.message;
-    }
-    if (typeof error.message === 'string' && error.message && error.message !== '[object Object]') return error.message;
-    return fallback;
-}
-
-/** ErrorBanner 只接受带 message 的错误对象。 */
-export function errorProp(error, fallback = translate('common.loadFailed', null, '加载失败')) {
-    if (!error) return null;
-    return { message: errText(error, fallback) };
-}
-
-export function factKeyOf(record) {
-    return record?.fact_key || record?.key || record?.id || '';
-}
-
-export function isDeprecated(record) {
-    return String(record?.confidence || '').toLowerCase() === 'deprecated';
+    return errorMessage(
+        error,
+        fallback,
+        (message, code) => code
+            ? translate('projects.errorWithCode', { message, code }, '{{message}}（{{code}}）')
+            : message
+    );
 }
 
 /** 关系边（入边）文本框：每行 `type: source_fact_key`。 */

@@ -55,14 +55,12 @@ async fn run() -> Result<(), String> {
             .or_else(|| std::env::var("CSAI_BACKUP_PASSPHRASE").ok())
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| {
-                "--restore-backup requires --restore-passphrase or CSAI_BACKUP_PASSPHRASE".to_owned()
+                "--restore-backup requires --restore-passphrase or CSAI_BACKUP_PASSPHRASE"
+                    .to_owned()
             })?;
-        let report = csai_server::backup::restore_backup_file(
-            backup_path,
-            &passphrase,
-            destination,
-        )
-        .map_err(|error| error.to_string())?;
+        let report =
+            csai_server::backup::restore_backup_file(backup_path, &passphrase, destination)
+                .map_err(|error| error.to_string())?;
         println!(
             "{}",
             serde_json::to_string_pretty(&report)
@@ -84,8 +82,8 @@ async fn run() -> Result<(), String> {
         arguments.https = environment_https;
         arguments.http = environment_http;
     }
-    let mut config = AppConfig::load_or_default(&arguments.config)
-        .map_err(|error| error.to_string())?;
+    let mut config =
+        AppConfig::load_or_default(&arguments.config).map_err(|error| error.to_string())?;
     if let Some(host) = arguments.host {
         config.server.host = host;
     }
@@ -109,6 +107,9 @@ async fn run() -> Result<(), String> {
         return Ok(());
     }
     csai_server::robot_background::start_background_tasks(&state);
+    csai_server::asm::start_background_worker(&state);
+    csai_server::external_mcp_manager::start_background_tasks(&state);
+    csai_server::server::start_batch_scheduler(&state);
     if let Some(password) = state
         .auth
         .bootstrap_admin(requested_password.as_deref())
@@ -137,14 +138,23 @@ async fn run() -> Result<(), String> {
     let address: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|error| format!("invalid listen address {host}:{port}: {error}"))?;
-    let tls = csai_server::tls::prepare_tls(&config.server, &arguments.config, arguments.https, arguments.http)
-        .await?;
+    let tls = csai_server::tls::prepare_tls(
+        &config.server,
+        &arguments.config,
+        arguments.https,
+        arguments.http,
+    )
+    .await?;
     let standard_listener = std::net::TcpListener::bind(address)
         .map_err(|error| format!("failed to listen on {address}: {error}"))?;
     let local_address = standard_listener
         .local_addr()
         .map_err(|error| format!("failed to read listen address: {error}"))?;
     let restart_rx = state.lifecycle.subscribe_restart();
+    if let Err(error) = csai_server::plugin::start_runtime(state.clone()).await {
+        eprintln!("Plugin runtime is unavailable: {error}");
+    }
+    csai_server::c2::start_watchdog(state.clone());
     if let Some(rustls) = tls {
         if config.server.tls_http_redirect {
             eprintln!(
@@ -160,9 +170,7 @@ async fn run() -> Result<(), String> {
             let app = csai_server::tls::https_redirect_router(router(state.clone()), port);
             axum::serve(
                 listener,
-                app.into_make_service_with_connect_info::<
-                    csai_server::tls::ConnectionSecurity,
-                >(),
+                app.into_make_service_with_connect_info::<csai_server::tls::ConnectionSecurity>(),
             )
             .with_graceful_shutdown(wait_for_shutdown(restart_rx))
             .await
@@ -199,6 +207,8 @@ async fn run() -> Result<(), String> {
             .await
             .map_err(|error| format!("HTTP server failed: {error}"))?;
     }
+    csai_server::plugin::stop_runtime(&state).await;
+    csai_server::c2::stop_watchdog(&state);
     if state.lifecycle.restart_requested() {
         restart_process(restart_executable)?;
     }
@@ -259,11 +269,10 @@ fn parse_arguments() -> Result<Arguments, String> {
             "--https" => parsed.https = true,
             "--reset-admin-password" => parsed.reset_admin_password = true,
             "--restore-backup" => {
-                parsed.restore_backup = Some(PathBuf::from(
-                    arguments
-                        .next()
-                        .ok_or_else(|| "--restore-backup requires a path".to_owned())?,
-                ));
+                parsed.restore_backup =
+                    Some(PathBuf::from(arguments.next().ok_or_else(|| {
+                        "--restore-backup requires a path".to_owned()
+                    })?));
             }
             "--restore-to" => {
                 parsed.restore_to = Some(PathBuf::from(

@@ -1,6 +1,7 @@
 import { formatDateTime } from '../../lib/format';
 import { api } from '../../lib/http';
 import { saveMarkdownFile } from '../../lib/save-markdown';
+import { normalizeLegacyEventType, normalizeLegacyEventValue } from './stream';
 
 const ROLE_LABELS = { user: 'User', assistant: 'Assistant', system: 'System' };
 
@@ -26,13 +27,13 @@ function formatMarkdown(conversation, includeToolDetails, locale) {
         if (message.processDetails?.length) {
             lines.push('### Process Details', '');
             for (const detail of message.processDetails) {
-                const type = detail.eventType || 'event';
+                const type = normalizeLegacyEventType(detail.eventType || 'event');
                 const date = detail.createdAt || detail.timestamp;
                 const when = date ? ` ${formatDateTime(date, locale)}` : '';
                 const description = detail.message ? `: ${detail.message}` : '';
                 lines.push(`- \`${type}\`${when}${description}`);
                 if (includeToolDetails && detail.data && (type === 'tool_call' || type === 'tool_result')) {
-                    lines.push('', '```json', JSON.stringify(detail.data, null, 2), '```', '');
+                    lines.push('', '```json', JSON.stringify(normalizeLegacyEventValue(detail.data), null, 2), '```', '');
                 }
             }
             lines.push('');

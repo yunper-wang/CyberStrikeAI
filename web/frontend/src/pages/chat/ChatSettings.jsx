@@ -12,7 +12,7 @@ import { REASONING_EFFORTS, REASONING_MODES, reasoningSummary } from './useModel
 const { Text } = Typography;
 const HITL_MODES = ['off', 'approval', 'review_edit'];
 const HITL_TIMEOUTS = [60, 300, 600, 0];
-const DEFAULT_HITL_SESSION_TOOL_WHITELIST = 'tool_search, skill, task, write_todos, transfer_to_agent, exit, TaskCreate, TaskGet, TaskUpdate, TaskList, upsert_project_fact, get_project_fact';
+const DEFAULT_HITL_SESSION_TOOL_WHITELIST = 'tool_search, skill, task, write_todos, transfer, exit, TaskCreate, TaskGet, TaskUpdate, TaskList, upsert_project_fact, get_project_fact';
 
 function normalizeMode(mode, enabled) {
     if (enabled === false) return 'off';

@@ -1,16 +1,15 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agent_core::{
-    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext, ToolResult,
-    ToolSpec,
+    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext, ToolResult, ToolSpec,
 };
 use agent_provider::testing::RecordingScriptedProvider;
 use agent_provider::{ModelStreamEvent, ToolCallDelta};
 use agent_runtime::{AgentRuntime, RunHandle};
 use agent_session::InMemorySessionStore;
 use agent_tools::{ToolError, ToolRegistry};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 fn model() -> ModelSpec {
@@ -177,10 +176,12 @@ async fn codemode_runs_calls_in_order_and_returns_structured_results() {
     assert_eq!(results.len(), 2);
     assert_eq!(results[0]["content"], "0:one");
     assert_eq!(results[1]["content"], "1:two");
-    assert!(provider.requests()[0]
-        .tools
-        .iter()
-        .any(|tool| tool.name == "codemode"));
+    assert!(
+        provider.requests()[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "codemode")
+    );
 }
 
 #[tokio::test]
@@ -223,8 +224,10 @@ async fn codemode_applies_output_schema_to_inner_tool_results() {
         .expect("tool result");
     let payload: Value = serde_json::from_str(&tool_result.text()).expect("JSON result");
     assert_eq!(payload["results"][0]["is_error"], true);
-    assert!(payload["results"][0]["content"]
-        .as_str()
-        .expect("content")
-        .contains("invalid tool output"));
+    assert!(
+        payload["results"][0]["content"]
+            .as_str()
+            .expect("content")
+            .contains("invalid tool output")
+    );
 }

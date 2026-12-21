@@ -102,8 +102,6 @@ hitl:
   tool_whitelist: [read_file, glob, grep, tool_search]
 c2:
   enabled: false
-agent_runtime:
-  engine: pi
 ```
 
 Pair with proxy auth, dedicated OS user, log collection, encrypted backups, and project closeout cleanup.

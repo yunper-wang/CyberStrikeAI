@@ -37,9 +37,12 @@ async fn ensure_access(
     state: &AppState,
     authenticated: &Authenticated,
     conversation_id: &str,
+    permission: &str,
 ) -> Result<(), ApiError> {
-    if !authenticated.0.has_permission("chat:read") {
-        return Err(ApiError::Forbidden("missing permission: chat:read".into()));
+    if !authenticated.0.has_permission(permission) {
+        return Err(ApiError::Forbidden(format!(
+            "missing permission: {permission}"
+        )));
     }
     if state
         .db
@@ -144,7 +147,10 @@ fn add_edge(edges: &mut Vec<ChainEdge>, source: &str, target: &str, edge_type: &
     if source == target {
         return;
     }
-    let id = format!("edge:{}", short_hash(&format!("{source}\0{target}\0{edge_type}")));
+    let id = format!(
+        "edge:{}",
+        short_hash(&format!("{source}\0{target}\0{edge_type}"))
+    );
     if edges.iter().any(|edge| edge.id == id) {
         return;
     }
@@ -178,7 +184,10 @@ fn target_node(
     targets
         .entry(target.to_owned())
         .or_insert_with(|| {
-            let id = format!("target:{}", short_hash(&format!("{conversation_id}\0{target}")));
+            let id = format!(
+                "target:{}",
+                short_hash(&format!("{conversation_id}\0{target}"))
+            );
             nodes.push(ChainNode {
                 id: id.clone(),
                 node_type: "target".into(),
@@ -370,7 +379,13 @@ pub async fn get_attack_chain(
     authenticated: Authenticated,
     Path(conversation_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    ensure_access(&state, &authenticated, &conversation_id).await?;
+    ensure_access(
+        &state,
+        &authenticated,
+        &conversation_id,
+        "attackchain:read",
+    )
+    .await?;
     if let Some(chain) = load_cached(&state, &conversation_id).await? {
         return Ok(Json(chain));
     }
@@ -382,6 +397,12 @@ pub async fn regenerate_attack_chain(
     authenticated: Authenticated,
     Path(conversation_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    ensure_access(&state, &authenticated, &conversation_id).await?;
+    ensure_access(
+        &state,
+        &authenticated,
+        &conversation_id,
+        "attackchain:write",
+    )
+    .await?;
     Ok(Json(build_chain(&state, &conversation_id).await?))
 }

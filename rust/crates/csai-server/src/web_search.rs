@@ -104,10 +104,7 @@ impl WebSearchConfig {
             && !matches!(self.provider.as_str(), "duckduckgo" | "keenable")
             && self.api_key().is_empty()
         {
-            return Err(format!(
-                "{} search API key is required",
-                self.provider
-            ));
+            return Err(format!("{} search API key is required", self.provider));
         }
         Ok(())
     }
@@ -180,8 +177,14 @@ impl WebSearchRequest {
         for (input, target) in [
             (self.brave_api_key.as_deref(), &mut config.brave_api_key),
             (self.tavily_api_key.as_deref(), &mut config.tavily_api_key),
-            (self.deepseek_api_key.as_deref(), &mut config.deepseek_api_key),
-            (self.keenable_api_key.as_deref(), &mut config.keenable_api_key),
+            (
+                self.deepseek_api_key.as_deref(),
+                &mut config.deepseek_api_key,
+            ),
+            (
+                self.keenable_api_key.as_deref(),
+                &mut config.keenable_api_key,
+            ),
         ] {
             if let Some(value) = input.map(str::trim)
                 && !value.is_empty()
@@ -218,13 +221,14 @@ fn persist_web_search(state: &AppState, config: &WebSearchConfig) -> Result<(), 
     if !document.is_mapping() {
         *document = serde_yaml::Value::Mapping(Default::default());
     }
-    let value = serde_yaml::to_value(config)
-        .map_err(|error| ApiError::Internal(format!("failed to serialize web search config: {error}")))?;
+    let value = serde_yaml::to_value(config).map_err(|error| {
+        ApiError::Internal(format!("failed to serialize web search config: {error}"))
+    })?;
     document
         .as_mapping_mut()
         .expect("configuration was normalized to a mapping")
         .insert(serde_yaml::Value::String("web_search".into()), value);
-    crate::server::persist_config_document(state, &document)
+    crate::server::config::persist_config_document(state, &document)
 }
 
 pub async fn get_web_search(
@@ -240,7 +244,9 @@ pub async fn update_web_search(
     Json(request): Json<WebSearchRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if !authenticated.0.has_permission("config:write") {
-        return Err(ApiError::Forbidden("missing permission: config:write".into()));
+        return Err(ApiError::Forbidden(
+            "missing permission: config:write".into(),
+        ));
     }
     let old = state.web_search.config().await;
     let next = request.merge(&old).map_err(ApiError::BadRequest)?;
@@ -255,7 +261,9 @@ pub async fn test_web_search(
     Json(mut request): Json<WebSearchRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if !authenticated.0.has_permission("config:write") {
-        return Err(ApiError::Forbidden("missing permission: config:write".into()));
+        return Err(ApiError::Forbidden(
+            "missing permission: config:write".into(),
+        ));
     }
     request.enabled = true;
     let old = state.web_search.config().await;
@@ -286,24 +294,28 @@ pub struct SearchResult {
     pub snippet: String,
 }
 
-pub async fn search(
-    config: &WebSearchConfig,
-    query: &str,
-    count: i64,
-) -> Result<Value, String> {
+pub async fn search(config: &WebSearchConfig, query: &str, count: i64) -> Result<Value, String> {
     let config = config.clone().normalize();
     if !config.enabled {
         return Err("web search is disabled".into());
     }
     config.validate()?;
     let query = query.trim();
-    let max_query_chars = if config.provider == "deepseek" { 128 } else { 512 };
+    let max_query_chars = if config.provider == "deepseek" {
+        128
+    } else {
+        512
+    };
     if query.is_empty() || query.chars().count() > max_query_chars {
         return Err(format!(
             "search query must contain 1-{max_query_chars} characters"
         ));
     }
-    let count = if count == 0 { config.max_results } else { count };
+    let count = if count == 0 {
+        config.max_results
+    } else {
+        count
+    };
     if !(1..=10).contains(&count) {
         return Err("count must be between 1 and 10".into());
     }
@@ -326,7 +338,10 @@ pub async fn search(
                 .get("https://html.duckduckgo.com/html/")
                 .query(&[("q", query)])
                 .header(reqwest::header::ACCEPT, "text/html")
-                .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (compatible; CyberStrikeAI/1.0)")
+                .header(
+                    reqwest::header::USER_AGENT,
+                    "Mozilla/5.0 (compatible; CyberStrikeAI/1.0)",
+                )
                 .send()
                 .await
         }
@@ -432,8 +447,8 @@ pub async fn search(
 }
 
 fn parse_search_json(body: &[u8], provider: &str) -> Result<Vec<SearchResult>, String> {
-    let value: Value =
-        serde_json::from_slice(body).map_err(|_| "search provider returned invalid JSON".to_owned())?;
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|_| "search provider returned invalid JSON".to_owned())?;
     if value.get("error").is_some_and(|error| !error.is_null()) {
         return Err("search provider reported an error; check credentials and quota".into());
     }
@@ -523,9 +538,7 @@ fn parse_duckduckgo(body: &str) -> Result<Vec<SearchResult>, String> {
         if body.contains("no-results") || body.contains("no-results__message") {
             return Ok(results);
         }
-        return Err(
-            "DuckDuckGo returned a challenge or an unrecognized result page".into(),
-        );
+        return Err("DuckDuckGo returned a challenge or an unrecognized result page".into());
     }
     Ok(results)
 }

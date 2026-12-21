@@ -455,12 +455,12 @@ test.describe('model channel editing', () => {
         const panel = (await ready(page)).locator('.settings-channel-panel');
 
         // Expand failover collapse panel and select backup channel
-        await panel.getByText('Pi 模型 Failover 备用通道').first().click();
-        const failoverSelect = panel.getByRole('combobox', { name: 'Pi 模型 Failover 备用通道' });
+        await panel.getByText('Agent 模型 Failover 备用通道').first().click();
+        const failoverSelect = panel.getByRole('combobox', { name: 'Agent 模型 Failover 备用通道' });
         await failoverSelect.click();
         await page.getByRole('option', { name: '备用通道' }).click();
         await page.keyboard.press('Escape');
-        await panel.getByLabel('Pi 模型 Failover 最大切换次数').fill('2');
+        await panel.getByLabel('Agent 模型 Failover 最大切换次数').fill('2');
         await panel.getByRole('button', { name: '保存备用通道链', exact: true }).click();
 
         expect(mockApi.calls('PUT', '/api/config')[0].body).toEqual({

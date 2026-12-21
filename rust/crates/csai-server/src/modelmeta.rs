@@ -27,15 +27,6 @@ pub struct ContextInfo {
     pub probe_status: u16,
 }
 
-impl ContextInfo {
-    pub fn is_local_backend(&self) -> bool {
-        matches!(
-            self.backend.as_str(),
-            "ollama" | "llamacpp" | "lmstudio" | "omlx" | "vllm"
-        )
-    }
-}
-
 pub async fn detect_context(
     base_url: &str,
     model: &str,
@@ -67,16 +58,13 @@ pub async fn detect_context(
         .unwrap_or_else(|_| reqwest::Client::new());
 
     for root in probe_roots(&parsed) {
-        if let Some(info) =
-            detect_ollama(&client, &root, &base, model, api_key, headers).await
-        {
+        if let Some(info) = detect_ollama(&client, &root, &base, model, api_key, headers).await {
             return info;
         }
         if let Some(info) = detect_llama_cpp(&client, &root, api_key, headers).await {
             return info;
         }
-        if let Some(info) = detect_lm_studio(&client, &root, model, api_key, headers).await
-        {
+        if let Some(info) = detect_lm_studio(&client, &root, model, api_key, headers).await {
             return info;
         }
     }
@@ -86,10 +74,7 @@ pub async fn detect_context(
 fn probe_roots(parsed: &Url) -> Vec<String> {
     let mut roots = Vec::new();
     let origin = parsed.origin().ascii_serialization();
-    let path = parsed
-        .path()
-        .trim_end_matches('/')
-        .trim_end_matches("/v1");
+    let path = parsed.path().trim_end_matches('/').trim_end_matches("/v1");
     let prefix = format!("{origin}{path}");
     for root in [prefix, origin] {
         let root = root.trim_end_matches('/').to_owned();
@@ -268,8 +253,10 @@ async fn detect_ollama(
         }
     }
     info.runtime_unknown = true;
-    info.warnings
-        .extend([WARNING_OLLAMA_RUNTIME_UNKNOWN.into(), WARNING_CONTEXT_UNKNOWN.into()]);
+    info.warnings.extend([
+        WARNING_OLLAMA_RUNTIME_UNKNOWN.into(),
+        WARNING_CONTEXT_UNKNOWN.into(),
+    ]);
     Some(info)
 }
 
@@ -323,10 +310,7 @@ async fn detect_llama_cpp(
         return None;
     }
     let props = props?;
-    let mut window = raw_int(
-        props
-            .pointer("/default_generation_settings/params/n_ctx"),
-    );
+    let mut window = raw_int(props.pointer("/default_generation_settings/params/n_ctx"));
     if window == 0 {
         window = raw_int(props.pointer("/default_generation_settings/n_ctx"));
     }
@@ -428,10 +412,7 @@ async fn detect_lm_studio(
             info.loaded = true;
             return Some(info);
         }
-        if let Some(instances) = chosen
-            .get("loaded_instances")
-            .and_then(Value::as_array)
-        {
+        if let Some(instances) = chosen.get("loaded_instances").and_then(Value::as_array) {
             for instance in instances {
                 let context = raw_int(instance.get("context_length"));
                 if context > 0 {
@@ -440,8 +421,7 @@ async fn detect_lm_studio(
                     info.loaded = true;
                     return Some(info);
                 }
-                let config_context =
-                    raw_int(instance.pointer("/config/context_length"));
+                let config_context = raw_int(instance.pointer("/config/context_length"));
                 if config_context > 0 {
                     info.context_window = config_context;
                     info.source = "lmstudio_loaded_instance_config".into();
@@ -519,7 +499,10 @@ async fn detect_openai_compatible(
             info.backend = owned_by.clone();
         }
         let candidates = [
-            ("openai_models_max_model_len", raw_int(chosen.get("max_model_len"))),
+            (
+                "openai_models_max_model_len",
+                raw_int(chosen.get("max_model_len")),
+            ),
             (
                 "openai_models_context_length",
                 raw_int(chosen.get("context_length")),
@@ -533,9 +516,7 @@ async fn detect_openai_compatible(
                 raw_int(chosen.get("context_window")),
             ),
         ];
-        if let Some((source, window)) =
-            candidates.into_iter().find(|(_, window)| *window > 0)
-        {
+        if let Some((source, window)) = candidates.into_iter().find(|(_, window)| *window > 0) {
             info.context_window = window;
             info.source = source.into();
         }
@@ -597,7 +578,10 @@ async fn detect_omlx_runtime(
                 backend: "omlx".into(),
                 context_window: window,
                 source: "omlx_models_status".into(),
-                loaded: entry.get("loaded").and_then(Value::as_bool).unwrap_or(false),
+                loaded: entry
+                    .get("loaded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 ..ContextInfo::default()
             });
         }
@@ -659,13 +643,8 @@ mod tests {
             get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
         );
         let base = spawn(app).await;
-        let info = detect_context(
-            &format!("{base}/v1"),
-            "unknown/model",
-            "",
-            &BTreeMap::new(),
-        )
-        .await;
+        let info =
+            detect_context(&format!("{base}/v1"), "unknown/model", "", &BTreeMap::new()).await;
         assert!(info.probe_failed);
         assert_eq!(info.probe_status, 503);
     }
@@ -688,10 +667,7 @@ mod tests {
                     }))
                 }),
             )
-            .route(
-                "/ollama/api/show",
-                post(|| async { axum::Json(json!({})) }),
-            );
+            .route("/ollama/api/show", post(|| async { axum::Json(json!({})) }));
         let base = spawn(app).await;
         let info = detect_context(
             &format!("{base}/ollama/v1"),

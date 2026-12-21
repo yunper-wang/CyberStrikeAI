@@ -1,16 +1,15 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agent_core::{
-    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext, ToolResult,
-    ToolSpec,
+    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext, ToolResult, ToolSpec,
 };
 use agent_provider::testing::ScriptedProvider;
 use agent_provider::{ModelStreamEvent, ToolCallDelta};
 use agent_runtime::{AgentRuntime, RunHandle};
 use agent_session::InMemorySessionStore;
 use agent_tools::{InMemoryToolExecutionStore, ToolError, ToolRegistry};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 fn model() -> ModelSpec {
@@ -108,9 +107,11 @@ async fn invalid_arguments_are_rejected_before_tool_execution() {
         event,
         RunEvent::ToolExecutionFinished { result, .. } if result.is_error
     )));
-    assert!(!emitted
-        .iter()
-        .any(|event| matches!(event, RunEvent::ToolExecutionStarted { .. })));
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event, RunEvent::ToolExecutionStarted { .. }))
+    );
 }
 
 #[tokio::test]
@@ -172,9 +173,7 @@ async fn valid_arguments_pass_validation_and_execute() {
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(outcome.response, "done");
     assert!(outcome.history.iter().any(|message| {
-        message.role == Role::Tool
-            && message.is_error == Some(false)
-            && message.text() == "ok"
+        message.role == Role::Tool && message.is_error == Some(false) && message.text() == "ok"
     }));
 }
 

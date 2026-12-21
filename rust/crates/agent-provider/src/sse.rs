@@ -39,11 +39,7 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn process_line(
-        &mut self,
-        raw: &[u8],
-        output: &mut Vec<SseItem>,
-    ) -> Result<(), ProviderError> {
+    fn process_line(&mut self, raw: &[u8], output: &mut Vec<SseItem>) -> Result<(), ProviderError> {
         let line = std::str::from_utf8(raw).map_err(|error| {
             ProviderError::Protocol(format!("invalid UTF-8 in SSE line: {error}"))
         })?;

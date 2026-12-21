@@ -114,7 +114,7 @@ test('lists missions, opens evidence detail, and submits an acceptance mission',
         };
     });
 
-    await page.goto('/static/app/#/runtime-missions');
+    await page.goto('/static/app/#/agents?tab=missions');
     const main = await ready(page);
 
     const missionRow = main.locator('tbody tr', { hasText: MISSION_ID });

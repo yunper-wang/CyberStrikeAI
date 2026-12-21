@@ -71,7 +71,11 @@ impl SessionStore for JsonlSessionStore {
         Ok(messages)
     }
 
-    async fn append(&self, conversation_id: &str, messages: &[Message]) -> Result<(), SessionError> {
+    async fn append(
+        &self,
+        conversation_id: &str,
+        messages: &[Message],
+    ) -> Result<(), SessionError> {
         if messages.is_empty() {
             return Ok(());
         }

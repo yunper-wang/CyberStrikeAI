@@ -81,7 +81,10 @@ pub fn restore_previous_binary(target: &Path) -> Result<Option<PathBuf>, String>
     if target.is_file() {
         copy_atomic(target, &with_suffix(target, ROLLED_BACK_SUFFIX))?;
     }
-    let staged = with_suffix(target, &format!(".rollback-{}", uuid::Uuid::new_v4().simple()));
+    let staged = with_suffix(
+        target,
+        &format!(".rollback-{}", uuid::Uuid::new_v4().simple()),
+    );
     copy_file(&previous, &staged)?;
     replace_staged(&staged, target, Some(&previous))
         .map_err(|error| format!("failed to restore {}: {error}", target.display()))?;
@@ -219,18 +222,25 @@ fn copy_file(source: &Path, destination: &Path) -> Result<(), String> {
         let permissions = std::fs::metadata(source)
             .map(|metadata| metadata.permissions().mode())
             .unwrap_or(0o755);
-        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(permissions | 0o700))
-            .map_err(|error| {
-                format!(
-                    "failed to set executable permissions on {}: {error}",
-                    destination.display()
-                )
-            })?;
+        std::fs::set_permissions(
+            destination,
+            std::fs::Permissions::from_mode(permissions | 0o700),
+        )
+        .map_err(|error| {
+            format!(
+                "failed to set executable permissions on {}: {error}",
+                destination.display()
+            )
+        })?;
     }
     Ok(())
 }
 
-fn replace_staged(staged: &Path, target: &Path, fallback: Option<&Path>) -> Result<(), std::io::Error> {
+fn replace_staged(
+    staged: &Path,
+    target: &Path,
+    fallback: Option<&Path>,
+) -> Result<(), std::io::Error> {
     if cfg!(windows) && target.exists() {
         std::fs::remove_file(target)?;
     }

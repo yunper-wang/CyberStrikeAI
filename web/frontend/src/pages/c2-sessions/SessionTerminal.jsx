@@ -6,7 +6,7 @@ import { Banner, Button, Input, Space, Tag } from '@douyinfe/semi-ui';
 import { IconSend } from '@douyinfe/semi-icons';
 import { useT } from '../../lib/i18n';
 import { toastError, toastSuccess, toastWarning } from '../../components/ui';
-import * as c2 from './components/c2-api';
+import * as c2 from '../../components/c2/c2-api';
 
 let seq = 0;
 const nextId = () => { seq += 1; return seq; };

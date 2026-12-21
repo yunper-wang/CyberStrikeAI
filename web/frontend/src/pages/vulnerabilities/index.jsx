@@ -1,6 +1,6 @@
 /**
  * 漏洞管理：统计看板 + 服务端分页列表 + 详情抽屉 + 新建/编辑 + 删除/批量删除/导出。
- * 接口与字段以 internal/handler/vulnerability*.go 为准；筛选/深链接状态落在 hash 查询串。
+ * 接口与字段以 rust/crates/csai-server/src/vulnerabilities.rs 为准；筛选/深链接状态落在 hash 查询串。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';

@@ -21,7 +21,7 @@ import {
     FOFA_RESULT_FIELD_LIMIT, INFO_PROVIDERS, PROVIDER_OPTIONS, defaultVisibleFields,
     inferTarget, providerConfig, rowsForIndexes
 } from './components/providers';
-import { importFofaRows } from '../asset-library/components/fofaImport';
+import { importFofaRows } from '../../components/assets/fofaImport';
 import './page.css';
 
 const { Text } = Typography;

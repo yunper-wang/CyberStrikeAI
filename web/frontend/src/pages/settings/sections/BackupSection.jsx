@@ -45,7 +45,7 @@ export default function BackupSection() {
     return (
         <SectionCard
             title={t('backup.title', null, '备份与迁移')}
-            description={t('backup.desc', null, '导出经口令加密（AES-256-GCM + Argon2id）的实例快照，涵盖数据库、Pi 会话、配置、项目工作区、知识库、角色与技能。SQLite 使用一致性快照，且绝不打包明文 data/secret.key。')}
+            description={t('backup.desc', null, '导出经口令加密（AES-256-GCM + Argon2id）的实例快照，涵盖数据库、Agent 会话、配置、项目工作区、知识库、角色与技能。SQLite 使用一致性快照，且绝不打包明文 data/secret.key。')}
         >
             <Banner
                 type="warning"

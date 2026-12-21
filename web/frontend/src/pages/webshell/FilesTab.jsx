@@ -6,23 +6,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Input, Space, Tag, TextArea, Typography } from '@douyinfe/semi-ui';
 import { IconRefresh, IconSearch } from '@douyinfe/semi-icons';
 import { useT } from '../../lib/i18n';
+import { downloadTextFile } from '../../lib/table-files';
 import { Drawer, DataTable, ErrorBanner, JsonViewer, confirmAction, toastError, toastSuccess, toastWarning } from '../../components/ui';
 import { fileOp } from './api';
 import { joinPath, normalizePath, parentPath, parseListing, pathSegments } from './fileList';
 
 const { Text } = Typography;
-
-function saveAsFile(name, content) {
-    const blob = new Blob([content], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = name || 'download.bin';
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 export default function FilesTab({ connection, canWrite }) {
     const t = useT();
@@ -120,7 +109,7 @@ export default function FilesTab({ connection, canWrite }) {
     const download = async (targetPath, name) => {
         const content = await readFile(targetPath);
         if (content === null) return;
-        saveAsFile(name, content);
+        downloadTextFile(name || 'download.bin', content, 'application/octet-stream');
     };
 
     const remove = targetPath => {

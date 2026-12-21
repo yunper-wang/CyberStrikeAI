@@ -66,14 +66,6 @@ export function listAiConversations(id) {
     return api.get(`/webshell/connections/${encodeURIComponent(id)}/ai-conversations`);
 }
 
-export function getAiHistory(id) {
-    return api.get(`/webshell/connections/${encodeURIComponent(id)}/ai-history`);
-}
-
-export function getConversation(id) {
-    return api.get(`/conversations/${encodeURIComponent(id)}`, { include_process_details: 0 });
-}
-
 export async function listProjects() {
     try {
         const payload = await api.get('/projects', { limit: 200 });

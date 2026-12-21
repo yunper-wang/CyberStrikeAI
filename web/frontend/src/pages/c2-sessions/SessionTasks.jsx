@@ -1,53 +1,24 @@
 /**
  * C2 会话任务列表：查看结果、取消与删除单条任务。
  */
-import { useState } from 'react';
 import { Button, Space, Tag } from '@douyinfe/semi-ui';
 import { useT } from '../../lib/i18n';
 import { useInterval, useResource } from '../../components/hooks';
-import { Drawer, DataTable, ErrorBanner, JsonViewer, confirmAction, toastError, toastSuccess } from '../../components/ui';
-import { formatDateTime } from '../../lib/format';
-import * as c2 from './components/c2-api';
-import { TASK_STATUS_COLOR, TimeText, formatDurationMs } from './components/c2-shared';
+import { Drawer, DataTable, ErrorBanner } from '../../components/ui';
+import * as c2 from '../../components/c2/c2-api';
+import { TASK_STATUS_COLOR, TimeText, formatDurationMs } from '../../components/c2/c2-shared';
+import { C2TaskDetail, useC2TaskActions } from '../../components/c2/task-ui';
 
 export default function SessionTasks({ session, canDelete, onChanged }) {
     const t = useT();
-    const [detail, setDetail] = useState(null);
     const { data, loading, error, reload } = useResource(
         () => c2.listTasks({ session_id: session.id, limit: 100 }),
         [session.id]
     );
     const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
+    const { detail, setDetail, cancel, remove } = useC2TaskActions({ reload, onChanged });
 
     useInterval(() => reload({ silent: true }), 5000);
-
-    const cancel = async task => {
-        try {
-            await c2.cancelTask(task.id);
-            toastSuccess(t('c2.tasks.toastCancelled', null, '任务已取消'));
-            reload({ silent: true });
-            onChanged?.();
-        } catch (err) {
-            toastError(err);
-        }
-    };
-
-    const remove = task => {
-        confirmAction({
-            title: t('c2.tasks.deleteOne', null, '删除任务'),
-            content: t('c2.tasks.confirmDeleteOne', null, '确定从服务器删除该任务记录吗？此操作不可恢复。'),
-            onOk: async () => {
-                try {
-                    await c2.deleteTasks([task.id]);
-                    toastSuccess(t('c2.tasks.toastDeleted', null, '已删除 {{n}} 条').replace('{{n}}', '1'));
-                    reload({ silent: true });
-                    onChanged?.();
-                } catch (err) {
-                    toastError(err);
-                }
-            }
-        });
-    };
 
     const columns = [
         { title: t('c2.tasks.colType', null, '类型'), dataIndex: 'taskType', width: 120 },
@@ -110,28 +81,7 @@ export default function SessionTasks({ session, canDelete, onChanged }) {
                 onCancel={() => setDetail(null)}
                 footer={<Button onClick={() => setDetail(null)}>{t('c2.tasks.close', null, '关闭')}</Button>}
             >
-                {detail && (
-                    <div className="c2-task-detail">
-                        <div className="c2-task-detail-meta">
-                            <span className="c2-mono">{detail.id}</span>
-                            <Tag size="small" color={TASK_STATUS_COLOR[detail.status] || 'grey'}>{detail.status}</Tag>
-                            <span className="c2-muted">{formatDateTime(detail.createdAt)}</span>
-                        </div>
-                        {detail.payload && <JsonViewer title={t('c2.tasks.labelPayload', null, '参数')} value={detail.payload} collapsed />}
-                        {detail.resultText && (
-                            <>
-                                <div className="c2-field-label">{t('c2.tasks.labelResult', null, '输出')}</div>
-                                <pre className="c2-pre">{detail.resultText}</pre>
-                            </>
-                        )}
-                        {detail.error && (
-                            <>
-                                <div className="c2-field-label">{t('c2.tasks.labelError', null, '错误')}</div>
-                                <pre className="c2-pre c2-pre-error">{detail.error}</pre>
-                            </>
-                        )}
-                    </div>
-                )}
+                <C2TaskDetail detail={detail} />
             </Drawer>
         </div>
     );

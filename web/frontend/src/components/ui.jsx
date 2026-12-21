@@ -255,10 +255,6 @@ export function confirmAction({ title, content, okText, cancelText = translate('
     });
 }
 
-export function useConfirmDelete() {
-    return (title, onOk) => confirmAction({ title, content: null, onOk });
-}
-
 const DRAWER_FOCUSABLE = 'a[href], button, input, select, textarea, iframe, [tabindex], [contenteditable="true"]';
 
 export function Drawer({

@@ -11,13 +11,11 @@ knowledge:
   embedding:
     provider: openai
     model: text-embedding-v4
-    base_url: ""
-    api_key: ""
-database:
-  knowledge_db_path: data/knowledge.db
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key: sk-...
 ```
 
-`embedding.base_url/api_key` 留空时会复用 `openai` 配置。建议知识库数据库独立保存，便于迁移和复用。
+配置 `embedding.base_url` 后，索引和查询会调用 OpenAI 兼容的 `/embeddings` 接口；`api_key` 通过 Bearer 认证发送。留空 `base_url`（或 provider 为 `local`）时使用确定性的本地特征向量，便于离线运行和测试，但语义召回质量低于远程 embedding 模型。知识库与主业务共用同一个 SQLite 数据库。
 
 ## 内容目录
 
@@ -106,7 +104,7 @@ knowledge:
 检索链路大致为：
 
 1. 用户查询或 Agent 查询。
-2. MultiQuery 改写出多个语义变体。
+2. MultiQuery 使用原查询、关键词和相邻词组合生成有界查询变体。
 3. 向量检索获取候选块。
 4. rerank 精排。
 5. 后处理去重、限长。
@@ -126,7 +124,7 @@ knowledge:
       api_key: ""
 ```
 
-留空时会根据 `base_url` 推断。DashScope 常用 `gte-rerank`；其他 OpenAI 兼容端点可能走 `/v1/rerank`。如果服务商不支持 rerank，检索质量可能下降，建议降低 `top_k` 并提高知识条目质量。
+只有 `base_url` 和 `model` 同时非空时才调用 rerank；请求发往 `base_url/rerank`（若已以 `/rerank` 结尾则不重复追加）。失败时记录警告并使用本地相似度与关键词混合分降级，不会让整个检索请求失败。
 
 ## MCP 工具
 

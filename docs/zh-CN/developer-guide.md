@@ -2,7 +2,7 @@
 
 [English](../en-US/developer-guide.md)
 
-CyberStrikeAI 当前是纯 Rust 后端与 Agent Runtime，前端使用 React + Semi Design。Go/Pi 运行代码已删除。
+CyberStrikeAI 当前是纯 Rust 后端与 Agent Runtime，前端使用 React + Semi Design。旧版运行代码已删除。
 
 ## 项目结构
 

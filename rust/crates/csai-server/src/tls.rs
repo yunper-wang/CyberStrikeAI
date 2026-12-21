@@ -138,7 +138,9 @@ fn ensure_self_signed_pair(config_path: &Path) -> Result<(PathBuf, PathBuf), Str
 fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension(format!(
         "{}.{}.tmp",
-        path.extension().and_then(|value| value.to_str()).unwrap_or("file"),
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("file"),
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::write(&temporary, contents)
@@ -280,10 +282,9 @@ impl Listener for MultiplexListener {
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.listener.local_addr().map(|peer| ConnectionSecurity {
-            peer,
-            tls: true,
-        })
+        self.listener
+            .local_addr()
+            .map(|peer| ConnectionSecurity { peer, tls: true })
     }
 }
 
@@ -369,8 +370,14 @@ mod tests {
     #[test]
     fn tls_selection_honors_cli_overrides_and_validates_pairs() {
         let mut config = ServerConfig::default();
-        assert_eq!(select_tls(&config, false, false).unwrap(), TlsSelection::Off);
-        assert_eq!(select_tls(&config, true, false).unwrap(), TlsSelection::SelfSigned);
+        assert_eq!(
+            select_tls(&config, false, false).unwrap(),
+            TlsSelection::Off
+        );
+        assert_eq!(
+            select_tls(&config, true, false).unwrap(),
+            TlsSelection::SelfSigned
+        );
         config.tls_enabled = true;
         assert!(select_tls(&config, false, false).is_err());
         assert_eq!(select_tls(&config, false, true).unwrap(), TlsSelection::Off);
@@ -378,7 +385,10 @@ mod tests {
         config.tls_cert_path = "cert.pem".into();
         assert!(select_tls(&config, false, false).is_err());
         config.tls_key_path = "key.pem".into();
-        assert_eq!(select_tls(&config, false, false).unwrap(), TlsSelection::Files);
+        assert_eq!(
+            select_tls(&config, false, false).unwrap(),
+            TlsSelection::Files
+        );
     }
 
     #[tokio::test]
@@ -397,10 +407,12 @@ mod tests {
             tls_auto_self_sign: true,
             ..ServerConfig::default()
         };
-        assert!(prepare_tls(&config, &config_path, false, false)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            prepare_tls(&config, &config_path, false, false)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -423,8 +435,7 @@ mod tests {
     #[tokio::test]
     async fn multiplex_listener_redirects_http_and_serves_https_on_one_port() {
         let directory = tempfile::tempdir().unwrap();
-        let (cert, key) =
-            ensure_self_signed_pair(&directory.path().join("config.yaml")).unwrap();
+        let (cert, key) = ensure_self_signed_pair(&directory.path().join("config.yaml")).unwrap();
         install_rustls_provider();
         let rustls = RustlsConfig::from_pem_file(&cert, &key).await.unwrap();
         let standard = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

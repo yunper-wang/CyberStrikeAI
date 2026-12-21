@@ -15,31 +15,19 @@ const PAGE_READS = {
     chat: ['/api/conversations', '/api/projects', '/api/roles'],
     'deep-assessments': ['/api/deep-assessments', `/api/deep-assessments/${ASSESSMENT.id}`],
     'plugin-hub': ['/api/plugins/installs', '/api/plugins/catalog', '/api/plugins/llm/channels'],
-    hitl: ['/api/hitl/pending'],
-    'tool-guard': ['/api/tool-guard'],
+    security: ['/api/hitl/pending'],
     projects: ['/api/projects', `/api/projects/${PROJECT.id}`, `/api/projects/${PROJECT.id}/facts`],
-    'asset-overview': ['/api/assets/stats', '/api/assets'],
-    'asset-library': ['/api/projects', '/api/assets'],
-    'info-collect': [], // No search is triggered just by opening the page.
-    'asm-scan': ['/api/asm/resources', '/api/asm/tasks'],
+    assets: ['/api/projects', '/api/assets'],
     vulnerabilities: ['/api/vulnerabilities', '/api/vulnerabilities/filter-options'],
     tasks: ['/api/batch-tasks'],
     workflows: ['/api/workflows', '/api/workflows/runs/pending'],
     webshell: ['/api/webshell/connections'],
-    'c2-listeners': ['/api/c2/listeners'],
-    'c2-sessions': ['/api/c2/sessions'],
-    'c2-tasks': ['/api/c2/tasks'],
-    'c2-payloads': ['/api/c2/listeners'],
-    'c2-events': ['/api/c2/events'],
-    'c2-profiles': ['/api/c2/profiles'],
+    c2: ['/api/c2/listeners'],
     'chat-files': ['/api/chat-uploads'],
-    'mcp-monitor': ['/api/monitor', '/api/monitor/calls-timeline'],
-    'mcp-management': ['/api/external-mcp', '/api/config/tools'],
-    'knowledge-retrieval-logs': ['/api/knowledge/retrieval-logs'],
-    'knowledge-management': ['/api/knowledge/items', '/api/knowledge/index-status'],
-    'skills-monitor': ['/api/skills/stats'],
-    'skills-management': ['/api/skills'],
-    'agents-management': ['/api/multi-agent/markdown-agents'],
+    mcp: ['/api/monitor', '/api/monitor/calls-timeline'],
+    knowledge: ['/api/knowledge/items', '/api/knowledge/index-status'],
+    skills: ['/api/skills/stats'],
+    agents: ['/api/multi-agent/markdown-agents'],
     'roles-management': ['/api/roles'],
     'platform-rbac': ['/api/rbac/metadata', '/api/rbac/roles', '/api/rbac/users', '/api/rbac/resource-assignments'],
     settings: ['/api/config'],
@@ -278,8 +266,8 @@ test('dashboard: severity segment and legend carry the active status into the vu
 for (const [key, fallback, target] of [
     ['dashboard.runningConversations', '运行中任务', 'tasks'],
     ['dashboard.vulnTotal', '漏洞总数', 'vulnerabilities'],
-    ['dashboard.toolCalls', '工具调用', 'mcp-monitor'],
-    ['dashboard.successRate', '执行成功率', 'mcp-monitor'],
+    ['dashboard.toolCalls', '工具调用', 'mcp?tab=monitor'],
+    ['dashboard.successRate', '执行成功率', 'mcp?tab=monitor'],
     ['dashboard.tokenUsage', 'Token 用量（7 天）', 'settings?section=token-usage']
 ]) {
     test(`dashboard: metric navigates to ${target} (${key})`, async ({ page }) => {
@@ -290,8 +278,8 @@ for (const [key, fallback, target] of [
     });
 }
 
-test('navigation: four Semi groups, parent expansion, child selection and collapse persistence', async ({ page }) => {
-    await visit(page, 'asset-library');
+test('navigation: four Semi groups, canonical workspace selection and collapse persistence', async ({ page }) => {
+    await visit(page, 'assets?tab=library');
     const sidebar = page.locator('.cs-sider');
     const version = sidebar.getByText(APP_VERSION, { exact: true });
     await expect(version).toBeVisible();
@@ -305,16 +293,15 @@ test('navigation: four Semi groups, parent expansion, child selection and collap
         await expect(section).toBeVisible();
         await expect(section.getByRole('menu')).toHaveCount(1);
     }
-    const parent = sidebar.getByRole('menuitem', { name: label('nav.assets', '资产管理'), exact: true });
-    const selected = sidebar.getByRole('menuitem', { name: label('nav.assetLibrary', '资产库'), exact: true });
-    await expect(parent).toHaveAttribute('aria-expanded', 'true');
-    await expect(selected).toHaveClass(/semi-navigation-item-selected/);
+    const assets = sidebar.getByRole('menuitem', { name: label('nav.assets', '资产管理'), exact: true });
+    await expect(assets).toHaveClass(/semi-navigation-item-selected/);
+    await expect(sidebar.getByRole('menuitem', { name: label('nav.assetLibrary', '资产库'), exact: true })).toHaveCount(0);
     await expect(sidebar.locator('.semi-navigation-item-selected')).toHaveCount(1);
-    const overview = sidebar.getByRole('menuitem', { name: label('nav.assetOverview', '资产概览'), exact: true });
-    await overview.click();
-    await expect(page).toHaveURL(/#\/asset-overview$/);
-    await expect(overview).toHaveClass(/semi-navigation-item-selected/);
-    await expect(selected).not.toHaveClass(/semi-navigation-item-selected/);
+    const c2 = sidebar.getByRole('menuitem', { name: 'C2', exact: true });
+    await c2.click();
+    await expect(page).toHaveURL(/#\/c2$/);
+    await expect(c2).toHaveClass(/semi-navigation-item-selected/);
+    await expect(assets).not.toHaveClass(/semi-navigation-item-selected/);
 
     const wide = await sidebar.boundingBox();
     await button(sidebar, label('nav.collapse', '收起菜单')).click();
@@ -328,8 +315,8 @@ test('navigation: four Semi groups, parent expansion, child selection and collap
     await button(sidebar, label('nav.expand', '展开菜单')).click();
     await expect(page.locator('.cs-shell')).not.toHaveClass(/is-collapsed/);
     await expect(version).toBeVisible();
-    await expect(parent).toHaveAttribute('aria-expanded', 'true');
-    await expect(overview).toHaveClass(/semi-navigation-item-selected/);
+    await expect(c2).toHaveClass(/semi-navigation-item-selected/);
+    await expect(sidebar.locator('.semi-navigation-item-selected')).toHaveCount(1);
     await expect.poll(() => page.evaluate(() => localStorage.getItem('csai-nav-collapsed'))).toBe('0');
 });
 
@@ -354,9 +341,9 @@ test.describe('asset library project scope', () => {
         };
         mockApi.respond('GET', '/api/projects', { json: { projects: [PROJECT, other], total: 2 } });
         mockApi.respond('GET', '/api/assets', respond);
-        const main = await visit(page, 'asset-library');
+        const main = await visit(page, 'assets?tab=library');
         await readsCompleted(mockApi, ['/api/projects']);
-        await expect(page).toHaveURL(/#\/asset-library$/);
+        await expect(page).toHaveURL(/#\/assets\?tab=library$/);
         const scope = main.getByRole('combobox', { name: label('assets.scopeLabel') });
         await expect(scope).toHaveText(label('assets.scopeAll'));
         const search = main.getByPlaceholder(label('assets.searchPlaceholder'));
@@ -402,7 +389,7 @@ test.describe('asset library project scope', () => {
         await expect(main.getByText(rows[2].host, { exact: true })).toBeVisible();
         await expect(main.getByText(rows[1].host, { exact: true })).toHaveCount(0);
         await chooseScope(label('assets.scopeAll'));
-        await expect(page).toHaveURL(/asset-library\?scope=all$/);
+        await expect(page).toHaveURL(/assets\?tab=library&scope=all$/);
         await selectAll(3).click();
         await expect(main.getByText(label('assets.mixedProjectSelection'), { exact: true })).toBeVisible();
         await expect(bulkDelete).toBeDisabled();
@@ -415,7 +402,7 @@ test.describe('asset library project scope', () => {
         mockApi.respond('GET', '/api/projects', { json: { projects: [PROJECT, other], total: 2 } });
         const main = await visit(page, 'projects');
         await button(main, label('assets.projectAssets')).click();
-        await expect(page).toHaveURL(/asset-library\?project_id=fixture-project$/);
+        await expect(page).toHaveURL(/assets\?tab=library&project_id=fixture-project$/);
         await readsCompleted(mockApi, ['/api/assets']);
         expect(mockApi.calls('GET', '/api/assets').every(call => new URLSearchParams(call.query).get('project_id') === PROJECT.id)).toBe(true);
 
@@ -433,56 +420,18 @@ test.describe('asset library project scope', () => {
     });
 });
 
-test('navigation: collapsed submenus fit their labels and center beside the parent', async ({ page }, testInfo) => {
+test('navigation: collapsed canonical entries stay actionable without legacy submenus', async ({ page }) => {
     await visit(page, 'chat');
     const sidebar = page.locator('.cs-sider');
     await button(sidebar, label('nav.collapse', '收起菜单')).click();
     await expect(page.locator('.cs-shell')).toHaveClass(/is-collapsed/);
 
-    const mcp = sidebar.getByRole('menuitem', { name: 'MCP', exact: true });
-    const monitor = page.getByRole('menuitem', { name: label('nav.mcpMonitor', 'MCP状态监控'), exact: true });
-    const mcpMenu = page.locator('.semi-navigation-popover').filter({ has: monitor });
-    await mcp.hover();
-    await expect(monitor).toBeVisible();
-    // Semi scales the flyout on entry. Read both rectangles at the same scale.
-    await expect(mcpMenu).toHaveCSS('transform', 'none');
-    const mcpBox = await mcp.boundingBox();
-    await expect.poll(async () => {
-        const menu = await mcpMenu.boundingBox();
-        return Math.abs(menu.y + menu.height / 2 - (mcpBox.y + mcpBox.height / 2));
-    }).toBeLessThanOrEqual(1);
-    const menuBox = await mcpMenu.boundingBox();
-    const monitorText = await monitor.locator('.semi-navigation-item-text').boundingBox();
-    const leftPadding = monitorText.x - menuBox.x;
-    const rightPadding = menuBox.x + menuBox.width - monitorText.x - monitorText.width;
-    expect(Math.abs(leftPadding - rightPadding)).toBeLessThanOrEqual(1);
-    await screenshot(page, testInfo, 'collapsed-mcp-menu');
-
     const c2 = sidebar.getByRole('menuitem', { name: 'C2', exact: true });
-    const profiles = page.getByRole('menuitem', { name: label('nav.c2Profiles', '流量伪装'), exact: true });
-    const c2Menu = page.locator('.semi-navigation-popover').filter({ has: profiles });
     await c2.hover();
-    await expect(c2Menu.getByRole('menuitem')).toHaveCount(6);
-    await expect(c2Menu).toHaveCSS('transform', 'none');
-    const c2Box = await c2.boundingBox();
-    const c2Center = c2Box.y + c2Box.height / 2;
-    await expect.poll(async () => {
-        const menu = await c2Menu.boundingBox();
-        return Math.abs(menu.y + menu.height / 2 - c2Center);
-    }).toBeLessThanOrEqual(1);
-    const tallMenu = await c2Menu.boundingBox();
-    expect(tallMenu.width).toBeLessThan(menuBox.width);
-
-    // Put the trigger near the lower edge so the menu no longer fits at its centered position.
-    const height = Math.ceil(c2Box.y + c2Box.height + 60);
-    expect(c2Center + tallMenu.height / 2).toBeGreaterThan(height);
-    await page.setViewportSize({ width: 1440, height });
-    await expect.poll(async () => {
-        const menu = await c2Menu.boundingBox();
-        return menu.y >= 0 && menu.y + menu.height <= height && menu.y <= c2Center;
-    }).toBe(true);
-    await profiles.click();
-    await expect(page).toHaveURL(/#\/c2-profiles$/);
+    await expect(page.locator('.semi-navigation-popover')).toHaveCount(0);
+    await c2.click();
+    await expect(page).toHaveURL(/#\/c2$/);
+    await expect(page.locator('.cs-shell')).toHaveClass(/is-collapsed/);
 });
 
 test('theme: menu switches dark/light, actual primary colors, reload preserves preference', async ({ page }, testInfo) => {
@@ -784,12 +733,12 @@ for (const width of [1440, 390]) {
         const select = main.locator('.chat-composer-mode');
         const list = page.getByRole('listbox');
         const modes = [
-            ['agentModePiSingle', 'agentModePiSingleHint'],
+            ['agentModeRuntimeSingle', 'agentModeRuntimeSingleHint'],
             ['agentModeDeep', 'agentModeDeepHint'],
             ['agentModePlanExecuteLabel', 'agentModePlanExecuteHint'],
             ['agentModeSupervisorLabel', 'agentModeSupervisorHint']
         ];
-        await expect(select).toHaveText(label('chat.agentModePiSingle'));
+        await expect(select).toHaveText(label('chat.agentModeRuntimeSingle'));
         await select.press('Enter');
         await expect(list.getByRole('option')).toHaveCount(modes.length);
         for (const [titleKey, hintKey] of modes) {
@@ -894,7 +843,7 @@ test('chat: select stored conversation and restore it after reload', async ({ pa
 });
 
 test('chat: restore token counts and the error from a turn without a reply', async ({ page, mockApi }) => {
-    const error = 'Pi worker exited without a result';
+    const error = 'Agent worker exited without a result';
     const [user, assistant] = CONVERSATION.messages;
     mockApi.respond('GET', `/api/conversations/${CONVERSATION.id}`, {
         json: {
@@ -905,7 +854,7 @@ test('chat: restore token counts and the error from a turn without a reply', asy
                 processDetails: [
                     {
                         eventType: 'agent_usage_summary',
-                        message: 'Pi token usage summary',
+                        message: 'Agent token usage summary',
                         data: { modelCalls: 1, promptTokens: 1000, completionTokens: 24, totalTokens: 1024 }
                     },
                     { eventType: 'error', message: error }
@@ -914,14 +863,14 @@ test('chat: restore token counts and the error from a turn without a reply', asy
         }
     });
     const main = await visit(page, `chat?conversation=${CONVERSATION.id}`);
-    const title = `${label('chat.piUsageSummaryTitle')} · 1,024`;
+    const title = `${label('chat.agentUsageSummaryTitle')} · 1,024`;
     const usage = main.locator('.chat-note').filter({ hasText: title });
     await expect(usage.getByText(title, { exact: true })).toBeVisible();
     for (const [key, count] of [
-        ['piUsageModelCalls', '1'],
-        ['piUsagePromptTokens', '1,000'],
-        ['piUsageCompletionTokens', '24'],
-        ['piUsageTotalTokens', '1,024']
+        ['agentUsageModelCalls', '1'],
+        ['agentUsagePromptTokens', '1,000'],
+        ['agentUsageCompletionTokens', '24'],
+        ['agentUsageTotalTokens', '1,024']
     ]) {
         await expect(usage).toContainText(`${label(`chat.${key}`)}: ${count}`);
     }
@@ -2048,7 +1997,7 @@ test.describe('import drawers on a narrow screen', () => {
     test.use({ appPermissions: [...UI_PERMISSIONS, 'asset:write', 'workflow:write'], viewport: { width: 390, height: 650 } });
 
     for (const [id, trigger, title, action] of [
-        ['asset-library', label('assets.bulkImport', '批量导入'), label('assets.bulkImportTitle', '批量导入资产'), /导入.*有效数据/],
+        ['assets?tab=library', label('assets.bulkImport', '批量导入'), label('assets.bulkImportTitle', '批量导入资产'), /导入.*有效数据/],
         ['workflows', label('workflows.package.importLocal', '导入本地包'), label('workflows.package.title', '导入本地包'), label('workflows.package.confirmImport', '确认导入')]
     ]) {
         test(`${id}: import fits the viewport and keeps its action visible`, async ({ page, mockApi }) => {
@@ -2093,7 +2042,7 @@ test('shared JsonViewer: real settings response expands and collapses', async ({
 test.describe('mobile @mobile', () => {
     test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 
-    test('navigation opens, closes and selects a nested page without horizontal overflow', async ({ page }) => {
+    test('navigation opens, closes and selects a canonical workspace without horizontal overflow', async ({ page }) => {
         await visit(page, 'dashboard');
         await expect(page.locator('.cs-sider')).toHaveCount(0);
         const open = button(page.locator('.cs-header'), label('common.expandPanel', '展开面板'));
@@ -2107,14 +2056,13 @@ test.describe('mobile @mobile', () => {
         await expect(nav).toHaveCount(0);
         await open.click();
         await nav.getByRole('menuitem', { name: label('nav.assets', '资产管理'), exact: true }).click();
-        await nav.getByRole('menuitem', { name: label('nav.assetLibrary', '资产库'), exact: true }).click();
-        await expect(page).toHaveURL(/#\/asset-library$/);
+        await expect(page).toHaveURL(/#\/assets$/);
         await expect(nav).toHaveCount(0);
         const main = await ready(page);
         await expect(main.getByRole('combobox', { name: label('assets.scopeLabel') })).toHaveText(label('assets.scopeAll'));
         await assertNoOverflow(page);
         await open.click();
-        await expect(nav.getByRole('menuitem', { name: label('nav.assetLibrary', '资产库'), exact: true })).toHaveClass(/semi-navigation-item-selected/);
+        await expect(nav.getByRole('menuitem', { name: label('nav.assets', '资产管理'), exact: true })).toHaveClass(/semi-navigation-item-selected/);
         await nav.locator('button.semi-sidesheet-close').click();
     });
 
@@ -2128,7 +2076,7 @@ test.describe('mobile @mobile', () => {
     }
 
     test('info collection: the results title and actions fit in the card header', async ({ page }) => {
-        const main = await visit(page, 'info-collect');
+        const main = await visit(page, 'assets?tab=collection');
         const titleText = label('infoCollectPage.queryResults', '查询结果');
         const header = main.locator('.semi-card-header-wrapper').filter({ hasText: titleText });
         const title = header.getByText(titleText, { exact: true });

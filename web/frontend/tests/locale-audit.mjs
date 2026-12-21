@@ -70,9 +70,12 @@ export function audit() {
     const files = readdirSync(src, { recursive: true }).filter(file => /\.jsx?$/.test(file)).sort();
     const references = [];
     const chinese = [];
+    let sourceCorpus = '';
     for (const name of files) {
         const file = name.replaceAll('\\', '/');
-        const scan = scanSource(readFileSync(new URL(file, src), 'utf8'), file);
+        const source = readFileSync(new URL(file, src), 'utf8');
+        sourceCorpus += `\n${source}`;
+        const scan = scanSource(source, file);
         references.push(...scan.references);
         chinese.push(...scan.chinese);
     }
@@ -84,18 +87,30 @@ export function audit() {
     const catalogUnion = new Set(catalogs.flatMap(catalog => [...catalogKeys(catalog)]));
     const catalogGaps = Object.fromEntries([...catalogUnion].sort()
         .map(key => [key, missingLanguages(key)]).filter(([, absent]) => absent.length));
+    const namespaces = [...new Set(catalogs.flatMap(catalog => Object.keys(catalog)))].sort();
+    const referencedNamespaces = new Set(
+        references
+            .filter(reference => reference.key)
+            .map(reference => reference.key.split('.')[0])
+    );
+    const unusedNamespaces = Object.fromEntries(
+        namespaces
+            .filter(namespace => !referencedNamespaces.has(namespace) && !sourceCorpus.includes(`${namespace}.`))
+            .map(namespace => [namespace, Object.keys(catalogs[0][namespace] || {}).length])
+    );
     const summary = {
         files: files.length,
         directTranslationKeys: new Set(references.filter(r => r.lookup === 't' && r.key).map(r => r.key)).size,
         allLiteralKeys: checked.size,
         missingKeys: Object.keys(missing).length,
         catalogGaps: Object.keys(catalogGaps).length,
+        unusedNamespaces: Object.keys(unusedNamespaces).length,
         dynamicCalls: references.filter(r => !r.key).length,
         directChineseJSX: chinese.filter(r => r.kind === 'jsx').length,
         candidates: chinese.filter(r => r.kind === 'candidate').length,
         chineseFallbacks: chinese.filter(r => r.kind === 'fallback').length
     };
-    return { summary, missing, catalogGaps, chinese, references };
+    return { summary, missing, catalogGaps, unusedNamespaces, chinese, references };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -111,11 +126,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         for (const [key, languages] of Object.entries(result.catalogGaps)) {
             if (!Object.hasOwn(result.missing, key)) console.log(`catalog only: ${key} (${languages.join(', ')})`);
         }
+        for (const [namespace, count] of Object.entries(result.unusedNamespaces)) {
+            console.log(`unused namespace: ${namespace} (${count} keys)`);
+        }
         for (const row of result.chinese.filter(row => row.kind !== 'fallback')) {
             console.log(`src/${row.file}:${row.line} [${row.kind}] ${row.text.slice(0, 64)}`);
         }
     }
-    if (process.argv.includes('--strict') && (result.summary.missingKeys || result.summary.catalogGaps || result.summary.directChineseJSX)) {
+    if (process.argv.includes('--strict') && (result.summary.missingKeys || result.summary.catalogGaps || result.summary.unusedNamespaces || result.summary.directChineseJSX)) {
         process.exitCode = 1;
     }
 }

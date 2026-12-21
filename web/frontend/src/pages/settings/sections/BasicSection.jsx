@@ -24,7 +24,7 @@ import { Hint, LoadingBlock, PermissionBanner } from './common';
 
 const { Paragraph } = Typography;
 
-/** UpdateConfigRequest 接受的顶层段落（internal/handler/config.go）。 */
+/** UpdateConfigRequest 接受的顶层段落（rust/crates/csai-server/src/config.rs）。 */
 const WRITABLE_SECTIONS = [
     'proxy', 'agent_runtime', 'ai', 'openai', 'vision', 'fofa', 'zoomeye', 'quake', 'shodan',
     'mcp', 'tools', 'agent', 'hitl', 'knowledge', 'robots', 'multi_agent', 'c2', 'storage'
@@ -161,7 +161,7 @@ export default function BasicSection({ active = true }) {
                             theme="borderless"
                             type="primary"
                             className="settings-overview-link"
-                            onClick={() => navigate('/asm-scan?tab=resources')}
+                            onClick={() => navigate('/assets?tab=asm&section=resources')}
                         >
                             {t('settings.editor.go')}
                         </Button>

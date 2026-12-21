@@ -1,14 +1,14 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::Json;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router;
 use base64::Engine;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::db::{DatabaseError, UserAuthRow, sqlite_time_now};
 use crate::runtime::ChatRequest;
-use crate::server::{ApiError, AppState, Authenticated};
+use crate::server::{ApiError, AppState, Authenticated, require_permission};
 
 const BINDING_CODE_TTL_SECONDS: i64 = 300;
 
@@ -33,38 +33,24 @@ struct WechatLogin {
     pending_verify: Option<String>,
 }
 
-fn wechat_logins() -> &'static Mutex<HashMap<String, WechatLogin>> {
-    static LOGINS: OnceLock<Mutex<HashMap<String, WechatLogin>>> = OnceLock::new();
-    LOGINS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+pub struct RobotRuntime {
+    wechat_logins: Mutex<HashMap<String, WechatLogin>>,
+    replay: Mutex<HashMap<String, Instant>>,
 }
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route(
-            "/api/auth/robot-binding-code",
-            post(create_binding_code),
-        )
-        .route(
-            "/api/auth/robot-bindings",
-            get(list_bindings),
-        )
+        .route("/api/auth/robot-binding-code", post(create_binding_code))
+        .route("/api/auth/robot-bindings", get(list_bindings))
         .route(
             "/api/auth/robot-bindings/{id}",
             axum::routing::delete(delete_binding),
         )
         .route("/api/robot/test", post(test_robot))
-        .route(
-            "/api/robot/wechat/qrcode",
-            post(wechat_qrcode),
-        )
-        .route(
-            "/api/robot/wechat/qrcode/status",
-            get(wechat_qrcode_status),
-        )
-        .route(
-            "/api/robot/wechat/qrcode/verify",
-            post(wechat_verify_code),
-        )
+        .route("/api/robot/wechat/qrcode", post(wechat_qrcode))
+        .route("/api/robot/wechat/qrcode/status", get(wechat_qrcode_status))
+        .route("/api/robot/wechat/qrcode/verify", post(wechat_verify_code))
         .route("/api/robot/wechat/status", get(wechat_status))
         .route("/api/robot/wecom", get(wecom_verify).post(wecom_message))
         .route("/api/robot/dingtalk", post(dingtalk_message))
@@ -125,17 +111,10 @@ pub(crate) fn config_text(value: &Value, key: &str) -> String {
 }
 
 pub(crate) fn config_enabled(value: &Value) -> bool {
-    value.get("enabled").and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn require_permission(authenticated: &Authenticated, permission: &str) -> Result<(), ApiError> {
-    if authenticated.0.has_permission(permission) {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden(format!(
-            "missing permission: {permission}"
-        )))
-    }
+    value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn hash_code(code: &str) -> String {
@@ -215,15 +194,13 @@ async fn delete_binding(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     require_permission(&authenticated, "auth:self")?;
-    let deleted = sqlx::query(
-        "DELETE FROM robot_user_bindings WHERE id = ? AND rbac_user_id = ?",
-    )
-    .bind(&id)
-    .bind(&authenticated.0.user.id)
-    .execute(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?
-    .rows_affected();
+    let deleted = sqlx::query("DELETE FROM robot_user_bindings WHERE id = ? AND rbac_user_id = ?")
+        .bind(&id)
+        .bind(&authenticated.0.user.id)
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?
+        .rows_affected();
     if deleted == 0 {
         return Err(ApiError::NotFound("binding not found".into()));
     }
@@ -294,7 +271,11 @@ pub(crate) async fn robot_reply(
         let expires = chrono::DateTime::parse_from_rfc3339(&expires)
             .map(|value| value.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now() - ChronoDuration::seconds(1));
-        if row.try_get::<Option<String>, _>("used_at").ok().flatten().is_some()
+        if row
+            .try_get::<Option<String>, _>("used_at")
+            .ok()
+            .flatten()
+            .is_some()
             || expires < Utc::now()
         {
             return Ok("绑定码已使用或已过期。".into());
@@ -378,29 +359,17 @@ pub(crate) async fn robot_reply(
                 *alerts_only,
                 Some(user),
             ),
-            RobotAuthorization::Unbound { mode } => robot_identity_text(
-                platform,
-                external_user_id,
-                *mode,
-                None,
-                false,
-                None,
-            ),
-            RobotAuthorization::Rejected { mode, .. } => robot_identity_text(
-                platform,
-                external_user_id,
-                *mode,
-                None,
-                false,
-                None,
-            ),
+            RobotAuthorization::Unbound { mode } => {
+                robot_identity_text(platform, external_user_id, *mode, None, false, None)
+            }
+            RobotAuthorization::Rejected { mode, .. } => {
+                robot_identity_text(platform, external_user_id, *mode, None, false, None)
+            }
         });
     }
     let (user, alerts_only) = match &authorization {
         RobotAuthorization::Authorized {
-            user,
-            alerts_only,
-            ..
+            user, alerts_only, ..
         } => (user, *alerts_only),
         RobotAuthorization::Unbound { mode } => {
             return Ok(format!(
@@ -431,7 +400,7 @@ pub(crate) async fn robot_reply(
         }
         let (conversations, total) = state
             .db
-            .list_conversations(&user.id, &user.scope, 20, 0, "", "")
+            .list_conversations(&user.id, &user.scope, 20, 0, "", "", false, "")
             .await?;
         if conversations.is_empty() {
             return Ok("暂无对话。".into());
@@ -447,7 +416,10 @@ pub(crate) async fn robot_reply(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        return Ok(format!("对话列表（共 {total} 个，显示前 {} 个）：\n{lines}", conversations.len()));
+        return Ok(format!(
+            "对话列表（共 {total} 个，显示前 {} 个）：\n{lines}",
+            conversations.len()
+        ));
     }
     if let Some(conversation_id) = text
         .strip_prefix("切换 ")
@@ -460,21 +432,12 @@ pub(crate) async fn robot_reply(
         if let Some(denied) = permission_denied(user, &["chat:read"]) {
             return Ok(denied);
         }
-        let Some(conversation) = state
-            .db
-            .get_conversation(conversation_id, false)
-            .await?
-        else {
+        let Some(conversation) = state.db.get_conversation(conversation_id, false).await? else {
             return Ok("对话不存在或无权访问。".into());
         };
         if !state
             .db
-            .user_can_access(
-                &user.id,
-                &user.scope,
-                "conversation",
-                &conversation.id,
-            )
+            .user_can_access(&user.id, &user.scope, "conversation", &conversation.id)
             .await?
         {
             return Ok("对话不存在或无权访问。".into());
@@ -522,6 +485,12 @@ pub(crate) async fn robot_reply(
         let Some(session) = current_robot_session(state, &session_key).await? else {
             return Ok("当前没有正在执行的对话。".into());
         };
+        let _ = crate::asm::stop_continuations_for_conversation(
+            state,
+            &session.conversation_id,
+            "用户主动停止来源 Agent 对话，不再自动恢复",
+        )
+        .await;
         let cancelled = state
             .runtime
             .cancel_conversation_runs(&session.conversation_id);
@@ -551,7 +520,10 @@ pub(crate) async fn robot_reply(
         if let Some(denied) = permission_denied(user, &["roles:read"]) {
             return Ok(denied);
         }
-        if !available_robot_roles(state)?.iter().any(|name| name == role_name) {
+        if !available_robot_roles(state)?
+            .iter()
+            .any(|name| name == role_name)
+        {
             return Ok(format!("角色不存在或未启用：{role_name}"));
         }
         let mut session = current_robot_session(state, &session_key).await?;
@@ -562,7 +534,9 @@ pub(crate) async fn robot_reply(
                 .await?;
             session.role_name = role_name.to_owned();
         } else {
-            if let Some(denied) = permission_denied(user, &["agent:execute", "chat:read", "chat:write"]) {
+            if let Some(denied) =
+                permission_denied(user, &["agent:execute", "chat:read", "chat:write"])
+            {
                 return Ok(denied);
             }
             let conversation = state
@@ -599,33 +573,22 @@ pub(crate) async fn robot_reply(
         if let Some(denied) = permission_denied(user, &["chat:delete"]) {
             return Ok(denied);
         }
-        let Some(conversation) = state
-            .db
-            .get_conversation(conversation_id, false)
-            .await?
-        else {
+        let Some(conversation) = state.db.get_conversation(conversation_id, false).await? else {
             return Ok("对话不存在或无权访问。".into());
         };
         if !state
             .db
-            .user_can_access(
-                &user.id,
-                &user.scope,
-                "conversation",
-                &conversation.id,
-            )
+            .user_can_access(&user.id, &user.scope, "conversation", &conversation.id)
             .await?
         {
             return Ok("对话不存在或无权访问。".into());
         }
-        state
-            .db
-            .delete_conversation(&conversation.id)
-            .await?;
+        state.db.delete_conversation(&conversation.id).await?;
         return Ok(format!("已删除对话：{}", conversation.id));
     }
     if matches!(text, "新对话" | "new" | "清空" | "clear") {
-        if let Some(denied) = permission_denied(user, &["agent:execute", "chat:read", "chat:write"]) {
+        if let Some(denied) = permission_denied(user, &["agent:execute", "chat:read", "chat:write"])
+        {
             return Ok(denied);
         }
         let previous = current_robot_session(state, &session_key).await?;
@@ -983,11 +946,7 @@ fn available_robot_roles(state: &AppState) -> Result<Vec<String>, ApiError> {
         .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
     Ok(crate::roles::load_roles(state, &document)
         .into_iter()
-        .filter(|(_, role)| {
-            role.get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-        })
+        .filter(|(_, role)| role.get("enabled").and_then(Value::as_bool).unwrap_or(true))
         .map(|(name, _)| name)
         .collect())
 }
@@ -1051,7 +1010,11 @@ async fn wechat_qrcode(
         .map(str::to_owned)
         .unwrap_or_else(|| {
             let configured = config_text(&config, "bot_type");
-            if configured.is_empty() { "3".into() } else { configured }
+            if configured.is_empty() {
+                "3".into()
+            } else {
+                configured
+            }
         });
     let token = config_text(&config, "bot_token");
     let local_tokens = if token.is_empty() {
@@ -1098,7 +1061,9 @@ async fn wechat_qrcode(
         ));
     }
     let session_key = Uuid::new_v4().to_string();
-    let mut logins = wechat_logins()
+    let mut logins = state
+        .robot_runtime
+        .wechat_logins
         .lock()
         .map_err(|_| ApiError::Internal("wechat login state lock poisoned".into()))?;
     logins.retain(|_, session| session.started_at.elapsed() <= Duration::from_secs(300));
@@ -1141,7 +1106,9 @@ async fn wechat_qrcode_status(
         return Err(ApiError::BadRequest("session_key is required".into()));
     }
     let (qrcode, base_url, verify_code) = {
-        let mut logins = wechat_logins()
+        let mut logins = state
+            .robot_runtime
+            .wechat_logins
             .lock()
             .map_err(|_| ApiError::Internal("wechat login state lock poisoned".into()))?;
         let session = logins
@@ -1237,9 +1204,9 @@ async fn wechat_qrcode_status(
         ] {
             wechat_map.insert(serde_yaml::Value::String(key.into()), value);
         }
-        crate::server::persist_config_document(&state, &document)?;
+        crate::server::config::persist_config_document(&state, &document)?;
     }
-    if let Ok(mut logins) = wechat_logins().lock() {
+    if let Ok(mut logins) = state.robot_runtime.wechat_logins.lock() {
         logins.remove(&session_key);
     }
     Ok(Json(json!({
@@ -1251,7 +1218,7 @@ async fn wechat_qrcode_status(
 }
 
 async fn wechat_verify_code(
-    _state: State<AppState>,
+    State(state): State<AppState>,
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
@@ -1269,7 +1236,9 @@ async fn wechat_verify_code(
             "session_key and verify_code are required".into(),
         ));
     }
-    let mut logins = wechat_logins()
+    let mut logins = state
+        .robot_runtime
+        .wechat_logins
         .lock()
         .map_err(|_| ApiError::Internal("wechat login state lock poisoned".into()))?;
     let session = logins
@@ -1302,8 +1271,12 @@ fn wecom_signature(token: &str, timestamp: &str, nonce: &str, payload: &str) -> 
     hex::encode(Sha1::digest(values.concat().as_bytes()))
 }
 
-fn wecom_accept_fresh_request(timestamp: &str, nonce: &str, signature: &str) -> bool {
-    static REPLAY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+fn wecom_accept_fresh_request(
+    runtime: &RobotRuntime,
+    timestamp: &str,
+    nonce: &str,
+    signature: &str,
+) -> bool {
     let Ok(timestamp_value) = timestamp.parse::<i64>() else {
         return false;
     };
@@ -1312,7 +1285,7 @@ fn wecom_accept_fresh_request(timestamp: &str, nonce: &str, signature: &str) -> 
         return false;
     }
     let key = format!("{timestamp}:{nonce}:{signature}");
-    let Ok(mut replay) = REPLAY.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
+    let Ok(mut replay) = runtime.replay.lock() else {
         return false;
     };
     replay.retain(|_, seen_at: &mut Instant| seen_at.elapsed() < Duration::from_secs(600));
@@ -1367,11 +1340,7 @@ fn wecom_decrypt(encoded_key: &str, encrypted: &str) -> Result<Vec<u8>, ApiError
     Ok(plaintext[20..20 + length].to_vec())
 }
 
-fn wecom_encrypt(
-    encoded_key: &str,
-    message: &[u8],
-    corp_id: &str,
-) -> Result<String, ApiError> {
+fn wecom_encrypt(encoded_key: &str, message: &[u8], corp_id: &str) -> Result<String, ApiError> {
     let key = wecom_key(encoded_key)?;
     if message.len() > u32::MAX as usize {
         return Err(ApiError::BadRequest("wecom message is too large".into()));
@@ -1406,7 +1375,11 @@ async fn wecom_verify(
     if token.is_empty() {
         return Err(ApiError::Forbidden("wecom token is not configured".into()));
     }
-    let signature = query.get("msg_signature").or_else(|| query.get("signature")).cloned().unwrap_or_default();
+    let signature = query
+        .get("msg_signature")
+        .or_else(|| query.get("signature"))
+        .cloned()
+        .unwrap_or_default();
     let timestamp = query.get("timestamp").cloned().unwrap_or_default();
     let nonce = query.get("nonce").cloned().unwrap_or_default();
     let echo = query.get("echostr").cloned().unwrap_or_default();
@@ -1420,7 +1393,11 @@ async fn wecom_verify(
         String::from_utf8(wecom_decrypt(&encoding_key, &echo)?)
             .map_err(|_| ApiError::BadRequest("wecom echostr is not utf-8".into()))?
     };
-    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], response).into_response())
+    Ok((
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        response,
+    )
+        .into_response())
 }
 
 async fn wecom_message(
@@ -1436,17 +1413,14 @@ async fn wecom_message(
     if token.is_empty() {
         return Err(ApiError::Forbidden("wecom token is not configured".into()));
     }
-    let signature = query
-        .get("msg_signature")
-        .cloned()
-        .unwrap_or_default();
+    let signature = query.get("msg_signature").cloned().unwrap_or_default();
     let timestamp = query.get("timestamp").cloned().unwrap_or_default();
     let nonce = query.get("nonce").cloned().unwrap_or_default();
     let body = String::from_utf8_lossy(&body).into_owned();
     let encrypted = xml_tag(&body, "Encrypt").unwrap_or_default();
     if signature.is_empty()
         || signature != wecom_signature(&token, &timestamp, &nonce, &encrypted)
-        || !wecom_accept_fresh_request(&timestamp, &nonce, &signature)
+        || !wecom_accept_fresh_request(&state.robot_runtime, &timestamp, &nonce, &signature)
     {
         return Err(ApiError::Forbidden("invalid wecom signature".into()));
     }
@@ -1484,13 +1458,16 @@ async fn wecom_message(
             wecom_cdata(&reply)
         );
         let encrypted_response = wecom_encrypt(&encoding_key, plain_response.as_bytes(), &corp_id)?;
-        let response_signature =
-            wecom_signature(&token, &timestamp, &nonce, &encrypted_response);
+        let response_signature = wecom_signature(&token, &timestamp, &nonce, &encrypted_response);
         format!(
             "<xml><Encrypt><![CDATA[{encrypted_response}]]></Encrypt><MsgSignature><![CDATA[{response_signature}]]></MsgSignature><TimeStamp><![CDATA[{timestamp}]]></TimeStamp><Nonce><![CDATA[{nonce}]]></Nonce></xml>"
         )
     };
-    Ok(([(header::CONTENT_TYPE, "text/xml; charset=utf-8")], response).into_response())
+    Ok((
+        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        response,
+    )
+        .into_response())
 }
 
 fn xml_tag(input: &str, tag: &str) -> Option<String> {
@@ -1515,7 +1492,9 @@ async fn dingtalk_message(
         return Ok(Json(json!({})));
     }
     let _ = &state;
-    Ok(Json(json!({"message": "ok", "received": payload.get("msgtype").is_some()})))
+    Ok(Json(
+        json!({"message": "ok", "received": payload.get("msgtype").is_some()}),
+    ))
 }
 
 async fn lark_message(
@@ -1533,7 +1512,9 @@ async fn lark_message(
             .and_then(Value::as_str)
             .unwrap_or_default();
         if !expected.is_empty() && expected != received {
-            return Err(ApiError::Forbidden("invalid lark verification token".into()));
+            return Err(ApiError::Forbidden(
+                "invalid lark verification token".into(),
+            ));
         }
         return Ok(Json(json!({"challenge": challenge})));
     }
@@ -1546,8 +1527,7 @@ mod tests {
 
     #[test]
     fn wecom_encrypts_and_decrypts_round_trip() {
-        let encoded_key = base64::engine::general_purpose::STANDARD
-            .encode([7_u8; 32]);
+        let encoded_key = base64::engine::general_purpose::STANDARD.encode([7_u8; 32]);
         let encoded_key = encoded_key.trim_end_matches('=');
         let ciphertext =
             wecom_encrypt(encoded_key, b"<xml>hello</xml>", "corp-id").expect("encrypt");
@@ -1567,8 +1547,19 @@ mod tests {
             signature,
             wecom_signature("token", &timestamp, &nonce, "different")
         );
-        assert!(wecom_accept_fresh_request(&timestamp, &nonce, &signature));
-        assert!(!wecom_accept_fresh_request(&timestamp, &nonce, &signature));
+        let runtime = RobotRuntime::default();
+        assert!(wecom_accept_fresh_request(
+            &runtime,
+            &timestamp,
+            &nonce,
+            &signature
+        ));
+        assert!(!wecom_accept_fresh_request(
+            &runtime,
+            &timestamp,
+            &nonce,
+            &signature
+        ));
     }
 
     #[test]
@@ -1586,7 +1577,11 @@ mod tests {
             "multi_agent:\n  enabled: false\n  robot_default_agent_mode: supervisor\n",
         )
         .unwrap();
-        assert!(robot_orchestration_from_document(&disabled).unwrap().is_none());
+        assert!(
+            robot_orchestration_from_document(&disabled)
+                .unwrap()
+                .is_none()
+        );
 
         let invalid: serde_yaml::Value =
             serde_yaml::from_str("multi_agent:\n  robot_default_agent_mode: invalid\n").unwrap();

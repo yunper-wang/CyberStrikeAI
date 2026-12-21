@@ -592,7 +592,7 @@ export default function CreateTaskDrawer({ visible, resources, initialResourceId
                             <>
                                 <div className="asm-form-grid-3">
                                     <div className="asm-form-field">
-                                        <Text size="small" strong>{t('asmScan.create.agentModeLabel', null, 'Pi Agent 模式')}</Text>
+                                        <Text size="small" strong>{t('asmScan.create.agentModeLabel', null, 'Agent 模式')}</Text>
                                         <Select
                                             value={agentMode}
                                             onChange={setAgentMode}

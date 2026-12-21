@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub openai: OpenAiConfig,
     pub agent: AgentConfig,
     pub security: SecurityConfig,
+    pub vision: VisionConfig,
+    pub knowledge: KnowledgeConfig,
     pub agent_runtime: AgentRuntimeConfig,
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
@@ -145,6 +147,10 @@ pub struct AgentConfig {
     pub workspace_root_dir: String,
     pub enable_shell: bool,
     pub enable_network_tools: bool,
+    pub external_mcp_max_concurrent_per_server: i64,
+    pub external_mcp_max_concurrent_total: i64,
+    pub external_mcp_circuit_failure_threshold: i64,
+    pub external_mcp_circuit_cooldown_seconds: i64,
 }
 
 impl Default for AgentConfig {
@@ -156,6 +162,10 @@ impl Default for AgentConfig {
             workspace_root_dir: "tmp/rust-agent-workspace".into(),
             enable_shell: false,
             enable_network_tools: false,
+            external_mcp_max_concurrent_per_server: 2,
+            external_mcp_max_concurrent_total: 16,
+            external_mcp_circuit_failure_threshold: 3,
+            external_mcp_circuit_cooldown_seconds: 60,
         }
     }
 }
@@ -168,11 +178,218 @@ pub struct SecurityConfig {
     pub tools: Vec<ToolRecipe>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentRuntimeConfig {
     pub engine: String,
     pub session_dir: Option<String>,
+}
+
+impl Default for AgentRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            engine: "rust".into(),
+            session_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VisionConfig {
+    pub enabled: bool,
+    pub channel_id: String,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub provider: String,
+    pub timeout_seconds: i64,
+    pub max_image_bytes: i64,
+    pub max_dimension: i64,
+    pub jpeg_quality: i64,
+    pub max_payload_bytes: i64,
+    pub skip_preprocess_below_bytes: i64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgeConfig {
+    pub enabled: bool,
+    pub base_path: String,
+    pub embedding: KnowledgeEmbeddingConfig,
+    pub retrieval: KnowledgeRetrievalConfig,
+    pub indexing: KnowledgeIndexingConfig,
+}
+
+impl Default for KnowledgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_path: "knowledge".into(),
+            embedding: KnowledgeEmbeddingConfig::default(),
+            retrieval: KnowledgeRetrievalConfig::default(),
+            indexing: KnowledgeIndexingConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgeEmbeddingConfig {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgeRetrievalConfig {
+    pub top_k: i64,
+    pub similarity_threshold: f64,
+    pub sub_index_filter: String,
+    pub multi_query: KnowledgeMultiQueryConfig,
+    pub rerank: KnowledgeRerankConfig,
+    pub post_retrieve: KnowledgePostRetrieveConfig,
+}
+
+impl Default for KnowledgeRetrievalConfig {
+    fn default() -> Self {
+        Self {
+            top_k: 5,
+            similarity_threshold: 0.4,
+            sub_index_filter: String::new(),
+            multi_query: KnowledgeMultiQueryConfig::default(),
+            rerank: KnowledgeRerankConfig::default(),
+            post_retrieve: KnowledgePostRetrieveConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgeMultiQueryConfig {
+    pub max_queries: i64,
+}
+
+impl Default for KnowledgeMultiQueryConfig {
+    fn default() -> Self {
+        Self { max_queries: 4 }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgeRerankConfig {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgePostRetrieveConfig {
+    pub prefetch_top_k: i64,
+    pub max_context_chars: i64,
+    pub max_context_tokens: i64,
+}
+
+impl Default for KnowledgePostRetrieveConfig {
+    fn default() -> Self {
+        Self {
+            prefetch_top_k: 20,
+            max_context_chars: 0,
+            max_context_tokens: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct KnowledgeIndexingConfig {
+    pub chunk_strategy: String,
+    pub chunk_size: i64,
+    pub chunk_overlap: i64,
+    pub max_chunks_per_item: i64,
+    pub batch_size: i64,
+    pub request_timeout_seconds: i64,
+    pub max_rpm: i64,
+    pub rate_limit_delay_ms: i64,
+    pub max_retries: i64,
+    pub retry_delay_ms: i64,
+    pub prefer_source_file: bool,
+    pub sub_indexes: Vec<String>,
+}
+
+impl Default for KnowledgeIndexingConfig {
+    fn default() -> Self {
+        Self {
+            chunk_strategy: "markdown_then_recursive".into(),
+            chunk_size: 512,
+            chunk_overlap: 50,
+            max_chunks_per_item: 0,
+            batch_size: 10,
+            request_timeout_seconds: 120,
+            max_rpm: 0,
+            rate_limit_delay_ms: 300,
+            max_retries: 3,
+            retry_delay_ms: 1000,
+            prefer_source_file: false,
+            sub_indexes: Vec::new(),
+        }
+    }
+}
+
+impl VisionConfig {
+    pub fn timeout_seconds_effective(&self) -> u64 {
+        if self.timeout_seconds <= 0 {
+            60
+        } else {
+            self.timeout_seconds as u64
+        }
+    }
+
+    pub fn max_image_bytes_effective(&self) -> u64 {
+        if self.max_image_bytes <= 0 {
+            5 * 1024 * 1024
+        } else {
+            self.max_image_bytes as u64
+        }
+    }
+
+    pub fn max_dimension_effective(&self) -> u32 {
+        if self.max_dimension <= 0 {
+            2048
+        } else {
+            self.max_dimension as u32
+        }
+    }
+
+    pub fn jpeg_quality_effective(&self) -> u8 {
+        if self.jpeg_quality <= 0 || self.jpeg_quality > 100 {
+            82
+        } else {
+            self.jpeg_quality as u8
+        }
+    }
+
+    pub fn max_payload_bytes_effective(&self) -> usize {
+        if self.max_payload_bytes <= 0 {
+            512 * 1024
+        } else {
+            self.max_payload_bytes as usize
+        }
+    }
+
+    pub fn skip_preprocess_below_bytes_effective(&self) -> u64 {
+        if self.skip_preprocess_below_bytes < 0 {
+            0
+        } else {
+            self.skip_preprocess_below_bytes as u64
+        }
+    }
 }
 
 impl AppConfig {
@@ -181,8 +398,8 @@ impl AppConfig {
         let content = std::fs::read_to_string(path).map_err(|error| {
             ConfigError::Read(format!("failed to read {}: {error}", path.display()))
         })?;
-        let mut config: Self =
-            serde_yaml::from_str(&content).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        let mut config: Self = serde_yaml::from_str(&content)
+            .map_err(|error| ConfigError::Parse(error.to_string()))?;
         config.source_path = Some(path.to_path_buf());
         Ok(config)
     }

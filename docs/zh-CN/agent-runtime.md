@@ -1,13 +1,15 @@
 # Agent Runtime
 
-CyberStrikeAI 的唯一运行时实现位于 `rust/crates/agent-runtime`，并由 `csai-server` 直接承载。仓库不再包含 Go 或 Pi 运行路径，`run.sh --engine go` 已移除。
+CyberStrikeAI 的唯一运行时实现位于 `rust/crates/agent-runtime`，并由 `csai-server` 直接承载。仓库不再包含旧版运行路径，`run.sh --engine go` 已移除。
 
 ## 核心能力
 
 - 流式模型请求与工具循环，支持 DeepSeek、OpenAI、Anthropic 和 Echo Provider；Anthropic extended thinking 文本与 signature 可跨工具轮次完整回传。
 - Provider 网络保护：响应头与 SSE 空闲超时均可配置，默认 120 秒；确定性 4xx 错误不再进入无意义重试，限流、超时和 5xx 错误继续按 Runtime 策略退避与故障切换。
 - 工具审批（HITL）、超时拒绝、取消、steering、上下文压缩、`tool_search`、`codemode`、结构化子代理和 DAG 并行 Workflow。
+- `tool_search` 不会隐藏文件/执行工具、编排控制工具或 `record_vulnerability` 等落库工具；内置业务工具在配置允许时直接可见。所有编排模式下，模型收到已确认漏洞后必须在最终回答前调用 `record_vulnerability`，漏洞管理读取持久化记录。
 - 工具输出隔离与 prompt-injection 风险标记、孤立 Tool 消息修复、未知工具近似建议、工具暴露白名单强制执行及步数预算收尾。
+- 多代理控制面：持久化 Plan Board（`write_todos` / `Task*`）、真实 `transfer` 生命周期、唯一终态 `exit` 与 Native Workflow 完成门禁；`exit.summary` 直接成为最终回答；子代理使用独立会话键但绑定真实父对话资源，并通过 `ToolProgress` 向父级流和计划 API 汇报当前步骤。
 - JSON Schema 输入／输出校验、确定性 `execution_id`、幂等工具回执、`JsonlToolExecutionStore` 和持久化 `EvidenceStore`。
 - 验收 Mission 闭环：Worker 收集真实证据，独立 Reviewer 按验收标准输出 `met` / `unmet` / `unresolved`；宿主校验证据引用并拒绝伪造 ID、失败回执或非法结构，未通过时自动返工。
 - Mission checkpoint 持久化：每轮保存 Worker 与 Reviewer 结果，中断恢复不会重跑已完成 Worker。

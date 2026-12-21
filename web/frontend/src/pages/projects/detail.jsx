@@ -15,7 +15,7 @@ import ConversationsPanel from './conversations-panel';
 import SettingsPanel from './settings-panel';
 import FactFormModal from './fact-form';
 import FactDetailSheet from './fact-detail';
-import AssetEditorModal from '../asset-library/components/AssetEditorModal';
+import AssetEditorModal from '../../components/assets/AssetEditorModal';
 import { errorProp } from './helpers';
 
 const { Title, Text, Paragraph } = Typography;
@@ -101,7 +101,7 @@ export default function ProjectDetail({ projectId, tab, refreshToken = 0, onTabC
                             <Button onClick={() => setAddingAsset(true)}>{t('assets.addAsset', null, '新增资产')}</Button>
                         )}
                         {current && hasPermission('asset:read') && (
-                            <Button onClick={() => navigate(`/asset-library?project_id=${encodeURIComponent(projectId)}`)}>
+                            <Button onClick={() => navigate(`/assets?tab=library&project_id=${encodeURIComponent(projectId)}`)}>
                                 {t('assets.projectAssets', null, '项目资产')}
                             </Button>
                         )}

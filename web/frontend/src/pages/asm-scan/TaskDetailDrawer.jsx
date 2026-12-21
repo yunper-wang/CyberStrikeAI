@@ -371,7 +371,7 @@ export default function TaskDetailDrawer({
                                             const qs = new URLSearchParams();
                                             if (task.project_id) qs.set('project_id', task.project_id);
                                             else if (task.target) qs.set('q', String(task.target).split(/[\s,]+/)[0] || '');
-                                            navigate(qs.toString() ? `/asset-library?${qs}` : '/asset-library');
+                                            navigate(qs.toString() ? `/assets?tab=library&${qs}` : '/assets?tab=library');
                                         }}
                                     >
                                         {t('assets.viewLibrary', null, '查看资产库')}

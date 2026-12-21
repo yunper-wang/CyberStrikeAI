@@ -67,16 +67,32 @@ pub fn load_recipes(
     directory: Option<&Path>,
     inline: &[ToolRecipe],
 ) -> Result<LoadedRecipes, RecipeLoadError> {
+    load_recipes_with_policy(directory, inline, false)
+}
+
+pub fn load_recipes_all(
+    directory: Option<&Path>,
+    inline: &[ToolRecipe],
+) -> Result<LoadedRecipes, RecipeLoadError> {
+    load_recipes_with_policy(directory, inline, true)
+}
+
+fn load_recipes_with_policy(
+    directory: Option<&Path>,
+    inline: &[ToolRecipe],
+    include_disabled: bool,
+) -> Result<LoadedRecipes, RecipeLoadError> {
     let mut loaded = LoadedRecipes::default();
     let mut names = BTreeSet::new();
 
     if let Some(directory) = directory
         && directory.exists()
     {
-        let entries = std::fs::read_dir(directory).map_err(|source| RecipeLoadError::ReadDirectory {
-            path: directory.display().to_string(),
-            source,
-        })?;
+        let entries =
+            std::fs::read_dir(directory).map_err(|source| RecipeLoadError::ReadDirectory {
+                path: directory.display().to_string(),
+                source,
+            })?;
         let mut files = entries
             .filter_map(Result::ok)
             .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
@@ -84,8 +100,10 @@ pub fn load_recipes(
             .filter(|path| {
                 path.extension()
                     .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("yaml")
-                        || extension.eq_ignore_ascii_case("yml"))
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("yaml")
+                            || extension.eq_ignore_ascii_case("yml")
+                    })
             })
             .collect::<Vec<_>>();
         files.sort();
@@ -93,7 +111,7 @@ pub fn load_recipes(
         for path in files {
             match load_recipe_file(&path) {
                 Ok(recipe) => {
-                    if recipe.enabled && names.insert(recipe.name.clone()) {
+                    if (include_disabled || recipe.enabled) && names.insert(recipe.name.clone()) {
                         loaded.recipes.push(recipe);
                     }
                 }
@@ -106,19 +124,20 @@ pub fn load_recipes(
     }
 
     for recipe in inline {
-        if recipe.enabled && names.insert(recipe.name.clone()) {
+        if (include_disabled || recipe.enabled) && names.insert(recipe.name.clone()) {
             loaded.recipes.push(recipe.clone());
         }
     }
-    loaded.recipes.sort_by(|left, right| left.name.cmp(&right.name));
+    loaded
+        .recipes
+        .sort_by(|left, right| left.name.cmp(&right.name));
     Ok(loaded)
 }
 
 fn load_recipe_file(path: &Path) -> Result<ToolRecipe, String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|error| format!("read failed: {error}"))?;
-    let recipe: ToolRecipe = serde_yaml::from_str(&content)
-        .map_err(|error| format!("parse failed: {error}"))?;
+    let content = std::fs::read_to_string(path).map_err(|error| format!("read failed: {error}"))?;
+    let recipe: ToolRecipe =
+        serde_yaml::from_str(&content).map_err(|error| format!("parse failed: {error}"))?;
     validate_recipe(&recipe)?;
     Ok(recipe)
 }
@@ -263,13 +282,12 @@ impl RecipeExecutor {
 
 #[async_trait]
 impl ToolExecutor for RecipeExecutor {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         let Some(recipe) = self.recipes.get(&call.name).cloned() else {
-            return Ok(ToolResult::error(format!("unknown tool recipe: {}", call.name)));
+            return Ok(ToolResult::error(format!(
+                "unknown tool recipe: {}",
+                call.name
+            )));
         };
         if recipe.command.starts_with("internal:") {
             return Ok(ToolResult::error(format!(
@@ -281,8 +299,8 @@ impl ToolExecutor for RecipeExecutor {
             return Ok(ToolResult::error("tool call cancelled"));
         }
 
-        let arguments = build_command_args(&recipe, &call.arguments)
-            .map_err(ToolError::Execution)?;
+        let arguments =
+            build_command_args(&recipe, &call.arguments).map_err(ToolError::Execution)?;
         let mut command = Command::new(&recipe.command);
         command
             .args(&arguments)
@@ -492,7 +510,8 @@ fn build_command_args(recipe: &ToolRecipe, args: &Value) -> Result<Vec<String>, 
                         .replace("{value}", &formatted)
                         .replace("{name}", &parameter.name);
                     command_args.extend(parse_shell_words(&rendered)?);
-                } else if let Some(flag) = parameter.flag.as_deref().filter(|flag| !flag.is_empty()) {
+                } else if let Some(flag) = parameter.flag.as_deref().filter(|flag| !flag.is_empty())
+                {
                     command_args.push(flag.to_owned());
                     command_args.push(formatted);
                 } else {
@@ -515,12 +534,9 @@ fn build_command_args(recipe: &ToolRecipe, args: &Value) -> Result<Vec<String>, 
         .max()
         .unwrap_or(-1);
     for position in 1..=max_position {
-        let Some(parameter) = positional
-            .iter()
-            .find(|parameter| {
-                parameter.position == Some(position) && !is_special_parameter(parameter)
-            })
-        else {
+        let Some(parameter) = positional.iter().find(|parameter| {
+            parameter.position == Some(position) && !is_special_parameter(parameter)
+        }) else {
             continue;
         };
         if let Some(value) = parameter_value(&args, parameter)? {
@@ -673,12 +689,20 @@ mod tests {
         ToolContext {
             run_id: "run".into(),
             conversation_id: "conversation".into(),
+            resource_conversation_id: None,
             call_id: "call".into(),
             execution_id: "run:call".into(),
             cancel,
             session_entry_id: None,
+            events: None,
             model: None,
             tools: None,
+            orchestration: None,
+            orchestration_requires_plan: true,
+            specialists: Vec::new(),
+            owner_user_id: None,
+            project_id: None,
+            task_call_budget: None,
         }
     }
 
@@ -784,7 +808,10 @@ mod tests {
         };
         let executor = RecipeExecutor::new(vec![recipe], "full", None);
         let result = executor
-            .execute(call("exit-three", json!({})), context(CancellationToken::new()))
+            .execute(
+                call("exit-three", json!({})),
+                context(CancellationToken::new()),
+            )
             .await
             .expect("execute");
         assert!(!result.is_error);

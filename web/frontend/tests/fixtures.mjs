@@ -71,10 +71,13 @@ const STREAM_ID = 'fixture-stream-conversation';
 export function conversationListFixture(items, url) {
     const search = url.searchParams.get('search') || '';
     const project = url.searchParams.get('project_id') || '';
+    const unassigned = url.searchParams.get('project_unassigned') === 'true';
     const offset = Number(url.searchParams.get('offset') || 0);
     const limit = Number(url.searchParams.get('limit') || 50);
     const matching = items.filter(item => item.title.includes(search));
-    const filtered = matching.filter(item => !project || (item.projectId || '__none__') === project);
+    const filtered = matching.filter(item => (
+        unassigned ? !item.projectId : (!project || item.projectId === project)
+    ));
     const response = { conversations: filtered.slice(offset, offset + limit), total: filtered.length };
     if (url.searchParams.get('group_by_project') === '1') {
         const totals = new Map();
@@ -139,6 +142,8 @@ function makeReads(session) {
         '/api/c2/sessions': { sessions: [], total: 0 },
         '/api/c2/tasks': { tasks: [], total: 0 },
         '/api/c2/events': { events: [], total: 0 },
+        '/api/c2/events/stream': { contentType: 'text/event-stream', body: ': connected\n\n' },
+        '/api/c2/files': { files: [] },
         '/api/c2/profiles': { profiles: [] },
         '/api/chat-uploads': { files: [], folders: [], total: 0 },
         '/api/projects': { projects: [PROJECT], total: 1 },

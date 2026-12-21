@@ -5,7 +5,8 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use serde_json::{Map, Value, json};
 
-use crate::server::{ApiError, AppState, Authenticated, persist_config_document};
+use crate::server::config::persist_config_document;
+use crate::server::{ApiError, AppState, Authenticated};
 
 fn config_directory(state: &AppState) -> PathBuf {
     state
@@ -62,7 +63,10 @@ fn sanitize_file_name(name: &str) -> String {
     let sanitized = name
         .chars()
         .map(|character| {
-            if matches!(character, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | ' ') {
+            if matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | ' '
+            ) {
                 '_'
             } else {
                 character
@@ -112,7 +116,10 @@ pub(crate) fn load_roles_at(
     document: &serde_yaml::Value,
 ) -> BTreeMap<String, Value> {
     let mut roles = BTreeMap::new();
-    if let Some(mapping) = document.get("roles").and_then(serde_yaml::Value::as_mapping) {
+    if let Some(mapping) = document
+        .get("roles")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
         for (key, value) in mapping {
             let Some(key) = key.as_str() else {
                 continue;
@@ -182,10 +189,7 @@ fn remove_role_file(directory: &Path, name: &str) {
     }
 }
 
-fn persist_roles(
-    state: &AppState,
-    roles: &BTreeMap<String, Value>,
-) -> Result<(), ApiError> {
+fn persist_roles(state: &AppState, roles: &BTreeMap<String, Value>) -> Result<(), ApiError> {
     let directory = {
         let document = state
             .config_document
@@ -249,7 +253,9 @@ pub async fn list_roles(
         .config_document
         .read()
         .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
-    let roles = load_roles(&state, &document).into_values().collect::<Vec<_>>();
+    let roles = load_roles(&state, &document)
+        .into_values()
+        .collect::<Vec<_>>();
     Ok(Json(json!({ "roles": roles })))
 }
 
@@ -282,7 +288,11 @@ pub async fn create_role(
         .unwrap_or_default()
         .to_owned();
     validate_role_name(&name)?;
-    if !role.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+    if !role
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         role.insert("enabled".into(), Value::Bool(true));
     }
     let role = Value::Object(role);

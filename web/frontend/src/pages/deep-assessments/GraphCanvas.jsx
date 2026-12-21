@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { toastError } from '../../components/ui';
 import { bindGraphCardWheel, CARD_HEIGHT, CARD_WIDTH, GraphNodeCard, visibleGraphCards, zoomGraph } from '../../components/graph-card';
 import { useT } from '../../lib/i18n';
-import { exportGraphImage } from '../graph/graphExport';
+import { exportGraphImage } from '../../components/graph/graphExport';
 import { GRAPH_KIND_COLOR, kindText } from './labels';
 import { GRAPH_COLUMN_GAP, graphPositions, updatedGraphPositions } from './graphLayout';
 

@@ -1,10 +1,10 @@
 import { test, expect, ready, CONVERSATION, label } from './fixtures.mjs';
 
 const calls = [
-    { eventType: 'tool_call', data: { toolName: 'execute', toolCallId: 'pi-call', agentName: 'main', arguments: { command: 'fixture command' } } },
+    { eventType: 'tool_call', data: { toolName: 'execute', toolCallId: 'agent-call', agentName: 'main', arguments: { command: 'fixture command' } } },
     { eventType: 'tool_call', data: { toolName: 'read_file', argumentsObj: null, arguments: '{"path":"fixture.txt"}' } },
     { eventType: 'tool_result', data: { toolName: 'read_file', result: { content: 'fixture file' }, success: false } },
-    { eventType: 'tool_result', message: 'fixture output', data: { toolName: 'execute', toolCallId: 'pi-call', result: 'fixture output', success: true } }
+    { eventType: 'tool_result', message: 'fixture output', data: { toolName: 'execute', toolCallId: 'agent-call', result: 'fixture output', success: true } }
 ];
 
 async function expectToolCalls(row) {

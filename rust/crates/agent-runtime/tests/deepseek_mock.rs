@@ -2,14 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext, ToolResult,
-    ToolSpec,
+    ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext, ToolResult, ToolSpec,
 };
 use agent_provider::DeepSeekProvider;
 use agent_runtime::{AgentRuntime, RunHandle};
 use agent_session::InMemorySessionStore;
 use agent_tools::{ToolError, ToolRegistry};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

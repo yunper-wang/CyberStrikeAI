@@ -1,7 +1,7 @@
 /**
  * C2 事件审计：按级别/类别/会话/时间窗筛选，5 秒轮询并支持批量删除。
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Button, Input, Select, SideSheet, Space, Tag, Typography } from '@douyinfe/semi-ui';
 import { IconRefresh } from '@douyinfe/semi-icons';
 import { useAuth } from '../../lib/auth';
@@ -12,10 +12,10 @@ import {
     confirmAction, toastError, toastSuccess
 } from '../../components/ui';
 import { formatDateTime } from '../../lib/format';
-import * as c2 from '../c2-sessions/components/c2-api';
+import * as c2 from '../../components/c2/c2-api';
 import {
     EVENT_LEVEL_COLOR, TimePresetBar, TimeText, eventCategoryOptions, eventLevelOptions, presetToSince
-} from '../c2-sessions/components/c2-shared';
+} from '../../components/c2/c2-shared';
 import './page.css';
 
 const { Text } = Typography;
@@ -50,6 +50,20 @@ export default function C2EventsPage() {
     const counts = data?.level_counts || {};
 
     useInterval(() => reload({ silent: true }), 5000);
+
+    useEffect(() => {
+        let timer;
+        const stop = c2.streamEvents({
+            onEvent: () => {
+                clearTimeout(timer);
+                timer = setTimeout(() => reload({ silent: true }), 250);
+            }
+        });
+        return () => {
+            clearTimeout(timer);
+            stop();
+        };
+    }, [reload]);
 
     const applyFilters = () => {
         setSessionFilter(sessionInput.trim());

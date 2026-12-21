@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,22 +10,19 @@ use agent_core::{
     ApprovalDecision, ContentPart, Message, RunEvent, RunRequest, RuntimeError, StopReason,
     ToolCall, ToolContext, ToolResult, ToolSpec, Usage,
 };
-use agent_provider::{
-    ModelProvider, ModelRequest, ModelStreamEvent, ProviderError, ToolCallDelta,
-};
+use agent_provider::{ModelProvider, ModelRequest, ModelStreamEvent, ProviderError, ToolCallDelta};
 use agent_session::SessionStore;
 use agent_tools::{
-    validate_arguments, validate_output, BeginExecution, NoApprovalPolicy, ToolApprovalPolicy,
-    ToolExecutionStore, ToolRegistry,
+    BeginExecution, NoApprovalPolicy, ToolApprovalPolicy, ToolExecutionStore, ToolRegistry,
+    validate_arguments, validate_output,
 };
-use futures_util::future::join_all;
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::{RunCommand, RunControl, RunHandle, RunOutcome};
 use crate::ContextCompactor;
 use crate::EvidenceRecord;
 use crate::EvidenceStore;
@@ -35,6 +32,7 @@ use crate::virtual_tools::{
     CODEMODE_NAME, CodemodeCall, TOOL_SEARCH_NAME, codemode_spec, parse_codemode_calls,
     search_enabled, search_tools, tool_search_spec, visible_tools,
 };
+use crate::{RunCommand, RunControl, RunHandle, RunOutcome};
 
 #[derive(Clone)]
 pub struct AgentRuntime {
@@ -181,8 +179,7 @@ impl AgentRuntime {
         )
         .await?;
 
-        let native_enabled =
-            request.native_workflow.is_some() && request.session_dir.is_some();
+        let native_enabled = request.native_workflow.is_some() && request.session_dir.is_some();
         let loaded_native = if native_enabled {
             load_native_session(&request)?
         } else {
@@ -198,17 +195,17 @@ impl AgentRuntime {
             && !native_was_loaded
         {
             return Err(RuntimeError::InvalidRequest(
-                "saved native session is missing; restore it before resuming this workflow"
-                    .into(),
+                "saved native session is missing; restore it before resuming this workflow".into(),
             ));
         }
         let mut transcript = match loaded_native {
             Some(messages) if !messages.is_empty() => messages,
-            _ if request.history.is_empty() => self
-                .sessions
-                .load(&request.conversation_id)
-                .await
-                .map_err(|error| RuntimeError::Session(error.to_string()))?,
+            _ if request.history.is_empty() => {
+                self.sessions
+                    .load(&request.conversation_id)
+                    .await
+                    .map_err(|error| RuntimeError::Session(error.to_string()))?
+            }
             _ => request.history.clone(),
         };
         if let Some(workflow) = &request.native_workflow {
@@ -241,6 +238,9 @@ impl AgentRuntime {
         let mut usage = Usage::default();
         let mut pending_steering = Vec::new();
         let mut pending_approvals: HashMap<String, ApprovalDecision> = HashMap::new();
+        let task_call_budget = request
+            .task_call_limit
+            .map(|limit| Arc::new(AtomicU32::new(limit)));
         let mut last_response = String::new();
         let effective_system_prompt = effective_system_prompt(
             &request,
@@ -259,11 +259,7 @@ impl AgentRuntime {
         let mut active_tools = if search_is_enabled {
             request.always_visible_tools.iter().cloned().collect()
         } else {
-            request
-                .tools
-                .iter()
-                .map(|tool| tool.name.clone())
-                .collect()
+            request.tools.iter().map(|tool| tool.name.clone()).collect()
         };
 
         let mut turn = 1u32;
@@ -314,13 +310,8 @@ impl AgentRuntime {
                 if turn >= max_turns && !step_wrapup_injected {
                     step_wrapup_injected = true;
                     finalizing_budget = true;
-                    self.emit(
-                        &events,
-                        RunEvent::StepBudgetWarning {
-                            remaining_turns: 0,
-                        },
-                    )
-                    .await?;
+                    self.emit(&events, RunEvent::StepBudgetWarning { remaining_turns: 0 })
+                        .await?;
                     self.append_runtime_message(
                         &request,
                         &mut transcript,
@@ -612,14 +603,14 @@ impl AgentRuntime {
                     let mut suffix = 1;
                     while used_call_ids.contains(&candidate) {
                         suffix += 1;
-                        candidate = format!("{}:turn-{}-{}-{}", request.run_id, turn, index, suffix);
+                        candidate =
+                            format!("{}:turn-{}-{}-{}", request.run_id, turn, index, suffix);
                     }
                     draft.call.id = candidate;
                 }
                 used_call_ids.insert(draft.call.id.clone());
             }
-            let tool_calls: Vec<ToolCall> =
-                drafts.iter().map(|draft| draft.call.clone()).collect();
+            let tool_calls: Vec<ToolCall> = drafts.iter().map(|draft| draft.call.clone()).collect();
 
             let mut content = Vec::new();
             if !thinking.is_empty() {
@@ -636,10 +627,7 @@ impl AgentRuntime {
             let assistant = Message::assistant(content, tool_calls);
             transcript.push(assistant.clone());
             self.sessions
-                .append(
-                    &request.conversation_id,
-                    std::slice::from_ref(&assistant),
-                )
+                .append(&request.conversation_id, std::slice::from_ref(&assistant))
                 .await
                 .map_err(|error| RuntimeError::Session(error.to_string()))?;
             persist_native_session(&request, &transcript)?;
@@ -659,12 +647,7 @@ impl AgentRuntime {
                     && !submitted
                 {
                     if !wrapping_up
-                        && should_start_wrapup(
-                            workflow,
-                            turn,
-                            max_turns,
-                            segment_started.elapsed(),
-                        )
+                        && should_start_wrapup(workflow, turn, max_turns, segment_started.elapsed())
                     {
                         wrapping_up = true;
                         wrapup_remaining = workflow.wrapup_turns.max(1);
@@ -679,14 +662,7 @@ impl AgentRuntime {
                     } else if wrapping_up {
                         if wrapup_remaining <= 1 {
                             return self
-                                .finish(
-                                    &events,
-                                    transcript,
-                                    usage,
-                                    StopReason::Yielded,
-                                    text,
-                                    turn,
-                                )
+                                .finish(&events, transcript, usage, StopReason::Yielded, text, turn)
                                 .await;
                         }
                         wrapup_remaining -= 1;
@@ -711,12 +687,8 @@ impl AgentRuntime {
                     } else {
                         incomplete_workflow_prompt(&workflow.completion_tool)
                     };
-                    self.append_runtime_message(
-                        &request,
-                        &mut transcript,
-                        Message::user(prompt),
-                    )
-                    .await?;
+                    self.append_runtime_message(&request, &mut transcript, Message::user(prompt))
+                        .await?;
                     if turn >= turn_limit {
                         turn_limit = turn.saturating_add(1);
                     }
@@ -724,14 +696,7 @@ impl AgentRuntime {
                     continue;
                 }
                 return self
-                    .finish(
-                        &events,
-                        transcript,
-                        usage,
-                        model_stop_reason,
-                        text,
-                        turn,
-                    )
+                    .finish(&events, transcript, usage, model_stop_reason, text, turn)
                     .await;
             }
 
@@ -745,14 +710,7 @@ impl AgentRuntime {
                 )
                 .await?;
                 return self
-                    .finish(
-                        &events,
-                        transcript,
-                        usage,
-                        model_stop_reason,
-                        text,
-                        turn,
-                    )
+                    .finish(&events, transcript, usage, model_stop_reason, text, turn)
                     .await;
             }
 
@@ -788,6 +746,7 @@ impl AgentRuntime {
             for (index, (draft, execution_id)) in
                 drafts.iter().zip(execution_ids.iter()).enumerate()
             {
+                let mut effective_call = draft.call.clone();
                 let mut execution_kind = ExecutionKind::Direct;
                 let mut result = if let Some(argument_error) = &draft.argument_error {
                     Some(ToolResult {
@@ -818,8 +777,7 @@ impl AgentRuntime {
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or_default();
                             let found = search_tools(&request, query);
-                            active_tools
-                                .extend(found.iter().map(|tool| tool.name.clone()));
+                            active_tools.extend(found.iter().map(|tool| tool.name.clone()));
                             Some(ToolResult {
                                 content: serde_json::json!({ "tools": found }).to_string(),
                                 is_error: false,
@@ -934,6 +892,39 @@ impl AgentRuntime {
                             terminate: false,
                             images: Vec::new(),
                         });
+                    } else if let Some(arguments) = decision.arguments {
+                        if let Some(spec) = request
+                            .tools
+                            .iter()
+                            .find(|spec| spec.name == effective_call.name)
+                        {
+                            match validate_arguments(spec, &arguments) {
+                                Ok(()) => {
+                                    effective_call.arguments = arguments;
+                                    self.emit(
+                                        &events,
+                                        RunEvent::ToolCallRequested {
+                                            call: effective_call.clone(),
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                Err(error) => {
+                                    result = Some(ToolResult {
+                                        content: format!(
+                                            "invalid approved tool arguments: {error}"
+                                        ),
+                                        is_error: true,
+                                        execution_id: Some(execution_id.clone()),
+                                        structured: None,
+                                        terminate: false,
+                                        images: Vec::new(),
+                                    });
+                                }
+                            }
+                        } else {
+                            effective_call.arguments = arguments;
+                        }
                     }
                 }
 
@@ -992,14 +983,27 @@ impl AgentRuntime {
                 let context = ToolContext {
                     run_id: request.run_id.clone(),
                     conversation_id: request.conversation_id.clone(),
+                    resource_conversation_id: request.resource_conversation_id.clone(),
                     call_id: draft.call.id.clone(),
                     execution_id: execution_id.clone(),
                     cancel: cancel.clone(),
                     session_entry_id: Some(draft.call.id.clone()),
+                    events: Some(agent_core::RunEventPublisher::new({
+                        let sender = events.clone();
+                        move |event| {
+                            let _ = sender.try_send(event);
+                        }
+                    })),
                     model: Some(models[active_model_index].clone()),
                     tools: Some(request.tools.clone()),
+                    orchestration: request.orchestration_mode.clone(),
+                    orchestration_requires_plan: request.orchestration_requires_plan,
+                    specialists: request.specialists.clone(),
+                    owner_user_id: request.owner_user_id.clone(),
+                    project_id: request.project_id.clone(),
+                    task_call_budget: task_call_budget.clone(),
                 };
-                to_execute.push((index, draft.call.clone(), context, execution_kind));
+                to_execute.push((index, effective_call, context, execution_kind));
             }
 
             if cancelled_while_waiting {
@@ -1016,10 +1020,7 @@ impl AgentRuntime {
                     let message = tool_result_message(&draft.call, &model_result);
                     transcript.push(message.clone());
                     self.sessions
-                        .append(
-                            &request.conversation_id,
-                            std::slice::from_ref(&message),
-                        )
+                        .append(&request.conversation_id, std::slice::from_ref(&message))
                         .await
                         .map_err(|error| RuntimeError::Session(error.to_string()))?;
                 }
@@ -1131,10 +1132,7 @@ impl AgentRuntime {
                     let message = tool_result_message(&draft.call, &model_result);
                     transcript.push(message.clone());
                     self.sessions
-                        .append(
-                            &request.conversation_id,
-                            std::slice::from_ref(&message),
-                        )
+                        .append(&request.conversation_id, std::slice::from_ref(&message))
                         .await
                         .map_err(|error| RuntimeError::Session(error.to_string()))?;
                 }
@@ -1152,6 +1150,7 @@ impl AgentRuntime {
             }
 
             let mut should_terminate = false;
+            let mut terminal_response = None;
             for (index, draft) in drafts.iter().enumerate() {
                 let result = results[index]
                     .as_ref()
@@ -1169,6 +1168,9 @@ impl AgentRuntime {
                 self.record_tool_evidence(&events, &request, &draft.call, result)
                     .await?;
                 should_terminate |= result.terminate;
+                if result.terminate && !result.is_error {
+                    terminal_response = Some(result.content.clone());
+                }
                 if native_workflow.as_ref().is_some_and(|workflow| {
                     draft.call.name == workflow.completion_tool && !result.is_error
                 }) {
@@ -1178,10 +1180,7 @@ impl AgentRuntime {
                 let message = tool_result_message(&draft.call, &model_result);
                 transcript.push(message.clone());
                 self.sessions
-                    .append(
-                        &request.conversation_id,
-                        std::slice::from_ref(&message),
-                    )
+                    .append(&request.conversation_id, std::slice::from_ref(&message))
                     .await
                     .map_err(|error| RuntimeError::Session(error.to_string()))?;
             }
@@ -1194,7 +1193,7 @@ impl AgentRuntime {
                         transcript,
                         usage,
                         StopReason::EndTurn,
-                        last_response,
+                        terminal_response.unwrap_or(last_response),
                         turn,
                     )
                     .await;
@@ -1203,12 +1202,9 @@ impl AgentRuntime {
             if let Some(workflow) = &native_workflow
                 && !submitted
             {
-                if !wrapping_up && should_start_wrapup(
-                    workflow,
-                    turn,
-                    max_turns,
-                    segment_started.elapsed(),
-                ) {
+                if !wrapping_up
+                    && should_start_wrapup(workflow, turn, max_turns, segment_started.elapsed())
+                {
                     wrapping_up = true;
                     wrapup_remaining = workflow.wrapup_turns.max(1);
                     self.emit(
@@ -1218,15 +1214,12 @@ impl AgentRuntime {
                         },
                     )
                     .await?;
-                    let prompt = workflow.wrapup_prompt.clone().unwrap_or_else(|| {
-                        incomplete_workflow_prompt(&workflow.completion_tool)
-                    });
-                    self.append_runtime_message(
-                        &request,
-                        &mut transcript,
-                        Message::user(prompt),
-                    )
-                    .await?;
+                    let prompt = workflow
+                        .wrapup_prompt
+                        .clone()
+                        .unwrap_or_else(|| incomplete_workflow_prompt(&workflow.completion_tool));
+                    self.append_runtime_message(&request, &mut transcript, Message::user(prompt))
+                        .await?;
                     turn_limit = turn.saturating_add(wrapup_remaining);
                 } else if wrapping_up {
                     wrapup_remaining = wrapup_remaining.saturating_sub(1);
@@ -1394,20 +1387,14 @@ impl AgentRuntime {
         message: Message,
     ) -> Result<(), RuntimeError> {
         self.sessions
-            .append(
-                &request.conversation_id,
-                std::slice::from_ref(&message),
-            )
+            .append(&request.conversation_id, std::slice::from_ref(&message))
             .await
             .map_err(|error| RuntimeError::Session(error.to_string()))?;
         transcript.push(message);
         persist_native_session(request, transcript)
     }
 
-    async fn lock_conversation(
-        &self,
-        conversation_id: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn lock_conversation(&self, conversation_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self
                 .conversation_locks
@@ -1725,8 +1712,8 @@ fn should_start_wrapup(
     {
         return false;
     }
-    let time_reached = workflow.segment_seconds > 0
-        && elapsed >= Duration::from_secs(workflow.segment_seconds);
+    let time_reached =
+        workflow.segment_seconds > 0 && elapsed >= Duration::from_secs(workflow.segment_seconds);
     turn >= max_turns || time_reached
 }
 
@@ -1747,9 +1734,7 @@ fn retry_delay_ms(retry_index: u32, configured_max_delay_ms: u64) -> u64 {
         configured_max_delay_ms
     };
     let exponent = retry_index.min(20);
-    2_000u64
-        .saturating_mul(1u64 << exponent)
-        .min(max_delay)
+    2_000u64.saturating_mul(1u64 << exponent).min(max_delay)
 }
 
 #[derive(Clone)]
@@ -1768,16 +1753,13 @@ fn tool_result_message(call: &ToolCall, result: &ToolResult) -> Message {
     } else {
         result.content.clone()
     };
-    let mut message = Message::tool(
-        call.id.clone(),
-        call.name.clone(),
-        content,
-        result.is_error,
-    );
-    message.content.extend(result.images.iter().map(|image| ContentPart::Image {
-        mime_type: image.mime_type.clone(),
-        data: image.data.clone(),
-    }));
+    let mut message = Message::tool(call.id.clone(), call.name.clone(), content, result.is_error);
+    message
+        .content
+        .extend(result.images.iter().map(|image| ContentPart::Image {
+            mime_type: image.mime_type.clone(),
+            data: image.data.clone(),
+        }));
     message
 }
 
@@ -1788,9 +1770,10 @@ fn validate_tool_output(spec: &ToolSpec, mut result: ToolResult) -> ToolResult {
     let Some(schema) = spec.output_schema.as_ref() else {
         return result;
     };
-    let output = result.structured.clone().or_else(|| {
-        serde_json::from_str::<serde_json::Value>(&result.content).ok()
-    });
+    let output = result
+        .structured
+        .clone()
+        .or_else(|| serde_json::from_str::<serde_json::Value>(&result.content).ok());
     let error = match output {
         None => Some("expected structured output or JSON content".to_string()),
         Some(output) => validate_output(schema, &output)
@@ -1957,4 +1940,3 @@ impl ToolCallAccumulator {
             .collect()
     }
 }
-

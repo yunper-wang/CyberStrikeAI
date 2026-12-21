@@ -1,7 +1,10 @@
 /** 任务页私有工具：状态字典、进度计算、错误文本归一化。 */
 
 import { formatDateTime } from '../../lib/format.js';
+import { errorMessage as errText, errorProp } from '../../lib/http.js';
 import { translate } from '../../lib/messages.js';
+
+export { errText, errorProp };
 
 export const QUEUE_STATUS = {
     pending: { color: 'amber' },
@@ -23,10 +26,6 @@ export const TASK_STATUS = {
 const AGENT_MODE_VALUES = ['single', 'deep', 'plan_execute', 'supervisor'];
 const HITL_POLICY_VALUES = ['', 'off', 'human', 'audit_agent', 'review_edit'];
 const SCHEDULE_MODE_VALUES = ['manual', 'cron'];
-
-export const AGENT_MODES = AGENT_MODE_VALUES.map(value => ({ value }));
-export const HITL_POLICIES = HITL_POLICY_VALUES.map(value => ({ value }));
-export const SCHEDULE_MODES = SCHEDULE_MODE_VALUES.map(value => ({ value }));
 
 export const QUEUE_STATUS_FILTERS = [
     { value: 'all', key: 'common.allStatuses' },
@@ -50,10 +49,9 @@ export function queueStats(queue) {
     const percent = total ? Math.round((done / total) * 100) : 0;
     return { total, completed, failed, cancelled, blocked, running, pending, done, percent };
 }
-
 export function agentModeLabel(mode, t = translate) {
     switch (String(mode || 'single')) {
-        case 'single': return t('tasks.activity.mode.single', null, '单代理（Pi SDK）');
+        case 'single': return t('tasks.activity.mode.single', null, '单代理（Agent Runtime）');
         case 'deep': return t('tasks.activity.mode.deep', null, 'Deep（DeepAgent）');
         case 'plan_execute': return t('tasks.activity.mode.plan_execute', null, 'Plan-Execute');
         case 'supervisor': return t('tasks.activity.mode.supervisor', null, 'Supervisor（专家路由）');
@@ -164,27 +162,4 @@ export function durationText(start, end, t = translate) {
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
     return t('mcpMonitor.durationHours', { hours, minutes }, `${hours} 小时 ${minutes} 分`);
-}
-
-export function errText(error, fallback = translate('common.failed', null, '操作失败')) {
-    if (!error) return fallback;
-    if (typeof error === 'string') return error;
-    const payload = error.payload;
-    if (payload && typeof payload === 'object') {
-        const body = payload.error;
-        if (typeof body === 'string' && body) return body;
-        if (body && typeof body === 'object') {
-            const message = typeof body.message === 'string' ? body.message : '';
-            const code = typeof body.code === 'string' ? body.code : '';
-            if (message) return code ? `${message}（${code}）` : message;
-        }
-        if (typeof payload.message === 'string' && payload.message) return payload.message;
-    }
-    if (typeof error.message === 'string' && error.message && error.message !== '[object Object]') return error.message;
-    return fallback;
-}
-
-export function errorProp(error, fallback = translate('common.loadFailed', null, '加载失败')) {
-    if (!error) return null;
-    return { message: errText(error, fallback) };
 }

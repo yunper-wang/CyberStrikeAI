@@ -43,11 +43,7 @@ pub struct EvidenceRecord {
 }
 
 impl EvidenceRecord {
-    pub fn from_tool_result(
-        request: &RunRequest,
-        call: &ToolCall,
-        result: &ToolResult,
-    ) -> Self {
+    pub fn from_tool_result(request: &RunRequest, call: &ToolCall, result: &ToolResult) -> Self {
         let id = result
             .execution_id
             .clone()
@@ -426,8 +422,18 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("evidence.jsonl");
         let store = JsonlEvidenceStore::open(&path).await.expect("open");
-        assert!(store.append(record("exec-1", "run-1", "first")).await.unwrap());
-        assert!(!store.append(record("exec-1", "run-1", "duplicate")).await.unwrap());
+        assert!(
+            store
+                .append(record("exec-1", "run-1", "first"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .append(record("exec-1", "run-1", "duplicate"))
+                .await
+                .unwrap()
+        );
 
         let reopened = JsonlEvidenceStore::open(&path).await.expect("reopen");
         let records = reopened.list_by_run("run-1").await.unwrap();
@@ -440,7 +446,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("evidence.jsonl");
         let store = JsonlEvidenceStore::open(&path).await.expect("open");
-        store.append(record("exec-1", "run-1", "first")).await.unwrap();
+        store
+            .append(record("exec-1", "run-1", "first"))
+            .await
+            .unwrap();
         drop(store);
 
         let mut content = tokio::fs::read_to_string(&path).await.unwrap();

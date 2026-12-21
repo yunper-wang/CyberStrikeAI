@@ -1,3 +1,6 @@
+use std::fmt;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Message, ToolCall, ToolResult, Usage};
@@ -58,6 +61,12 @@ pub enum RunEvent {
         call_id: String,
         result: ToolResult,
     },
+    ToolProgress {
+        call_id: String,
+        execution_id: String,
+        tool_name: String,
+        message: String,
+    },
     EvidenceRecorded {
         evidence_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,4 +122,27 @@ pub enum RunEvent {
     RunFailed {
         error: String,
     },
+}
+
+#[derive(Clone)]
+pub struct RunEventPublisher {
+    callback: Arc<dyn Fn(RunEvent) + Send + Sync>,
+}
+
+impl RunEventPublisher {
+    pub fn new(callback: impl Fn(RunEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            callback: Arc::new(callback),
+        }
+    }
+
+    pub fn publish(&self, event: RunEvent) {
+        (self.callback)(event);
+    }
+}
+
+impl fmt::Debug for RunEventPublisher {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RunEventPublisher")
+    }
 }

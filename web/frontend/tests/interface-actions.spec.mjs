@@ -28,14 +28,14 @@ async function expectLocalUI(root, lang) {
 const keyword = 'sample-42';
 const searchPages = [
     ['chat-files', '/api/chat-uploads', 'search', 'chatFilesPage.searchNamePlaceholder'],
-    ['knowledge-management', '/api/knowledge/items', 'search', 'knowledge.library.search'],
-    ['skills-management', '/api/skills', 'search', 'skillsPage.catalog.search'],
-    ['hitl', '/api/hitl/pending', 'q'],
-    ['mcp-management', '/api/config/tools', 'search'],
-    ['asset-library', '/api/assets', 'q'],
+    ['knowledge?tab=management', '/api/knowledge/items', 'search', 'knowledge.library.search'],
+    ['skills?tab=management', '/api/skills', 'search', 'skillsPage.catalog.search'],
+    ['security?tab=hitl', '/api/hitl/pending', 'q'],
+    ['mcp?tab=management', '/api/config/tools', 'search'],
+    ['assets?tab=library', '/api/assets', 'q'],
     ['vulnerabilities', '/api/vulnerabilities', 'q'],
     ['deep-assessments', '/api/deep-assessments', 'q', 'deepAssessments.search'],
-    ['knowledge-retrieval-logs', '/api/knowledge/retrieval-logs', 'conversationId', 'retrievalLogs.filterByConversation']
+    ['knowledge?tab=retrieval-logs', '/api/knowledge/retrieval-logs', 'conversationId', 'retrievalLogs.filterByConversation']
 ];
 
 for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
@@ -102,7 +102,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
 
         test('skills monitor recovers from a failed read and shows refreshed statistics', async ({ page, mockApi }) => {
             mockApi.fail('GET', '/api/skills/stats', 'Fixture offline');
-            const main = await visit(page, 'skills-monitor');
+            const main = await visit(page, 'skills?tab=monitor');
             const banner = main.locator('.cs-error-banner');
             await expect(banner).toContainText('Fixture offline');
             mockApi.respond('GET', '/api/skills/stats', { json: {
@@ -119,7 +119,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
             mockApi.respond('GET', '/api/multi-agent/markdown-agents', { json: { agents: [
                 { id: '1', name: 'Alpha', filename: 'notes.md' }, { id: '2', name: 'Beta', filename: 'other.md' }
             ] } });
-            const main = await visit(page, 'agents-management');
+            const main = await visit(page, 'agents?tab=catalog');
             await expect(main.getByText('Beta', { exact: true })).toBeVisible();
             await main.getByPlaceholder(t('agentsPage.catalog.search')).fill('notes.md');
             await expect(main.getByText('Alpha', { exact: true })).toBeVisible();
@@ -197,7 +197,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
             mockApi.respond('GET', '/api/external-mcp', { json: { servers: {
                 Example: { status: 'disconnected', tool_count: 7 }
             } } });
-            const main = await visit(page, 'mcp-management');
+            const main = await visit(page, 'mcp?tab=management');
             const card = main.locator('.mcp-management-mcp-card').filter({ hasText: 'Example' });
             await expect(card).toContainText(t('dashboard.toolsCountLabel', { count: 7 }));
             await expect(card).toContainText(t('mcp.connections.disconnected'));
@@ -232,7 +232,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
             mockApi.respond('GET', '/api/tool-guard', { json: {
                 enabled: true, rules: [{ id: 'sample', name: 'Demo', pattern: 'example', message: 'Demo', enabled: true }]
             } });
-            const main = await visit(page, 'tool-guard');
+            const main = await visit(page, 'security?tab=tool-guard');
             await main.getByRole('button', { name: t('toolGuard.testAll') }).click();
             const panel = page.getByRole('dialog');
             await panel.getByText(t('toolGuard.jsonTest'), { exact: true }).click();
@@ -243,7 +243,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
         });
 
         test('evidence switches to model diagnostics and refreshes the list', async ({ page, mockApi }) => {
-            const main = await visit(page, 'evidence');
+            const main = await visit(page, 'mcp?tab=evidence');
             const picker = main.getByRole('combobox').filter({ hasText: t('evidence.kindHttp') });
             await picker.click();
             await page.getByRole('option', { name: t('evidence.kindLlm') }).click();
@@ -263,7 +263,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
         });
 
         test('MCP monitor changes the reporting interval', async ({ page, mockApi }) => {
-            const main = await visit(page, 'mcp-monitor');
+            const main = await visit(page, 'mcp?tab=monitor');
             const picker = main.getByRole('combobox').filter({ hasText: t('mcpMonitor.timelineRange7d') });
             await picker.click();
             await page.getByRole('option', { name: t('mcpMonitor.timelineRange30d') }).click();
@@ -273,7 +273,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
         });
 
         test('asset overview changes the statistics period', async ({ page, mockApi }) => {
-            const main = await visit(page, 'asset-overview');
+            const main = await visit(page, 'assets?tab=overview');
             await main.getByText(t('assets.intervals', { days: 90 }), { exact: true }).click();
             await querySent(mockApi, '/api/assets/stats', 'days', '90');
             await expectLocalUI(main, lang);
@@ -326,7 +326,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
             mockApi.respond('GET', '/api/hitl/pending', { json: { items: [entry], total: 1 } });
             mockApi.respond('GET', '/api/hitl/logs', { json: { items: [review], total: 1 } });
             mockApi.respond('GET', '/api/hitl/logs/history-1', { json: review });
-            const main = await visit(page, 'hitl');
+            const main = await visit(page, 'security?tab=hitl');
             await expect(main.getByText('Original message', { exact: true })).toBeVisible();
             await expect(main.getByText(t('hitl.review.noLimit'), { exact: true })).toBeVisible();
             await expect(button(main, t('hitl.reject'))).toBeDisabled();
@@ -347,7 +347,7 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
             test('cancelling the clear dialog keeps the record and makes no write', async ({ page, mockApi }, testInfo) => {
                 const items = [{ id: 'entry-1', toolName: 'Sample', status: 'decided', decision: 'reject' }];
                 mockApi.respond('GET', '/api/hitl/logs', { json: { items, total: 1 } });
-                const main = await visit(page, 'hitl');
+                const main = await visit(page, 'security?tab=hitl');
                 await main.getByRole('tab').filter({ hasText: t('hitl.tabLogs') }).click();
                 const row = main.getByRole('row').filter({ hasText: 'Sample' });
                 await expect(row).toBeVisible();
@@ -364,10 +364,9 @@ for (const lang of ['zh-CN', 'en-US', 'ru-RU', 'ar-SA']) {
         test('approval policy and global list render read-only settings in the interface language', async ({ page, mockApi }) => {
             const config = { defaultMode: 'approval', defaultReviewer: 'human', defaultTimeoutSeconds: 120 };
             mockApi.respond('GET', '/api/hitl/default-config', { json: config });
-            mockApi.respond('GET', '/api/hitl/default-reviewer', { json: config });
             mockApi.respond('GET', '/api/hitl/audit-strategy', { json: {} });
             mockApi.respond('GET', '/api/hitl/tool-whitelist', { json: { ...config, toolWhitelist: [] } });
-            const main = await visit(page, 'hitl');
+            const main = await visit(page, 'security?tab=hitl');
             await main.getByRole('tab').filter({ hasText: t('hitl.tabWhitelist') }).click();
             await expect(main.getByText(t('hitl.review.count', { count: 0 }), { exact: false })).toBeVisible();
             await expectLocalUI(main, lang);

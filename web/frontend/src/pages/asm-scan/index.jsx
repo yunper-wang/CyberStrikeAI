@@ -26,7 +26,7 @@ export default function ASMScanPage() {
     const canReadRoles = hasPermission('roles:read');
 
     const [searchParams, setSearchParams] = useSearchParams();
-    const activeTab = searchParams.get('tab') || 'tasks';
+    const activeTab = searchParams.get('section') || 'tasks';
     const activeTaskId = searchParams.get('task') || '';
 
     const [filters, setFilters] = useState(() => ({
@@ -138,13 +138,13 @@ export default function ASMScanPage() {
 
     const setTab = useCallback(tab => {
         const next = new URLSearchParams(searchParams);
-        next.set('tab', tab);
+        next.set('section', tab);
         setSearchParams(next, { replace: true });
     }, [searchParams, setSearchParams]);
 
     const openAddResource = useCallback(() => {
         const next = new URLSearchParams(searchParams);
-        next.set('tab', 'resources');
+        next.set('section', 'resources');
         next.delete('add_resource');
         setSearchParams(next, { replace: true });
         setResourceCreateSignal(n => n + 1);
@@ -204,7 +204,7 @@ export default function ASMScanPage() {
                 id: 'continuations',
                 label: t('asmScan.page.metricContinuations', null, 'Agent 续跑'),
                 value: autoContCount,
-                detail: t('asmScan.page.metricContinuationsHint', null, 'Pi Runtime 自动唤醒策略'),
+                detail: t('asmScan.page.metricContinuationsHint', null, 'Agent Runtime 自动唤醒策略'),
                 pressed: activeTab === 'continuations',
                 onClick: () => setTab('continuations')
             }

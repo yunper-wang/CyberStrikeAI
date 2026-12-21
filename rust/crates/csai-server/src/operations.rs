@@ -42,6 +42,8 @@ pub struct AuditFilter {
     pub q: String,
     pub since: String,
     pub until: String,
+    pub resource_type: String,
+    pub resource_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +163,8 @@ impl Database {
               AND (? = '' OR message LIKE ? OR COALESCE(detail_json, '') LIKE ?)
               AND (? = '' OR created_at >= ?)
               AND (? = '' OR created_at <= ?)
+              AND (? = '' OR resource_type = ?)
+              AND (? = '' OR resource_id = ?)
             ORDER BY created_at DESC, rowid DESC
             LIMIT ? OFFSET ?
             "#,
@@ -182,6 +186,10 @@ impl Database {
         .bind(&filter.since)
         .bind(&filter.until)
         .bind(&filter.until)
+        .bind(&filter.resource_type)
+        .bind(&filter.resource_type)
+        .bind(&filter.resource_id)
+        .bind(&filter.resource_id)
         .bind(limit)
         .bind(offset)
         .fetch_all(self.pool())
@@ -197,6 +205,8 @@ impl Database {
               AND (? = '' OR message LIKE ? OR COALESCE(detail_json, '') LIKE ?)
               AND (? = '' OR created_at >= ?)
               AND (? = '' OR created_at <= ?)
+              AND (? = '' OR resource_type = ?)
+              AND (? = '' OR resource_id = ?)
             "#,
         )
         .bind(&filter.actor)
@@ -216,12 +226,13 @@ impl Database {
         .bind(&filter.since)
         .bind(&filter.until)
         .bind(&filter.until)
+        .bind(&filter.resource_type)
+        .bind(&filter.resource_type)
+        .bind(&filter.resource_id)
+        .bind(&filter.resource_id)
         .fetch_one(self.pool())
         .await?;
-        Ok((
-            rows.into_iter().map(audit_from_row).collect(),
-            total,
-        ))
+        Ok((rows.into_iter().map(audit_from_row).collect(), total))
     }
 
     pub async fn get_audit_log(&self, id: &str) -> Result<Option<AuditLog>, DatabaseError> {
@@ -237,7 +248,9 @@ impl Database {
         let mut failed = filter.clone();
         failed.result = "failure".into();
         let (_, failures) = self.list_audit_logs(&failed, 1, 0).await?;
-        let since = (Utc::now() - Duration::days(7)).format("%Y-%m-%d %H:%M:%S").to_string();
+        let since = (Utc::now() - Duration::days(7))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
         let mut recent = filter.clone();
         recent.since = recent.since.max(since);
         let (_, recent_7d) = self.list_audit_logs(&recent, 1, 0).await?;
@@ -247,7 +260,8 @@ impl Database {
             "recent_7d": recent_7d,
             "has_filters": !filter.category.is_empty() || !filter.action.is_empty()
                 || !filter.result.is_empty() || !filter.q.is_empty()
-                || !filter.since.is_empty() || !filter.until.is_empty(),
+                || !filter.since.is_empty() || !filter.until.is_empty()
+                || !filter.resource_type.is_empty() || !filter.resource_id.is_empty(),
         }))
     }
 
@@ -312,10 +326,7 @@ impl Database {
         .bind(format!("%{tool}%"))
         .fetch_one(self.pool())
         .await?;
-        Ok((
-            rows.into_iter().map(execution_from_row).collect(),
-            total,
-        ))
+        Ok((rows.into_iter().map(execution_from_row).collect(), total))
     }
 
     pub async fn tool_stats(
@@ -416,7 +427,10 @@ impl Database {
         );
         let summary = self
             .usage_summary_query(
-                &format!("SELECT {} FROM model_token_usage u {base_where}", usage_columns()),
+                &format!(
+                    "SELECT {} FROM model_token_usage u {base_where}",
+                    usage_columns()
+                ),
                 scope,
                 user_id,
                 conversation_id,
@@ -736,11 +750,21 @@ fn audit_from_row(row: sqlx::sqlite::SqliteRow) -> AuditLog {
         action: row.get("action"),
         result: row.get("result"),
         actor: row.get("actor"),
-        session_hint: row.get::<Option<String>, _>("session_hint").unwrap_or_default(),
-        client_ip: row.get::<Option<String>, _>("client_ip").unwrap_or_default(),
-        user_agent: row.get::<Option<String>, _>("user_agent").unwrap_or_default(),
-        resource_type: row.get::<Option<String>, _>("resource_type").unwrap_or_default(),
-        resource_id: row.get::<Option<String>, _>("resource_id").unwrap_or_default(),
+        session_hint: row
+            .get::<Option<String>, _>("session_hint")
+            .unwrap_or_default(),
+        client_ip: row
+            .get::<Option<String>, _>("client_ip")
+            .unwrap_or_default(),
+        user_agent: row
+            .get::<Option<String>, _>("user_agent")
+            .unwrap_or_default(),
+        resource_type: row
+            .get::<Option<String>, _>("resource_type")
+            .unwrap_or_default(),
+        resource_id: row
+            .get::<Option<String>, _>("resource_id")
+            .unwrap_or_default(),
         message: row.get("message"),
         detail,
     }

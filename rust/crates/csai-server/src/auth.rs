@@ -176,7 +176,8 @@ impl AuthService {
         if password.len() < 8 {
             return Err(AuthError::WeakPassword);
         }
-        let hash = bcrypt::hash(password, 12).map_err(|error| AuthError::Hash(error.to_string()))?;
+        let hash =
+            bcrypt::hash(password, 12).map_err(|error| AuthError::Hash(error.to_string()))?;
         let created = self
             .db
             .bootstrap_admin("admin", &hash, ALL_PERMISSIONS)
@@ -195,13 +196,9 @@ impl AuthService {
         if password.len() < 8 {
             return Err(AuthError::WeakPassword);
         }
-        let hash = bcrypt::hash(password, 12)
-            .map_err(|error| AuthError::Hash(error.to_string()))?;
-        if !self
-            .db
-            .update_builtin_admin_password_hash(&hash)
-            .await?
-        {
+        let hash =
+            bcrypt::hash(password, 12).map_err(|error| AuthError::Hash(error.to_string()))?;
+        if !self.db.update_builtin_admin_password_hash(&hash).await? {
             self.db
                 .bootstrap_admin("admin", &hash, ALL_PERMISSIONS)
                 .await?;
@@ -259,11 +256,7 @@ impl AuthService {
             }
             return None;
         }
-        let row = self
-            .db
-            .find_user_for_auth_by_id(&user_id)
-            .await
-            .ok()??;
+        let row = self.db.find_user_for_auth_by_id(&user_id).await.ok()??;
         if !row.enabled {
             let _ = self.db.delete_auth_session(&digest).await;
             return None;
@@ -326,7 +319,11 @@ impl AuthService {
     }
 }
 
-fn session_from_user(token: String, row: crate::db::UserAuthRow, expires_unix: u64) -> Session {
+pub(crate) fn session_from_user(
+    token: String,
+    row: crate::db::UserAuthRow,
+    expires_unix: u64,
+) -> Session {
     let expires_at = DateTime::<Utc>::from_timestamp(expires_unix as i64, 0)
         .unwrap_or_else(Utc::now)
         .to_rfc3339();
@@ -419,10 +416,7 @@ mod tests {
                 .is_some()
         );
 
-        let session = auth
-            .login("admin", "admin-test-pass")
-            .await
-            .unwrap();
+        let session = auth.login("admin", "admin-test-pass").await.unwrap();
         let stored: String = sqlx::query_scalar("SELECT token_hash FROM rbac_sessions")
             .fetch_one(database.pool())
             .await
@@ -443,11 +437,7 @@ mod tests {
             .await
             .unwrap();
         after_logout
-            .change_password(
-                &second,
-                "admin-test-pass",
-                "changed-test-pass",
-            )
+            .change_password(&second, "admin-test-pass", "changed-test-pass")
             .await
             .unwrap();
         let after_change = AuthService::new(database, 24, "test");

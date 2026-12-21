@@ -5,7 +5,7 @@ use agent_core::{ContentPart, Message, Role, StopReason, Usage};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -61,9 +61,7 @@ impl AnthropicProvider {
 
     pub fn from_env() -> Result<Self, ProviderError> {
         let api_key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
-            ProviderError::Protocol(
-                "ANTHROPIC_API_KEY environment variable is not set".into(),
-            )
+            ProviderError::Protocol("ANTHROPIC_API_KEY environment variable is not set".into())
         })?;
         let base_url = std::env::var("ANTHROPIC_BASE_URL")
             .ok()
@@ -120,7 +118,7 @@ impl ModelProvider for AnthropicProvider {
             return Err(ProviderError::http_status(
                 "Anthropic",
                 status.as_u16(),
-                truncate_text(&text, MAX_ERROR_CHARS)
+                truncate_text(&text, MAX_ERROR_CHARS),
             ));
         }
 
@@ -217,7 +215,10 @@ impl StreamState {
                 truncate_text(payload, 300)
             ))
         })?;
-        let event_type = event.get("type").and_then(Value::as_str).unwrap_or_default();
+        let event_type = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let mut events = Vec::new();
 
         match event_type {
@@ -299,8 +300,7 @@ impl StreamState {
                             }
                         }
                         Some("signature_delta") => {
-                            if let Some(signature) =
-                                delta.get("signature").and_then(Value::as_str)
+                            if let Some(signature) = delta.get("signature").and_then(Value::as_str)
                             {
                                 events.push(ModelStreamEvent::ThinkingSignatureDelta(
                                     signature.to_string(),
@@ -326,9 +326,7 @@ impl StreamState {
                 if let Some(usage) = event.get("usage") {
                     events.push(ModelStreamEvent::Usage(parse_usage(usage)));
                 }
-                if let Some(reason) =
-                    event.pointer("/delta/stop_reason").and_then(Value::as_str)
-                {
+                if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     self.finished = true;
                     events.push(ModelStreamEvent::Finished {
                         stop_reason: map_stop_reason(reason),
@@ -602,8 +600,7 @@ fn same_origin_redirects() -> Policy {
         if let Some(previous) = attempt.previous().last() {
             let same_origin = previous.scheme() == attempt.url().scheme()
                 && previous.host_str() == attempt.url().host_str()
-                && previous.port_or_known_default()
-                    == attempt.url().port_or_known_default();
+                && previous.port_or_known_default() == attempt.url().port_or_known_default();
             if !same_origin {
                 return attempt.error("cross-origin redirect blocked");
             }

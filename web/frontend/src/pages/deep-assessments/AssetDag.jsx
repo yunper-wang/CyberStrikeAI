@@ -1,8 +1,8 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { Button } from '@douyinfe/semi-ui';
 import { useT } from '../../lib/i18n';
-import DagCanvas from '../graph/DagCanvas';
-import { makeLineage } from '../graph/lineage';
+import DagCanvas from '../../components/graph/DagCanvas';
+import { makeLineage } from '../../components/graph/lineage';
 
 const serviceTitle = a => [a.host || a.domain || a.ip || a.id, a.port].filter(Boolean).join(':');
 

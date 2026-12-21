@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use agent_core::{ModelSpec, RunRequest, StopReason};
 use agent_host::{Host, serve_http, serve_http_with_token, serve_jsonl};
-use agent_provider::testing::ScriptedProvider;
 use agent_provider::ModelStreamEvent;
+use agent_provider::testing::ScriptedProvider;
 use agent_runtime::AgentRuntime;
 use agent_session::InMemorySessionStore;
 use agent_tools::ToolRegistry;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -43,11 +43,7 @@ async fn stdio_jsonl_accepts_run_and_emits_event_records() {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (client_read, mut client_write) = tokio::io::split(client);
     let (server_read, server_write) = tokio::io::split(server);
-    let serve = tokio::spawn(serve_jsonl(
-        host,
-        BufReader::new(server_read),
-        server_write,
-    ));
+    let serve = tokio::spawn(serve_jsonl(host, BufReader::new(server_read), server_write));
 
     let mut input = serde_json::to_vec(&json!({
         "type": "run",

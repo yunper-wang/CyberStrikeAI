@@ -514,7 +514,10 @@ impl JsonlMissionStore {
         })
     }
 
-    async fn append_checkpoint(&self, checkpoint: &MissionCheckpoint) -> Result<(), MissionStoreError> {
+    async fn append_checkpoint(
+        &self,
+        checkpoint: &MissionCheckpoint,
+    ) -> Result<(), MissionStoreError> {
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|error| {
                 MissionStoreError::Backend(format!(
@@ -637,8 +640,8 @@ impl Mission {
         };
 
         if checkpoint.status != MissionStatus::Running {
-            let evidence_ids = mission_evidence_ids(evidence_store.as_ref(), &self.spec.mission_id)
-                .await?;
+            let evidence_ids =
+                mission_evidence_ids(evidence_store.as_ref(), &self.spec.mission_id).await?;
             return Ok(build_result(&checkpoint, evidence_ids));
         }
 
@@ -646,7 +649,8 @@ impl Mission {
             let attempt = checkpoint.iterations.len() as u32 + 1;
             if checkpoint.pending_worker.is_none() {
                 let previous = checkpoint.iterations.last();
-                let evidence = mission_evidence(evidence_store.as_ref(), &self.spec.mission_id).await?;
+                let evidence =
+                    mission_evidence(evidence_store.as_ref(), &self.spec.mission_id).await?;
                 let prompt = render_worker_prompt(&self.spec, previous, &evidence);
                 let run_id = format!("{}:worker:{}", self.spec.mission_id, attempt);
                 let outcome = self.run_worker(runtime, attempt, &run_id, prompt).await?;

@@ -23,7 +23,7 @@ flowchart LR
 
 ## 默认 Rust 服务
 
-服务入口位于 `rust/crates/csai-server/src/main.rs`，路由与共享状态在 `server.rs`，SQLite schema 和兼容初始化在 `db.rs` 与 `assets/application.sql`。主要组成：
+服务入口位于 `rust/crates/csai-server/src/main.rs`，路由装配与共享状态在 `server.rs`，SQLite schema 和兼容初始化在 `db.rs` 与 `assets/application.sql`。`server.rs`、`compat.rs`、`asm.rs` 已按领域拆分为子模块，运行态状态（深测 worker、C2 watchdog/连接表、ASM 续跑任务、Plugin 租约、机器人登录态、系统更新作业）统一由 `AppState` 持有。主要组成：
 
 - `agent-core`：消息、模型配置、工具定义、Run 请求/事件与错误。
 - `agent-provider`：统一流式事件，以及 DeepSeek、OpenAI、Anthropic、Echo 和测试 Provider。
@@ -55,7 +55,9 @@ flowchart LR
 `csai-server` 使用模块化 Handler 承载现有产品接口：
 
 - `auth.rs` / `rbac.rs`：登录、持久化会话、角色权限与资源隔离。
-- `server.rs`：对话、消息、Agent、Runtime、配置、静态前端与主要兼容路由。
+- `server.rs` / `server/*`：路由装配、认证与 RBAC、对话与 Runtime 路由、配置、项目资产、漏洞、批量任务、知识库与 HITL 等分组 Handler。
+- `compat.rs` / `compat/*`：Agent 任务、探针、计划与监控、项目凭据、存储终端与漏洞导出。
+- `asm.rs` / `asm/*`：ASM 资源、任务、结果同步、截图、资产与漏洞导入及自动续跑。
 - `c2.rs`：监听器、会话、任务、Profile、payload、HTTP/HTTPS Beacon 与多传输协议。
 - `webshell.rs`：连接管理、执行历史、命令与文件操作。
 - `robot.rs` / `robot_background.rs`：机器人绑定、回调验签、长连接与漏洞告警队列。
@@ -85,7 +87,8 @@ flowchart LR
 
 ## 维护热点
 
-- `rust/crates/csai-server/src/server.rs`：路由、认证与业务 Handler 组装。
+- `rust/crates/csai-server/src/server.rs` 与 `server/*`：路由、认证、共享状态与业务 Handler 分组。
+- `rust/crates/csai-server/src/{compat,asm}.rs` 与对应子目录：兼容接口与 ASM 领域实现。
 - `rust/crates/csai-server/src/db.rs`：SQLite schema 与旧数据兼容。
 - `rust/crates/agent-runtime/src/runtime.rs`：Agent 状态机、工具循环、审批与事件。
 - `rust/crates/csai-server/src/{c2,robot,plugin}.rs`：外部协议、权限和持久化边界。

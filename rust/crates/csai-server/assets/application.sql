@@ -1,6 +1,6 @@
 -- Latest SQLite structure. Update these definitions when adding tables or columns.
 
-CREATE TABLE assets (
+CREATE TABLE IF NOT EXISTS assets (
     id TEXT PRIMARY KEY,
     dedup_key TEXT NOT NULL UNIQUE,
     project_id TEXT,
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS asset_suppressions (
     PRIMARY KEY (scope_project_id, dedup_key)
 );
 
-CREATE TABLE attack_chain_edges (
+CREATE TABLE IF NOT EXISTS attack_chain_edges (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     source_node_id TEXT NOT NULL,
@@ -60,7 +60,7 @@ CREATE TABLE attack_chain_edges (
     FOREIGN KEY (target_node_id) REFERENCES attack_chain_nodes(id) ON DELETE CASCADE
 );
 
-CREATE TABLE attack_chain_nodes (
+CREATE TABLE IF NOT EXISTS attack_chain_nodes (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     node_type TEXT NOT NULL,
@@ -73,7 +73,7 @@ CREATE TABLE attack_chain_nodes (
     FOREIGN KEY (tool_execution_id) REFERENCES tool_executions(id) ON DELETE SET NULL
 );
 
-CREATE TABLE audit_logs (
+CREATE TABLE IF NOT EXISTS audit_logs (
     id TEXT PRIMARY KEY,
     created_at DATETIME NOT NULL,
     level TEXT NOT NULL DEFAULT 'info',
@@ -90,7 +90,7 @@ CREATE TABLE audit_logs (
     detail_json TEXT
 );
 
-CREATE TABLE batch_task_queues (
+CREATE TABLE IF NOT EXISTS batch_task_queues (
     id TEXT PRIMARY KEY,
     title TEXT,
     role TEXT,
@@ -114,7 +114,7 @@ CREATE TABLE batch_task_queues (
     collection_id TEXT
 );
 
-CREATE TABLE batch_tasks (
+CREATE TABLE IF NOT EXISTS batch_tasks (
     id TEXT PRIMARY KEY,
     queue_id TEXT NOT NULL,
     message TEXT NOT NULL,
@@ -127,7 +127,7 @@ CREATE TABLE batch_tasks (
     FOREIGN KEY (queue_id) REFERENCES batch_task_queues(id) ON DELETE CASCADE
 );
 
-CREATE TABLE c2_events (
+CREATE TABLE IF NOT EXISTS c2_events (
     id TEXT PRIMARY KEY,
     level TEXT NOT NULL DEFAULT 'info',
     category TEXT NOT NULL,
@@ -138,7 +138,7 @@ CREATE TABLE c2_events (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE c2_files (
+CREATE TABLE IF NOT EXISTS c2_files (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     task_id TEXT,
@@ -151,14 +151,14 @@ CREATE TABLE c2_files (
     FOREIGN KEY (session_id) REFERENCES c2_sessions(id) ON DELETE CASCADE
 );
 
-CREATE TABLE c2_http_session_auth (
+CREATE TABLE IF NOT EXISTS c2_http_session_auth (
     implant_uuid TEXT PRIMARY KEY,
     listener_id TEXT NOT NULL,
     token_hash TEXT NOT NULL,
     FOREIGN KEY (listener_id) REFERENCES c2_listeners(id) ON DELETE CASCADE
 );
 
-CREATE TABLE c2_listeners (
+CREATE TABLE IF NOT EXISTS c2_listeners (
     id TEXT PRIMARY KEY,
     project_id TEXT,
     name TEXT NOT NULL,
@@ -177,7 +177,7 @@ CREATE TABLE c2_listeners (
     last_error TEXT
 );
 
-CREATE TABLE c2_payload_artifacts (
+CREATE TABLE IF NOT EXISTS c2_payload_artifacts (
     filename TEXT PRIMARY KEY,
     payload_id TEXT NOT NULL,
     listener_id TEXT NOT NULL,
@@ -185,7 +185,7 @@ CREATE TABLE c2_payload_artifacts (
     created_at DATETIME NOT NULL
 );
 
-CREATE TABLE c2_profiles (
+CREATE TABLE IF NOT EXISTS c2_profiles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     user_agent TEXT,
@@ -198,7 +198,7 @@ CREATE TABLE c2_profiles (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE c2_sessions (
+CREATE TABLE IF NOT EXISTS c2_sessions (
     id TEXT PRIMARY KEY,
     listener_id TEXT NOT NULL,
     implant_uuid TEXT NOT NULL UNIQUE,
@@ -222,7 +222,7 @@ CREATE TABLE c2_sessions (
     FOREIGN KEY (listener_id) REFERENCES c2_listeners(id) ON DELETE CASCADE
 );
 
-CREATE TABLE c2_tasks (
+CREATE TABLE IF NOT EXISTS c2_tasks (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     task_type TEXT NOT NULL,
@@ -242,7 +242,7 @@ CREATE TABLE c2_tasks (
     FOREIGN KEY (session_id) REFERENCES c2_sessions(id) ON DELETE CASCADE
 );
 
-CREATE TABLE chat_upload_artifacts (
+CREATE TABLE IF NOT EXISTS chat_upload_artifacts (
     relative_path TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     owner_user_id TEXT NOT NULL,
@@ -250,7 +250,7 @@ CREATE TABLE chat_upload_artifacts (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
-CREATE TABLE conversations (
+CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     created_at DATETIME NOT NULL,
@@ -259,14 +259,14 @@ CREATE TABLE conversations (
     agent_mode TEXT NOT NULL DEFAULT 'eino_single',
     last_react_input TEXT,
     last_react_output TEXT,
-    pi_session_revision INTEGER NOT NULL DEFAULT 0,
+    agent_session_revision INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER DEFAULT 0,
     webshell_connection_id TEXT,
     project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
     owner_user_id TEXT
 );
 
-CREATE TABLE hitl_conversation_configs (
+CREATE TABLE IF NOT EXISTS hitl_conversation_configs (
     conversation_id TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL DEFAULT 0,
     mode TEXT NOT NULL DEFAULT 'off',
@@ -276,7 +276,7 @@ CREATE TABLE hitl_conversation_configs (
     reviewer TEXT NOT NULL DEFAULT 'human'
 );
 
-CREATE TABLE hitl_interrupts (
+CREATE TABLE IF NOT EXISTS hitl_interrupts (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     message_id TEXT,
@@ -293,7 +293,7 @@ CREATE TABLE hitl_interrupts (
     decided_by TEXT NOT NULL DEFAULT 'human'
 );
 
-CREATE TABLE knowledge_retrieval_logs (
+CREATE TABLE IF NOT EXISTS knowledge_retrieval_logs (
     id TEXT PRIMARY KEY,
     conversation_id TEXT,
     message_id TEXT,
@@ -305,7 +305,7 @@ CREATE TABLE knowledge_retrieval_logs (
     FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE SET NULL
 );
 
-CREATE TABLE messages (
+CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     role TEXT NOT NULL,
@@ -318,7 +318,7 @@ CREATE TABLE messages (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
-CREATE TABLE model_token_usage (
+CREATE TABLE IF NOT EXISTS model_token_usage (
     id TEXT PRIMARY KEY,
     process_detail_id TEXT NOT NULL UNIQUE,
     message_id TEXT NOT NULL,
@@ -343,14 +343,14 @@ CREATE TABLE model_token_usage (
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
 );
 
-CREATE TABLE notification_reads_by_user (
+CREATE TABLE IF NOT EXISTS notification_reads_by_user (
     user_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
     read_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY(user_id, event_id)
 );
 
-CREATE TABLE process_details (
+CREATE TABLE IF NOT EXISTS process_details (
     id TEXT PRIMARY KEY,
     message_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
@@ -362,7 +362,7 @@ CREATE TABLE process_details (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
-CREATE TABLE project_fact_edges (
+CREATE TABLE IF NOT EXISTS project_fact_edges (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
     source_fact_key TEXT NOT NULL,
@@ -376,7 +376,7 @@ CREATE TABLE project_fact_edges (
     UNIQUE(project_id, source_fact_key, target_fact_key, edge_type)
 );
 
-CREATE TABLE project_facts (
+CREATE TABLE IF NOT EXISTS project_facts (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
     fact_key TEXT NOT NULL,
@@ -395,7 +395,7 @@ CREATE TABLE project_facts (
     UNIQUE(project_id, fact_key)
 );
 
-CREATE TABLE projects (
+CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT,
@@ -408,7 +408,7 @@ CREATE TABLE projects (
     owner_user_id TEXT
 );
 
-CREATE TABLE project_lessons (
+CREATE TABLE IF NOT EXISTS project_lessons (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK(kind IN ('positive','negative','caution')),
@@ -424,7 +424,7 @@ CREATE TABLE project_lessons (
     UNIQUE(project_id, dedupe_key)
 );
 
-CREATE TABLE project_lesson_evidence (
+CREATE TABLE IF NOT EXISTS project_lesson_evidence (
     lesson_id TEXT NOT NULL REFERENCES project_lessons(id) ON DELETE CASCADE,
     source_kind TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -433,9 +433,9 @@ CREATE TABLE project_lesson_evidence (
     withdrawn_at DATETIME,
     PRIMARY KEY(lesson_id, source_kind, source_id)
 );
-CREATE INDEX idx_project_lesson_evidence_finding ON project_lesson_evidence(vulnerability_id, withdrawn_at);
+CREATE INDEX IF NOT EXISTS idx_project_lesson_evidence_finding ON project_lesson_evidence(vulnerability_id, withdrawn_at);
 
-CREATE TABLE project_lesson_usage (
+CREATE TABLE IF NOT EXISTS project_lesson_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     lesson_id TEXT NOT NULL REFERENCES project_lessons(id) ON DELETE CASCADE,
@@ -443,15 +443,15 @@ CREATE TABLE project_lesson_usage (
     conversation_id TEXT,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX idx_project_lesson_usage_project ON project_lesson_usage(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_project_lesson_usage_project ON project_lesson_usage(project_id, created_at);
 
-CREATE TABLE rbac_permissions (
+CREATE TABLE IF NOT EXISTS rbac_permissions (
     key TEXT PRIMARY KEY,
     description TEXT NOT NULL DEFAULT '',
     created_at DATETIME NOT NULL
 );
 
-CREATE TABLE rbac_resource_assignments (
+CREATE TABLE IF NOT EXISTS rbac_resource_assignments (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     resource_type TEXT NOT NULL,
@@ -461,7 +461,7 @@ CREATE TABLE rbac_resource_assignments (
     UNIQUE(user_id, resource_type, resource_id)
 );
 
-CREATE TABLE rbac_role_permissions (
+CREATE TABLE IF NOT EXISTS rbac_role_permissions (
     role_id TEXT NOT NULL,
     permission_key TEXT NOT NULL,
     created_at DATETIME NOT NULL,
@@ -470,7 +470,7 @@ CREATE TABLE rbac_role_permissions (
     FOREIGN KEY (permission_key) REFERENCES rbac_permissions(key) ON DELETE CASCADE
 );
 
-CREATE TABLE rbac_roles (
+CREATE TABLE IF NOT EXISTS rbac_roles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     description TEXT NOT NULL DEFAULT '',
@@ -480,7 +480,7 @@ CREATE TABLE rbac_roles (
     updated_at DATETIME NOT NULL
 );
 
-CREATE TABLE rbac_user_roles (
+CREATE TABLE IF NOT EXISTS rbac_user_roles (
     user_id TEXT NOT NULL,
     role_id TEXT NOT NULL,
     created_at DATETIME NOT NULL,
@@ -489,7 +489,7 @@ CREATE TABLE rbac_user_roles (
     FOREIGN KEY (role_id) REFERENCES rbac_roles(id) ON DELETE CASCADE
 );
 
-CREATE TABLE rbac_users (
+CREATE TABLE IF NOT EXISTS rbac_users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL DEFAULT '',
@@ -500,7 +500,7 @@ CREATE TABLE rbac_users (
     updated_at DATETIME NOT NULL
 );
 
-CREATE TABLE rbac_sessions (
+CREATE TABLE IF NOT EXISTS rbac_sessions (
     token_hash TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     expires_unix INTEGER NOT NULL,
@@ -508,10 +508,10 @@ CREATE TABLE rbac_sessions (
     FOREIGN KEY (user_id) REFERENCES rbac_users(id) ON DELETE CASCADE
 );
 
-CREATE INDEX idx_rbac_sessions_user ON rbac_sessions(user_id);
-CREATE INDEX idx_rbac_sessions_expires ON rbac_sessions(expires_unix);
+CREATE INDEX IF NOT EXISTS idx_rbac_sessions_user ON rbac_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_rbac_sessions_expires ON rbac_sessions(expires_unix);
 
-CREATE TABLE robot_binding_codes (
+CREATE TABLE IF NOT EXISTS robot_binding_codes (
     code_hash TEXT PRIMARY KEY,
     alerts_only INTEGER NOT NULL DEFAULT 0,
     rbac_user_id TEXT NOT NULL,
@@ -521,7 +521,7 @@ CREATE TABLE robot_binding_codes (
     FOREIGN KEY (rbac_user_id) REFERENCES rbac_users(id) ON DELETE CASCADE
 );
 
-CREATE TABLE robot_user_bindings (
+CREATE TABLE IF NOT EXISTS robot_user_bindings (
     id TEXT PRIMARY KEY,
     alerts_only INTEGER NOT NULL DEFAULT 0,
     platform TEXT NOT NULL,
@@ -534,7 +534,7 @@ CREATE TABLE robot_user_bindings (
     UNIQUE(platform, external_user_id)
 );
 
-CREATE TABLE robot_user_sessions (
+CREATE TABLE IF NOT EXISTS robot_user_sessions (
     session_key TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     role_name TEXT NOT NULL DEFAULT '默认',
@@ -543,7 +543,7 @@ CREATE TABLE robot_user_sessions (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
-CREATE TABLE skill_stats (
+CREATE TABLE IF NOT EXISTS skill_stats (
     skill_name TEXT PRIMARY KEY,
     total_calls INTEGER NOT NULL DEFAULT 0,
     success_calls INTEGER NOT NULL DEFAULT 0,
@@ -552,7 +552,7 @@ CREATE TABLE skill_stats (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE tool_executions (
+CREATE TABLE IF NOT EXISTS tool_executions (
     id TEXT PRIMARY KEY,
     tool_name TEXT NOT NULL,
     arguments TEXT NOT NULL,
@@ -571,7 +571,7 @@ CREATE TABLE tool_executions (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE tool_stats (
+CREATE TABLE IF NOT EXISTS tool_stats (
     tool_name TEXT PRIMARY KEY,
     total_calls INTEGER NOT NULL DEFAULT 0,
     success_calls INTEGER NOT NULL DEFAULT 0,
@@ -580,7 +580,7 @@ CREATE TABLE tool_stats (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE vulnerabilities (
+CREATE TABLE IF NOT EXISTS vulnerabilities (
     id TEXT PRIMARY KEY,
     conversation_id TEXT,
     conversation_tag TEXT,
@@ -610,7 +610,7 @@ CREATE TABLE vulnerabilities (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL
 );
 
-CREATE TABLE vulnerability_alert_deliveries (
+CREATE TABLE IF NOT EXISTS vulnerability_alert_deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     vulnerability_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
@@ -627,7 +627,7 @@ CREATE TABLE vulnerability_alert_deliveries (
     FOREIGN KEY (user_id) REFERENCES rbac_users(id) ON DELETE CASCADE
 );
 
-CREATE TABLE vulnerability_alert_subscriptions (
+CREATE TABLE IF NOT EXISTS vulnerability_alert_subscriptions (
     user_id TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL DEFAULT 0,
     min_severity TEXT NOT NULL DEFAULT 'high',
@@ -636,7 +636,7 @@ CREATE TABLE vulnerability_alert_subscriptions (
     FOREIGN KEY (user_id) REFERENCES rbac_users(id) ON DELETE CASCADE
 );
 
-CREATE TABLE vulnerability_retests (
+CREATE TABLE IF NOT EXISTS vulnerability_retests (
     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
     source_conversation_id TEXT NOT NULL,
     vulnerability_id TEXT NOT NULL,
@@ -645,7 +645,7 @@ CREATE TABLE vulnerability_retests (
     snapshot_json TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE vulnerability_cases (
+CREATE TABLE IF NOT EXISTS vulnerability_cases (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL DEFAULT '',
     assessment_id TEXT NOT NULL DEFAULT '',
@@ -668,7 +668,7 @@ CREATE TABLE IF NOT EXISTS vulnerability_case_blocks (
     PRIMARY KEY (left_id, right_id)
 );
 
-CREATE TABLE vulnerability_case_events (
+CREATE TABLE IF NOT EXISTS vulnerability_case_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id TEXT NOT NULL,
     action TEXT NOT NULL,
@@ -678,7 +678,7 @@ CREATE TABLE vulnerability_case_events (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE vulnerability_retest_results (
+CREATE TABLE IF NOT EXISTS vulnerability_retest_results (
     id TEXT PRIMARY KEY,
     vulnerability_id TEXT NOT NULL REFERENCES vulnerabilities(id) ON DELETE CASCADE,
     conversation_id TEXT NOT NULL,
@@ -687,7 +687,7 @@ CREATE TABLE vulnerability_retest_results (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_vulnerability_case ON vulnerabilities(case_id);
+CREATE INDEX IF NOT EXISTS idx_vulnerability_case ON vulnerabilities(case_id);
 CREATE INDEX IF NOT EXISTS idx_vulnerabilities_fingerprint ON vulnerabilities(fingerprint);
 
 CREATE TABLE IF NOT EXISTS vulnerability_quality (
@@ -702,17 +702,27 @@ CREATE TABLE IF NOT EXISTS vulnerability_quality (
     blocked_by TEXT NOT NULL DEFAULT '',
     updated_at DATETIME NOT NULL
 );
-CREATE INDEX idx_vulnerability_case_events ON vulnerability_case_events(case_id);
-CREATE INDEX idx_vulnerability_retest_results ON vulnerability_retest_results(vulnerability_id, created_at);
+CREATE TABLE IF NOT EXISTS vulnerability_assets (
+    vulnerability_id TEXT NOT NULL REFERENCES vulnerabilities(id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL,
+    PRIMARY KEY (vulnerability_id, asset_id)
+);
+CREATE TABLE IF NOT EXISTS vulnerability_evidence_receipts (
+    vulnerability_id TEXT NOT NULL REFERENCES vulnerabilities(id) ON DELETE CASCADE,
+    receipt_id TEXT NOT NULL,
+    PRIMARY KEY (vulnerability_id, receipt_id)
+);
+CREATE INDEX IF NOT EXISTS idx_vulnerability_case_events ON vulnerability_case_events(case_id);
+CREATE INDEX IF NOT EXISTS idx_vulnerability_retest_results ON vulnerability_retest_results(vulnerability_id, created_at);
 
-CREATE TABLE webshell_connection_states (
+CREATE TABLE IF NOT EXISTS webshell_connection_states (
     connection_id TEXT PRIMARY KEY,
     state_json TEXT NOT NULL DEFAULT '{}',
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (connection_id) REFERENCES webshell_connections(id) ON DELETE CASCADE
 );
 
-CREATE TABLE webshell_connections (
+CREATE TABLE IF NOT EXISTS webshell_connections (
     id TEXT PRIMARY KEY,
     project_id TEXT,
     url TEXT NOT NULL,
@@ -727,7 +737,7 @@ CREATE TABLE webshell_connections (
     owner_user_id TEXT
 );
 
-CREATE TABLE workflow_definitions (
+CREATE TABLE IF NOT EXISTS workflow_definitions (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT,
@@ -738,7 +748,7 @@ CREATE TABLE workflow_definitions (
     updated_at DATETIME NOT NULL
 );
 
-CREATE TABLE workflow_node_runs (
+CREATE TABLE IF NOT EXISTS workflow_node_runs (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
     node_id TEXT NOT NULL,
@@ -752,7 +762,7 @@ CREATE TABLE workflow_node_runs (
     FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
 );
 
-CREATE TABLE workflow_package_imports (
+CREATE TABLE IF NOT EXISTS workflow_package_imports (
     id TEXT PRIMARY KEY,
     inspection_id TEXT NOT NULL,
     request_hash TEXT NOT NULL,
@@ -770,7 +780,7 @@ CREATE TABLE workflow_package_imports (
     FOREIGN KEY (inspection_id) REFERENCES workflow_package_inspections(id)
 );
 
-CREATE TABLE workflow_package_inspections (
+CREATE TABLE IF NOT EXISTS workflow_package_inspections (
     id TEXT PRIMARY KEY,
     package_hash TEXT NOT NULL,
     manifest_json TEXT NOT NULL,
@@ -791,7 +801,7 @@ CREATE TABLE workflow_package_inspections (
     consumed_at DATETIME
 );
 
-CREATE TABLE workflow_runs (
+CREATE TABLE IF NOT EXISTS workflow_runs (
     id TEXT PRIMARY KEY,
     workflow_id TEXT NOT NULL,
     workflow_version INTEGER NOT NULL DEFAULT 1,
@@ -810,202 +820,202 @@ CREATE TABLE workflow_runs (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL
 );
 
-CREATE INDEX idx_assets_domain ON assets(domain);
+CREATE INDEX IF NOT EXISTS idx_assets_domain ON assets(domain);
 
-CREATE INDEX idx_assets_ip ON assets(ip);
+CREATE INDEX IF NOT EXISTS idx_assets_ip ON assets(ip);
 
-CREATE INDEX idx_assets_last_scan ON assets(last_scan_at);
+CREATE INDEX IF NOT EXISTS idx_assets_last_scan ON assets(last_scan_at);
 
-CREATE INDEX idx_assets_last_seen ON assets(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_assets_last_seen ON assets(last_seen_at);
 
-CREATE INDEX idx_assets_owner ON assets(owner_user_id);
+CREATE INDEX IF NOT EXISTS idx_assets_owner ON assets(owner_user_id);
 
-CREATE INDEX idx_assets_project ON assets(project_id);
+CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id);
 
-CREATE INDEX idx_assets_risk_level ON assets(risk_level);
+CREATE INDEX IF NOT EXISTS idx_assets_risk_level ON assets(risk_level);
 
-CREATE INDEX idx_assets_risk_score ON assets(risk_score);
+CREATE INDEX IF NOT EXISTS idx_assets_risk_score ON assets(risk_score);
 
-CREATE INDEX idx_assets_status ON assets(status);
+CREATE INDEX IF NOT EXISTS idx_assets_status ON assets(status);
 
-CREATE INDEX idx_assets_vulnerability_count ON assets(vulnerability_count);
+CREATE INDEX IF NOT EXISTS idx_assets_vulnerability_count ON assets(vulnerability_count);
 
-CREATE INDEX idx_audit_logs_action ON audit_logs(action);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
 
-CREATE INDEX idx_audit_logs_category ON audit_logs(category);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_category ON audit_logs(category);
 
-CREATE INDEX idx_audit_logs_created_at ON audit_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
 
-CREATE INDEX idx_audit_logs_result ON audit_logs(result);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_result ON audit_logs(result);
 
-CREATE INDEX idx_batch_task_queues_created_at ON batch_task_queues(created_at);
+CREATE INDEX IF NOT EXISTS idx_batch_task_queues_created_at ON batch_task_queues(created_at);
 
-CREATE INDEX idx_batch_task_queues_title ON batch_task_queues(title);
+CREATE INDEX IF NOT EXISTS idx_batch_task_queues_title ON batch_task_queues(title);
 
-CREATE INDEX idx_batch_tasks_queue_id ON batch_tasks(queue_id);
+CREATE INDEX IF NOT EXISTS idx_batch_tasks_queue_id ON batch_tasks(queue_id);
 
-CREATE INDEX idx_c2_events_category ON c2_events(category);
+CREATE INDEX IF NOT EXISTS idx_c2_events_category ON c2_events(category);
 
-CREATE INDEX idx_c2_events_created_at ON c2_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_c2_events_created_at ON c2_events(created_at);
 
-CREATE INDEX idx_c2_events_session ON c2_events(session_id);
+CREATE INDEX IF NOT EXISTS idx_c2_events_session ON c2_events(session_id);
 
-CREATE INDEX idx_c2_files_session ON c2_files(session_id);
+CREATE INDEX IF NOT EXISTS idx_c2_files_session ON c2_files(session_id);
 
-CREATE INDEX idx_c2_listeners_created_at ON c2_listeners(created_at);
+CREATE INDEX IF NOT EXISTS idx_c2_listeners_created_at ON c2_listeners(created_at);
 
-CREATE INDEX idx_c2_listeners_project_id ON c2_listeners(project_id);
+CREATE INDEX IF NOT EXISTS idx_c2_listeners_project_id ON c2_listeners(project_id);
 
-CREATE INDEX idx_c2_listeners_status ON c2_listeners(status);
+CREATE INDEX IF NOT EXISTS idx_c2_listeners_status ON c2_listeners(status);
 
-CREATE INDEX idx_c2_payload_artifacts_listener ON c2_payload_artifacts(listener_id);
+CREATE INDEX IF NOT EXISTS idx_c2_payload_artifacts_listener ON c2_payload_artifacts(listener_id);
 
-CREATE INDEX idx_c2_sessions_last_check_in ON c2_sessions(last_check_in);
+CREATE INDEX IF NOT EXISTS idx_c2_sessions_last_check_in ON c2_sessions(last_check_in);
 
-CREATE INDEX idx_c2_sessions_listener ON c2_sessions(listener_id);
+CREATE INDEX IF NOT EXISTS idx_c2_sessions_listener ON c2_sessions(listener_id);
 
-CREATE INDEX idx_c2_sessions_status ON c2_sessions(status);
+CREATE INDEX IF NOT EXISTS idx_c2_sessions_status ON c2_sessions(status);
 
-CREATE INDEX idx_c2_tasks_conversation ON c2_tasks(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_c2_tasks_conversation ON c2_tasks(conversation_id);
 
-CREATE INDEX idx_c2_tasks_created_at ON c2_tasks(created_at);
+CREATE INDEX IF NOT EXISTS idx_c2_tasks_created_at ON c2_tasks(created_at);
 
-CREATE INDEX idx_c2_tasks_session ON c2_tasks(session_id);
+CREATE INDEX IF NOT EXISTS idx_c2_tasks_session ON c2_tasks(session_id);
 
-CREATE INDEX idx_c2_tasks_status ON c2_tasks(status);
+CREATE INDEX IF NOT EXISTS idx_c2_tasks_status ON c2_tasks(status);
 
-CREATE INDEX idx_chain_edges_conversation ON attack_chain_edges(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_chain_edges_conversation ON attack_chain_edges(conversation_id);
 
-CREATE INDEX idx_chain_edges_source ON attack_chain_edges(source_node_id);
+CREATE INDEX IF NOT EXISTS idx_chain_edges_source ON attack_chain_edges(source_node_id);
 
-CREATE INDEX idx_chain_edges_target ON attack_chain_edges(target_node_id);
+CREATE INDEX IF NOT EXISTS idx_chain_edges_target ON attack_chain_edges(target_node_id);
 
-CREATE INDEX idx_chain_nodes_conversation ON attack_chain_nodes(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_chain_nodes_conversation ON attack_chain_nodes(conversation_id);
 
-CREATE INDEX idx_chat_upload_artifacts_conversation ON chat_upload_artifacts(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_chat_upload_artifacts_conversation ON chat_upload_artifacts(conversation_id);
 
-CREATE INDEX idx_chat_upload_artifacts_owner ON chat_upload_artifacts(owner_user_id);
+CREATE INDEX IF NOT EXISTS idx_chat_upload_artifacts_owner ON chat_upload_artifacts(owner_user_id);
 
-CREATE INDEX idx_conversations_pinned ON conversations(pinned);
+CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned);
 
-CREATE INDEX idx_conversations_project_id ON conversations(project_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_project_id ON conversations(project_id);
 
-CREATE INDEX idx_conversations_updated_at ON conversations(updated_at);
+CREATE INDEX IF NOT EXISTS idx_conversations_updated_at ON conversations(updated_at);
 
-CREATE INDEX idx_knowledge_retrieval_logs_conversation ON knowledge_retrieval_logs(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_knowledge_retrieval_logs_conversation ON knowledge_retrieval_logs(conversation_id);
 
-CREATE INDEX idx_knowledge_retrieval_logs_created_at ON knowledge_retrieval_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_knowledge_retrieval_logs_created_at ON knowledge_retrieval_logs(created_at);
 
-CREATE INDEX idx_knowledge_retrieval_logs_message ON knowledge_retrieval_logs(message_id);
+CREATE INDEX IF NOT EXISTS idx_knowledge_retrieval_logs_message ON knowledge_retrieval_logs(message_id);
 
-CREATE INDEX idx_messages_conversation_id ON messages(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_id ON messages(conversation_id);
 
-CREATE INDEX idx_messages_conversation_created ON messages(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages(conversation_id, created_at);
 
-CREATE INDEX idx_model_token_usage_conversation ON model_token_usage(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_model_token_usage_conversation ON model_token_usage(conversation_id);
 
-CREATE INDEX idx_model_token_usage_created_at ON model_token_usage(created_at);
+CREATE INDEX IF NOT EXISTS idx_model_token_usage_created_at ON model_token_usage(created_at);
 
-CREATE INDEX idx_model_token_usage_model ON model_token_usage(model);
+CREATE INDEX IF NOT EXISTS idx_model_token_usage_model ON model_token_usage(model);
 
-CREATE INDEX idx_model_token_usage_project ON model_token_usage(project_id);
+CREATE INDEX IF NOT EXISTS idx_model_token_usage_project ON model_token_usage(project_id);
 
-CREATE INDEX idx_notification_reads_user_read_at ON notification_reads_by_user(user_id, read_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_reads_user_read_at ON notification_reads_by_user(user_id, read_at DESC);
 
-CREATE INDEX idx_process_details_conversation_id ON process_details(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_process_details_conversation_id ON process_details(conversation_id);
 
-CREATE INDEX idx_process_details_conversation_created ON process_details(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_process_details_conversation_created ON process_details(conversation_id, created_at);
 
-CREATE INDEX idx_process_details_message_id ON process_details(message_id);
+CREATE INDEX IF NOT EXISTS idx_process_details_message_id ON process_details(message_id);
 
-CREATE INDEX idx_process_details_message_created ON process_details(message_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_process_details_message_created ON process_details(message_id, created_at);
 
-CREATE INDEX idx_project_fact_edges_project ON project_fact_edges(project_id);
+CREATE INDEX IF NOT EXISTS idx_project_fact_edges_project ON project_fact_edges(project_id);
 
-CREATE INDEX idx_project_fact_edges_source ON project_fact_edges(project_id, source_fact_key);
+CREATE INDEX IF NOT EXISTS idx_project_fact_edges_source ON project_fact_edges(project_id, source_fact_key);
 
-CREATE INDEX idx_project_fact_edges_target ON project_fact_edges(project_id, target_fact_key);
+CREATE INDEX IF NOT EXISTS idx_project_fact_edges_target ON project_fact_edges(project_id, target_fact_key);
 
-CREATE INDEX idx_project_facts_confidence ON project_facts(confidence);
+CREATE INDEX IF NOT EXISTS idx_project_facts_confidence ON project_facts(confidence);
 
-CREATE INDEX idx_project_facts_project_id ON project_facts(project_id);
+CREATE INDEX IF NOT EXISTS idx_project_facts_project_id ON project_facts(project_id);
 
-CREATE INDEX idx_project_facts_related_vuln ON project_facts(related_vulnerability_id);
+CREATE INDEX IF NOT EXISTS idx_project_facts_related_vuln ON project_facts(related_vulnerability_id);
 
-CREATE INDEX idx_projects_status ON projects(status);
+CREATE INDEX IF NOT EXISTS idx_projects_status ON projects(status);
 
-CREATE INDEX idx_projects_updated_at ON projects(updated_at);
+CREATE INDEX IF NOT EXISTS idx_projects_updated_at ON projects(updated_at);
 
-CREATE INDEX idx_rbac_assignments_resource ON rbac_resource_assignments(resource_type, resource_id);
+CREATE INDEX IF NOT EXISTS idx_rbac_assignments_resource ON rbac_resource_assignments(resource_type, resource_id);
 
-CREATE INDEX idx_rbac_assignments_user_resource ON rbac_resource_assignments(user_id, resource_type, resource_id);
+CREATE INDEX IF NOT EXISTS idx_rbac_assignments_user_resource ON rbac_resource_assignments(user_id, resource_type, resource_id);
 
-CREATE INDEX idx_rbac_role_permissions_role ON rbac_role_permissions(role_id);
+CREATE INDEX IF NOT EXISTS idx_rbac_role_permissions_role ON rbac_role_permissions(role_id);
 
-CREATE INDEX idx_rbac_user_roles_user ON rbac_user_roles(user_id);
+CREATE INDEX IF NOT EXISTS idx_rbac_user_roles_user ON rbac_user_roles(user_id);
 
-CREATE INDEX idx_robot_binding_codes_expiry ON robot_binding_codes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_robot_binding_codes_expiry ON robot_binding_codes(expires_at);
 
-CREATE INDEX idx_robot_user_bindings_user ON robot_user_bindings(rbac_user_id);
+CREATE INDEX IF NOT EXISTS idx_robot_user_bindings_user ON robot_user_bindings(rbac_user_id);
 
-CREATE INDEX idx_robot_user_sessions_updated_at ON robot_user_sessions(updated_at);
+CREATE INDEX IF NOT EXISTS idx_robot_user_sessions_updated_at ON robot_user_sessions(updated_at);
 
-CREATE INDEX idx_tool_executions_conversation ON tool_executions(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_tool_executions_conversation ON tool_executions(conversation_id);
 
-CREATE INDEX idx_tool_executions_owner ON tool_executions(owner_user_id);
+CREATE INDEX IF NOT EXISTS idx_tool_executions_owner ON tool_executions(owner_user_id);
 
-CREATE INDEX idx_tool_executions_start_time ON tool_executions(start_time);
+CREATE INDEX IF NOT EXISTS idx_tool_executions_start_time ON tool_executions(start_time);
 
-CREATE INDEX idx_tool_executions_status ON tool_executions(status);
+CREATE INDEX IF NOT EXISTS idx_tool_executions_status ON tool_executions(status);
 
-CREATE INDEX idx_tool_executions_tool_name ON tool_executions(tool_name);
+CREATE INDEX IF NOT EXISTS idx_tool_executions_tool_name ON tool_executions(tool_name);
 
-CREATE INDEX idx_vulnerabilities_conversation_id ON vulnerabilities(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_vulnerabilities_conversation_id ON vulnerabilities(conversation_id);
 
-CREATE INDEX idx_vulnerabilities_conversation_tag ON vulnerabilities(conversation_tag);
+CREATE INDEX IF NOT EXISTS idx_vulnerabilities_conversation_tag ON vulnerabilities(conversation_tag);
 
-CREATE INDEX idx_vulnerabilities_created_at ON vulnerabilities(created_at);
+CREATE INDEX IF NOT EXISTS idx_vulnerabilities_created_at ON vulnerabilities(created_at);
 
-CREATE INDEX idx_vulnerabilities_project_id ON vulnerabilities(project_id);
+CREATE INDEX IF NOT EXISTS idx_vulnerabilities_project_id ON vulnerabilities(project_id);
 
-CREATE INDEX idx_vulnerabilities_severity ON vulnerabilities(severity);
+CREATE INDEX IF NOT EXISTS idx_vulnerabilities_severity ON vulnerabilities(severity);
 
-CREATE INDEX idx_vulnerabilities_status ON vulnerabilities(status);
+CREATE INDEX IF NOT EXISTS idx_vulnerabilities_status ON vulnerabilities(status);
 
-CREATE INDEX idx_vulnerabilities_task_tag ON vulnerabilities(task_tag);
+CREATE INDEX IF NOT EXISTS idx_vulnerabilities_task_tag ON vulnerabilities(task_tag);
 
-CREATE INDEX idx_webshell_connection_states_updated_at ON webshell_connection_states(updated_at);
+CREATE INDEX IF NOT EXISTS idx_webshell_connection_states_updated_at ON webshell_connection_states(updated_at);
 
-CREATE INDEX idx_webshell_connections_created_at ON webshell_connections(created_at);
+CREATE INDEX IF NOT EXISTS idx_webshell_connections_created_at ON webshell_connections(created_at);
 
-CREATE INDEX idx_webshell_connections_project_id ON webshell_connections(project_id);
+CREATE INDEX IF NOT EXISTS idx_webshell_connections_project_id ON webshell_connections(project_id);
 
-CREATE INDEX idx_workflow_definitions_enabled ON workflow_definitions(enabled);
+CREATE INDEX IF NOT EXISTS idx_workflow_definitions_enabled ON workflow_definitions(enabled);
 
-CREATE INDEX idx_workflow_definitions_updated_at ON workflow_definitions(updated_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_definitions_updated_at ON workflow_definitions(updated_at);
 
-CREATE INDEX idx_workflow_node_runs_run ON workflow_node_runs(run_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_run ON workflow_node_runs(run_id);
 
-CREATE INDEX idx_workflow_package_inspections_creator_expiry ON workflow_package_inspections(created_by, expires_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_package_inspections_creator_expiry ON workflow_package_inspections(created_by, expires_at);
 
-CREATE INDEX idx_workflow_runs_conversation ON workflow_runs(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_conversation ON workflow_runs(conversation_id);
 
-CREATE INDEX idx_workflow_runs_status ON workflow_runs(status);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);
 
-CREATE INDEX idx_workflow_runs_workflow ON workflow_runs(workflow_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow ON workflow_runs(workflow_id);
 
-CREATE UNIQUE INDEX uq_workflow_package_imports_actor_key ON workflow_package_imports(actor_user_id, idempotency_key);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_package_imports_actor_key ON workflow_package_imports(actor_user_id, idempotency_key);
 
-CREATE UNIQUE INDEX uq_workflow_package_imports_inspection_success ON workflow_package_imports(inspection_id) WHERE result IN ('created','overwritten','renamed','kept_existing','skipped_identical');
+CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_package_imports_inspection_success ON workflow_package_imports(inspection_id) WHERE result IN ('created','overwritten','renamed','kept_existing','skipped_identical');
 
 -- Committed with project deletion so interrupted filesystem cleanup can be retried.
-CREATE TABLE project_deletion_cleanup (
+CREATE TABLE IF NOT EXISTS project_deletion_cleanup (
     project_id TEXT PRIMARY KEY,
     manifest TEXT NOT NULL
 );
 
 -- Retain roots across configuration changes so conversation deletion removes all copies.
-CREATE TABLE pi_session_roots (
+CREATE TABLE IF NOT EXISTS agent_session_roots (
     path TEXT PRIMARY KEY
 );
 
@@ -1431,6 +1441,20 @@ CREATE INDEX IF NOT EXISTS idx_asm_resources_provider ON asm_resources(provider)
 CREATE INDEX IF NOT EXISTS idx_asm_resources_enabled ON asm_resources(enabled);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_asm_resources_name ON asm_resources(name);
 
+CREATE TABLE IF NOT EXISTS asm_templates (
+    id TEXT PRIMARY KEY,
+    resource_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    preset_id TEXT NOT NULL DEFAULT '',
+    base_template_id TEXT NOT NULL DEFAULT '',
+    options_json TEXT NOT NULL DEFAULT '{}',
+    owner_user_id TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    UNIQUE(resource_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_asm_templates_resource ON asm_templates(resource_id, created_at);
+
 CREATE TABLE IF NOT EXISTS asm_tasks (
     id TEXT PRIMARY KEY,
     batch_id TEXT NOT NULL DEFAULT '',
@@ -1544,3 +1568,16 @@ CREATE TABLE IF NOT EXISTS asm_screenshots (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_asm_screenshots_source ON asm_screenshots(task_id, source_url);
 CREATE INDEX IF NOT EXISTS idx_asm_screenshots_task ON asm_screenshots(task_id);
+
+CREATE TABLE IF NOT EXISTS asm_screenshot_sync_states (
+    task_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'pending',
+    discovered INTEGER NOT NULL DEFAULT 0,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    started_at DATETIME,
+    synced_at DATETIME,
+    updated_at DATETIME NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES asm_tasks(id) ON DELETE CASCADE
+);

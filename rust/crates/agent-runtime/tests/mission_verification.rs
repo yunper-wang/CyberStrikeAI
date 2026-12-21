@@ -4,11 +4,12 @@ use agent_core::{
     ModelSpec, Role, RunEvent, RunRequest, StopReason, ToolCall, ToolContext, ToolResult, ToolSpec,
 };
 use agent_provider::testing::RecordingScriptedProvider;
-use agent_provider::{ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta};
+use agent_provider::{
+    ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
+};
 use agent_runtime::{
-    AcceptanceCriterion, AgentRuntime, EvidenceStore, InMemoryEvidenceStore,
-    InMemoryMissionStore, JsonlEvidenceStore, JsonlMissionStore, Mission, MissionSpec,
-    MissionStatus, MissionStore,
+    AcceptanceCriterion, AgentRuntime, EvidenceStore, InMemoryEvidenceStore, InMemoryMissionStore,
+    JsonlEvidenceStore, JsonlMissionStore, Mission, MissionSpec, MissionStatus, MissionStore,
 };
 use agent_session::InMemorySessionStore;
 use agent_tools::{InMemoryToolExecutionStore, ToolError, ToolRegistry};
@@ -140,11 +141,13 @@ async fn evidence_store_records_tool_results_once_across_idempotent_reuse() {
         let _control = handle.control;
         let events = collect_terminal_events(handle.events).await;
         handle.join.await.unwrap().unwrap();
-        let recorded = events.iter().any(|event| matches!(
-            event,
-            RunEvent::EvidenceRecorded { evidence_id, .. }
-                if evidence_id == "run-evidence:call-1"
-        ));
+        let recorded = events.iter().any(|event| {
+            matches!(
+                event,
+                RunEvent::EvidenceRecorded { evidence_id, .. }
+                    if evidence_id == "run-evidence:call-1"
+            )
+        });
         assert_eq!(recorded, index == 0);
     }
 
@@ -175,7 +178,11 @@ async fn mission_repairs_failed_criterion_and_verifies_with_real_evidence() {
         }]
     });
     let provider = Arc::new(RecordingScriptedProvider::new(vec![
-        tool_call("tool-1", "echo", json!({ "text": "observed condition is true" })),
+        tool_call(
+            "tool-1",
+            "echo",
+            json!({ "text": "observed condition is true" }),
+        ),
         final_answer("Initial claim without a clear citation."),
         final_answer(&reviewer_one.to_string()),
         final_answer("Repaired claim citing tool-1."),
@@ -209,18 +216,24 @@ async fn mission_repairs_failed_criterion_and_verifies_with_real_evidence() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 5);
     let reviewer_request = &requests[2];
-    assert!(reviewer_request
-        .system_prompt
-        .contains("independent verification agent"));
+    assert!(
+        reviewer_request
+            .system_prompt
+            .contains("independent verification agent")
+    );
     assert!(reviewer_request.tools.is_empty());
-    assert!(reviewer_request
-        .messages
-        .last()
-        .is_some_and(|message| message.text().contains(evidence_id)));
-    assert!(requests[3]
-        .messages
-        .last()
-        .is_some_and(|message| message.text().contains("Repair round")));
+    assert!(
+        reviewer_request
+            .messages
+            .last()
+            .is_some_and(|message| message.text().contains(evidence_id))
+    );
+    assert!(
+        requests[3]
+            .messages
+            .last()
+            .is_some_and(|message| message.text().contains("Repair round"))
+    );
 }
 
 #[tokio::test]
@@ -253,7 +266,10 @@ async fn mission_repairs_a_reviewer_that_cites_invented_evidence() {
     )
     .with_evidence_store(Arc::new(InMemoryEvidenceStore::new()));
     let spec = MissionSpec::new("mission-invalid-review", "Check a claim", model())
-        .with_criteria(vec![AcceptanceCriterion::new("c1", "Direct evidence exists")])
+        .with_criteria(vec![AcceptanceCriterion::new(
+            "c1",
+            "Direct evidence exists",
+        )])
         .with_max_repair_rounds(0)
         .with_max_review_attempts(2);
 
@@ -268,11 +284,13 @@ async fn mission_repairs_a_reviewer_that_cites_invented_evidence() {
     );
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
-    assert!(requests[2]
-        .messages
-        .iter()
-        .any(|message| message.role == Role::User
-            && message.text().contains("unknown evidence id `invented`")));
+    assert!(
+        requests[2]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::User
+                && message.text().contains("unknown evidence id `invented`"))
+    );
 }
 
 #[tokio::test]
@@ -296,7 +314,10 @@ async fn mission_resumes_from_checkpoint_without_rerunning_the_worker() {
     )
     .with_evidence_store(evidence_one);
     let spec = MissionSpec::new("mission-resume", "Resume safely", model())
-        .with_criteria(vec![AcceptanceCriterion::new("c1", "Evidence is persisted")])
+        .with_criteria(vec![AcceptanceCriterion::new(
+            "c1",
+            "Evidence is persisted",
+        )])
         .with_tools(vec![echo_spec()]);
 
     let failed = Mission::new(spec.clone())

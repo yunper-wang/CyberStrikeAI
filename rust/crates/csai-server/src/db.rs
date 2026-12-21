@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     agent_mode TEXT NOT NULL DEFAULT 'eino_single',
     last_react_input TEXT,
     last_react_output TEXT,
-    pi_session_revision INTEGER NOT NULL DEFAULT 0,
+    agent_session_revision INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER DEFAULT 0,
     webshell_connection_id TEXT,
     project_id TEXT,
@@ -241,6 +241,13 @@ pub struct Conversation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConversationProjectGroup {
+    pub project_id: String,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
     pub conversation_id: String,
@@ -299,6 +306,8 @@ impl Database {
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
@@ -310,20 +319,15 @@ impl Database {
     }
 
     async fn initialize_schema(&self) -> Result<(), DatabaseError> {
-        let objects: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")
-                .fetch_one(&self.pool)
-                .await?;
-        if objects == 0 {
-            sqlx::raw_sql(APPLICATION_SCHEMA)
-                .execute(&self.pool)
-                .await?;
-        }
+        sqlx::raw_sql(APPLICATION_SCHEMA)
+            .execute(&self.pool)
+            .await?;
         sqlx::raw_sql(CORE_COMPAT_SCHEMA)
             .execute(&self.pool)
             .await?;
         self.ensure_c2_security_columns().await?;
         self.ensure_plugin_embed_state().await?;
+        self.migrate_legacy_pi_identifiers().await?;
         self.recover_interrupted_agent_runs().await?;
         Ok(())
     }
@@ -470,6 +474,31 @@ impl Database {
         Ok(())
     }
 
+    pub async fn update_tool_execution_progress(
+        &self,
+        execution_id: &str,
+        partial_output: &str,
+    ) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        sqlx::query(
+            r#"
+            UPDATE tool_executions
+            SET partial_output = ?,
+                partial_output_bytes = ?,
+                partial_output_truncated = 0,
+                partial_output_updated_at = ?
+            WHERE id = ? AND status = 'running'
+            "#,
+        )
+        .bind(partial_output)
+        .bind(partial_output.len() as i64)
+        .bind(&now)
+        .bind(execution_id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     pub async fn mark_tool_executions_orphaned(
         &self,
         execution_ids: &[String],
@@ -505,15 +534,21 @@ impl Database {
         tool_name: &str,
         tool_call_id: &str,
         arguments: &Value,
+        script_snapshot: Option<&Value>,
     ) -> Result<(), DatabaseError> {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "source": "rust_runtime",
             "executionId": execution_id,
             "toolName": tool_name,
             "toolCallId": tool_call_id,
             "arguments": arguments,
         });
+        if let Some(snapshot) = script_snapshot
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert("scriptSnapshot".into(), snapshot.clone());
+        }
         sqlx::query(
             r#"
             INSERT OR IGNORE INTO hitl_interrupts(
@@ -708,10 +743,107 @@ impl Database {
         Ok(())
     }
 
+    async fn migrate_legacy_pi_identifiers(&self) -> Result<(), DatabaseError> {
+        let columns = sqlx::query("PRAGMA table_info(conversations)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_legacy_column = columns
+            .iter()
+            .any(|column| column.get::<String, _>("name") == "pi_session_revision");
+        let has_agent_column = columns
+            .iter()
+            .any(|column| column.get::<String, _>("name") == "agent_session_revision");
+        if has_legacy_column && !has_agent_column {
+            sqlx::query(
+                "ALTER TABLE conversations RENAME COLUMN pi_session_revision TO agent_session_revision",
+            )
+            .execute(&self.pool)
+            .await?;
+        } else if has_legacy_column && has_agent_column {
+            sqlx::query(
+                "UPDATE conversations SET agent_session_revision = pi_session_revision WHERE agent_session_revision = 0 AND pi_session_revision <> 0",
+            )
+            .execute(&self.pool)
+            .await?;
+            sqlx::query("ALTER TABLE conversations DROP COLUMN pi_session_revision")
+                .execute(&self.pool)
+                .await?;
+        }
+
+        let legacy_table = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pi_session_roots'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if legacy_table > 0 {
+            let agent_table = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_session_roots'",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+            if agent_table == 0 {
+                sqlx::query("ALTER TABLE pi_session_roots RENAME TO agent_session_roots")
+                    .execute(&self.pool)
+                    .await?;
+            } else {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO agent_session_roots(path) SELECT path FROM pi_session_roots",
+                )
+                .execute(&self.pool)
+                .await?;
+                sqlx::query("DROP TABLE pi_session_roots")
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE process_details
+            SET event_type = CASE event_type
+                WHEN 'pi_pending_orphaned' THEN 'agent_pending_orphaned'
+                WHEN 'pi_model_retry' THEN 'agent_model_retry'
+                WHEN 'pi_model_failover' THEN 'agent_model_failover'
+                WHEN 'pi_stream_error' THEN 'agent_stream_error'
+                ELSE event_type
+            END
+            WHERE event_type IN ('pi_pending_orphaned', 'pi_model_retry', 'pi_model_failover', 'pi_stream_error')
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE process_details SET data = REPLACE(data, '\"piScope\"', '\"agentScope\"') WHERE data LIKE '%\"piScope\"%'",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE operation_evidence SET source = REPLACE(source, 'pi_', 'agent_') WHERE source IN ('pi_provider_hook', 'pi_native_provider')",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE agent_run_events
+            SET event_json = REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(event_json,
+                '"pi_pending_orphaned"', '"agent_pending_orphaned"'),
+                '"pi_model_retry"', '"agent_model_retry"'),
+                '"pi_model_failover"', '"agent_model_failover"'),
+                '"pi_stream_error"', '"agent_stream_error"'),
+                '"piScope"', '"agentScope"')
+            WHERE event_json LIKE '%"pi_%' OR event_json LIKE '%"piScope"%'
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_conversations(
         &self,
         user_id: &str,
@@ -720,11 +852,13 @@ impl Database {
         offset: i64,
         search: &str,
         project_filter: &str,
+        project_unassigned: bool,
+        sort_by: &str,
     ) -> Result<(Vec<Conversation>, i64), DatabaseError> {
         let pattern = format!("%{search}%");
-        let project_any = project_filter.is_empty();
-        let project_none = project_filter == "__none__";
-        let project_id = project_filter;
+        let project_any = project_filter.trim().is_empty() && !project_unassigned;
+        let project_none = project_unassigned;
+        let project_id = project_filter.trim();
         let rows = sqlx::query(
             r#"
             SELECT c.id, c.title, COALESCE(c.project_id, '') AS project_id,
@@ -739,6 +873,18 @@ impl Database {
                        SELECT 1 FROM rbac_resource_assignments a
                        WHERE a.user_id = ? AND a.resource_type = 'conversation'
                          AND a.resource_id = c.id
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM projects p
+                       WHERE p.id = c.project_id
+                         AND (
+                             COALESCE(p.owner_user_id, '') = ?
+                             OR EXISTS (
+                                 SELECT 1 FROM rbac_resource_assignments pa
+                                 WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                   AND pa.resource_id = p.id
+                             )
+                         )
                    ))
               AND (? = '' OR c.title LIKE ?
                    OR EXISTS (
@@ -748,11 +894,14 @@ impl Database {
               AND (? = 1
                    OR (? = 1 AND COALESCE(c.project_id, '') = '')
                    OR (? = 0 AND ? = 0 AND COALESCE(c.project_id, '') = ?))
-            ORDER BY COALESCE(c.pinned, 0) DESC, c.updated_at DESC
+            ORDER BY COALESCE(c.pinned, 0) DESC,
+                     CASE WHEN LOWER(?) = 'created_at' THEN c.created_at ELSE c.updated_at END DESC
             LIMIT ? OFFSET ?
             "#,
         )
         .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(search)
@@ -763,6 +912,7 @@ impl Database {
         .bind(i64::from(project_none))
         .bind(i64::from(project_any))
         .bind(project_id)
+        .bind(sort_by.trim())
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -778,6 +928,18 @@ impl Database {
                        SELECT 1 FROM rbac_resource_assignments a
                        WHERE a.user_id = ? AND a.resource_type = 'conversation'
                          AND a.resource_id = c.id
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM projects p
+                       WHERE p.id = c.project_id
+                         AND (
+                             COALESCE(p.owner_user_id, '') = ?
+                             OR EXISTS (
+                                 SELECT 1 FROM rbac_resource_assignments pa
+                                 WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                   AND pa.resource_id = p.id
+                             )
+                         )
                    ))
               AND (? = '' OR c.title LIKE ?
                    OR EXISTS (
@@ -790,6 +952,8 @@ impl Database {
             "#,
         )
         .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(search)
@@ -818,6 +982,65 @@ impl Database {
             })
             .collect();
         Ok((conversations, total))
+    }
+
+    pub async fn list_conversation_project_groups(
+        &self,
+        user_id: &str,
+        scope: &str,
+        search: &str,
+    ) -> Result<Vec<ConversationProjectGroup>, DatabaseError> {
+        let pattern = format!("%{search}%");
+        let rows = sqlx::query(
+            r#"
+            SELECT TRIM(COALESCE(c.project_id, '')) AS project_id,
+                   COUNT(*) AS total
+            FROM conversations c
+            WHERE (? = 'all'
+                   OR COALESCE(c.owner_user_id, '') = ?
+                   OR EXISTS (
+                       SELECT 1 FROM rbac_resource_assignments a
+                       WHERE a.user_id = ? AND a.resource_type = 'conversation'
+                         AND a.resource_id = c.id
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM projects p
+                       WHERE p.id = c.project_id
+                         AND (
+                             COALESCE(p.owner_user_id, '') = ?
+                             OR EXISTS (
+                                 SELECT 1 FROM rbac_resource_assignments pa
+                                 WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                   AND pa.resource_id = p.id
+                             )
+                         )
+                   ))
+              AND (? = '' OR c.title LIKE ?
+                   OR EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.conversation_id = c.id AND m.content LIKE ?
+                   ))
+            GROUP BY 1
+            ORDER BY MAX(c.updated_at) DESC, 1
+            "#,
+        )
+        .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(search)
+        .bind(&pattern)
+        .bind(&pattern)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| ConversationProjectGroup {
+                project_id: row.get("project_id"),
+                total: row.get("total"),
+            })
+            .collect())
     }
 
     pub async fn create_conversation(
@@ -878,6 +1101,26 @@ impl Database {
             updated_at: now,
             messages: Vec::new(),
         })
+    }
+
+    pub async fn update_conversation_agent_mode(
+        &self,
+        id: &str,
+        agent_mode: &str,
+    ) -> Result<(), DatabaseError> {
+        let mode = match agent_mode.trim() {
+            "deep" => "deep",
+            "plan_execute" => "plan_execute",
+            "supervisor" => "supervisor",
+            _ => "single",
+        };
+        sqlx::query("UPDATE conversations SET agent_mode = ?, updated_at = ? WHERE id = ?")
+            .bind(mode)
+            .bind(sqlite_time_now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn get_conversation(
@@ -1013,14 +1256,13 @@ impl Database {
         id: &str,
         role_name: &str,
     ) -> Result<bool, DatabaseError> {
-        let result = sqlx::query(
-            "UPDATE conversations SET role_name = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(role_name.trim())
-        .bind(sqlite_time_now())
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        let result =
+            sqlx::query("UPDATE conversations SET role_name = ?, updated_at = ? WHERE id = ?")
+                .bind(role_name.trim())
+                .bind(sqlite_time_now())
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -1064,12 +1306,11 @@ impl Database {
         resource_id: &str,
     ) -> Result<bool, DatabaseError> {
         if scope == "all" {
-            let exists: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?)",
-            )
-            .bind(resource_id)
-            .fetch_one(&self.pool)
-            .await?;
+            let exists: i64 =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?)")
+                    .bind(resource_id)
+                    .fetch_one(&self.pool)
+                    .await?;
             return Ok(exists != 0);
         }
         let allowed: i64 = sqlx::query_scalar(
@@ -1082,6 +1323,18 @@ impl Database {
                         SELECT 1 FROM rbac_resource_assignments a
                         WHERE a.user_id = ? AND a.resource_type = ? AND a.resource_id = c.id
                     )
+                    OR EXISTS (
+                        SELECT 1 FROM projects p
+                        WHERE p.id = c.project_id
+                          AND (
+                              COALESCE(p.owner_user_id, '') = ?
+                              OR EXISTS (
+                                  SELECT 1 FROM rbac_resource_assignments pa
+                                  WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                    AND pa.resource_id = p.id
+                              )
+                          )
+                    )
                 )
             )
             "#,
@@ -1090,6 +1343,8 @@ impl Database {
         .bind(user_id)
         .bind(user_id)
         .bind(resource_type)
+        .bind(user_id)
+        .bind(user_id)
         .fetch_one(&self.pool)
         .await?;
         Ok(allowed != 0)
@@ -1133,11 +1388,10 @@ impl Database {
     }
 
     async fn validate_active_project(&self, project_id: &str) -> Result<(), DatabaseError> {
-        let status =
-            sqlx::query_scalar::<_, String>("SELECT status FROM projects WHERE id = ?")
-                .bind(project_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let status = sqlx::query_scalar::<_, String>("SELECT status FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await?;
         match status.as_deref() {
             None => Err(DatabaseError::Invalid("project not found".into())),
             Some("archived") => Err(DatabaseError::Invalid(
@@ -1201,6 +1455,25 @@ impl Database {
             )
             .await?,
         ))
+    }
+
+    pub async fn user_scope(&self, user_id: &str) -> Result<String, DatabaseError> {
+        let scopes = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT COALESCE(r.scope, 'assigned')
+            FROM rbac_user_roles ur
+            JOIN rbac_roles r ON r.id = ur.role_id
+            WHERE ur.user_id = ?
+            "#,
+        )
+        .bind(user_id.trim())
+        .fetch_all(&self.pool)
+        .await?;
+        if scopes.iter().any(|scope| scope == "all") {
+            Ok("all".into())
+        } else {
+            Ok("assigned".into())
+        }
     }
 
     async fn build_user_auth(
@@ -1303,10 +1576,7 @@ impl Database {
         Ok(())
     }
 
-    pub async fn delete_auth_sessions_for_user(
-        &self,
-        user_id: &str,
-    ) -> Result<(), DatabaseError> {
+    pub async fn delete_auth_sessions_for_user(&self, user_id: &str) -> Result<(), DatabaseError> {
         sqlx::query("DELETE FROM rbac_sessions WHERE user_id = ?")
             .bind(user_id)
             .execute(&self.pool)
@@ -1321,10 +1591,7 @@ impl Database {
         Ok(())
     }
 
-    pub async fn delete_expired_auth_sessions(
-        &self,
-        now_unix: i64,
-    ) -> Result<(), DatabaseError> {
+    pub async fn delete_expired_auth_sessions(&self, now_unix: i64) -> Result<(), DatabaseError> {
         sqlx::query("DELETE FROM rbac_sessions WHERE expires_unix <= ?")
             .bind(now_unix)
             .execute(&self.pool)
@@ -1376,14 +1643,12 @@ impl Database {
         .bind(&now)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(
-            "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
-        )
-        .bind(&user_id)
-        .bind(&role_id)
-        .bind(&now)
-        .execute(&mut *transaction)
-        .await?;
+        sqlx::query("INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)")
+            .bind(&user_id)
+            .bind(&role_id)
+            .bind(&now)
+            .execute(&mut *transaction)
+            .await?;
         for permission in permissions {
             sqlx::query(
                 "INSERT OR IGNORE INTO rbac_permissions (key, description, created_at) VALUES (?, '', ?)",
@@ -1458,4 +1723,98 @@ pub fn sqlite_time_now() -> String {
 
 fn non_empty(value: String) -> Option<String> {
     if value.is_empty() { None } else { Some(value) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn database_upgrade_migrates_legacy_pi_identifiers() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("legacy.db");
+        let legacy = Database::connect(&path).await.expect("legacy database");
+        sqlx::query(
+            "ALTER TABLE conversations RENAME COLUMN agent_session_revision TO pi_session_revision",
+        )
+        .execute(legacy.pool())
+        .await
+        .expect("restore legacy column");
+        sqlx::query("DROP TABLE agent_session_roots")
+            .execute(legacy.pool())
+            .await
+            .expect("drop new root table");
+        sqlx::query("CREATE TABLE pi_session_roots (path TEXT PRIMARY KEY)")
+            .execute(legacy.pool())
+            .await
+            .expect("create legacy root table");
+        sqlx::query("INSERT INTO pi_session_roots(path) VALUES ('legacy-root')")
+            .execute(legacy.pool())
+            .await
+            .expect("insert legacy root");
+        sqlx::query(
+            "INSERT INTO conversations(id, title, created_at, updated_at) VALUES ('c1', 'legacy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(legacy.pool())
+        .await
+        .expect("insert conversation");
+        sqlx::query(
+            "INSERT INTO messages(id, conversation_id, role, content, created_at, updated_at) VALUES ('m1', 'c1', 'assistant', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(legacy.pool())
+        .await
+        .expect("insert message");
+        sqlx::query(
+            "INSERT INTO process_details(id, message_id, conversation_id, event_type, message, data, created_at) VALUES ('pd1', 'm1', 'c1', 'pi_model_retry', 'retry', '{\"piScope\":\"main\"}', '2026-01-01T00:00:00Z')",
+        )
+        .execute(legacy.pool())
+        .await
+        .expect("insert process detail");
+        sqlx::query(
+            "INSERT INTO operation_evidence(id, owner_id, kind, source, sha256, created_at, payload) VALUES ('ev1', 'u1', 'http', 'pi_provider_hook', 'sha', '2026-01-01T00:00:00Z', '{}')",
+        )
+        .execute(legacy.pool())
+        .await
+        .expect("insert evidence");
+        drop(legacy);
+
+        let upgraded = Database::connect(&path)
+            .await
+            .expect("upgraded database");
+        let columns: Vec<String> = sqlx::query("PRAGMA table_info(conversations)")
+            .fetch_all(upgraded.pool())
+            .await
+            .expect("conversation columns")
+            .iter()
+            .map(|row| row.get::<String, _>("name"))
+            .collect();
+        assert!(columns.iter().any(|name| name == "agent_session_revision"));
+        assert!(!columns.iter().any(|name| name == "pi_session_revision"));
+        let old_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pi_session_roots'",
+        )
+        .fetch_one(upgraded.pool())
+        .await
+        .expect("legacy table check");
+        assert_eq!(old_table, 0);
+        let root: String = sqlx::query_scalar("SELECT path FROM agent_session_roots")
+            .fetch_one(upgraded.pool())
+            .await
+            .expect("migrated root");
+        assert_eq!(root, "legacy-root");
+        let (event_type, data): (String, String) = sqlx::query_as(
+            "SELECT event_type, data FROM process_details WHERE id = 'pd1'",
+        )
+        .fetch_one(upgraded.pool())
+        .await
+        .expect("migrated process detail");
+        assert_eq!(event_type, "agent_model_retry");
+        assert!(data.contains("\"agentScope\""));
+        let source: String =
+            sqlx::query_scalar("SELECT source FROM operation_evidence WHERE id = 'ev1'")
+                .fetch_one(upgraded.pool())
+                .await
+                .expect("migrated evidence");
+        assert_eq!(source, "agent_provider_hook");
+    }
 }

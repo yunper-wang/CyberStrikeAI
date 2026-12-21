@@ -6,19 +6,21 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-use crate::{
-    BeginExecution, ExecutionStoreError, StoredExecution, ToolExecutionStore,
-};
+use crate::{BeginExecution, ExecutionStoreError, StoredExecution, ToolExecutionStore};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum ExecutionLogRecord {
-    InFlight { execution_id: String },
+    InFlight {
+        execution_id: String,
+    },
     Completed {
         execution_id: String,
         result: ToolResult,
     },
-    Uncertain { execution_id: String },
+    Uncertain {
+        execution_id: String,
+    },
 }
 
 pub struct JsonlToolExecutionStore {
@@ -288,7 +290,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("executions.jsonl");
         let store = JsonlToolExecutionStore::open(&path).await.expect("open");
-        store.mark_uncertain("exec-3").await.expect("mark uncertain");
+        store
+            .mark_uncertain("exec-3")
+            .await
+            .expect("mark uncertain");
         drop(store);
 
         let reopened = JsonlToolExecutionStore::open(&path).await.expect("reopen");

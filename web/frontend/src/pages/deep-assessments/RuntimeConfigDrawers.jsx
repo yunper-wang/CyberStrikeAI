@@ -328,7 +328,7 @@ export function ReopenAssessmentDrawer({ visible, task, onCancel, onSaved }) {
             )}
         >
             <Text type="tertiary">
-                {t('deepAssessments.reopen.description', null, '在完整保留已有探索图谱、冷归档、事实、覆盖账本与 Pi 会话记忆的前提下，追加新验收目标或直接注入新意图继续深挖。')}
+                {t('deepAssessments.reopen.description', null, '在完整保留已有探索图谱、冷归档、事实、覆盖账本与会话记忆的前提下，追加新验收目标或直接注入新意图继续深挖。')}
             </Text>
             <Form
                 id={formId}

@@ -1,13 +1,15 @@
 # Agent Runtime
 
-The only CyberStrikeAI runtime implementation lives in `rust/crates/agent-runtime` and is embedded directly in `csai-server`. The repository no longer contains a Go or Pi runtime path, and `run.sh --engine go` has been removed.
+The only CyberStrikeAI runtime implementation lives in `rust/crates/agent-runtime` and is embedded directly in `csai-server`. The repository no longer contains a legacy runtime path, and `run.sh --engine go` has been removed.
 
 ## Core capabilities
 
 - Streaming model requests and tool loops for DeepSeek, OpenAI, Anthropic, and Echo providers; Anthropic extended-thinking text and signatures round-trip across tool turns.
 - Provider network guards use configurable 120-second response-header and SSE-idle timeouts by default. Deterministic 4xx failures are not retried blindly, while rate limits, timeouts, and 5xx failures continue through Runtime backoff and failover.
 - HITL approval, timeout denial, cancellation, steering, context compaction, `tool_search`, `codemode`, structured subagents, and DAG workflows with parallel waves.
+- `tool_search` never hides file/execution tools, orchestration controls, or persistence tools such as `record_vulnerability`; when built-in inclusion is enabled, business tools are exposed directly. In every orchestration mode, confirmed vulnerabilities must be persisted with `record_vulnerability` before the final response, and Vulnerability Management reads the durable records.
 - Untrusted tool-output isolation with prompt-injection markers, orphaned tool-result repair, unknown-tool suggestions, enforced per-run tool exposure, and step-budget wrap-up.
+- Multi-agent control plane: a durable Plan Board (`write_todos` / `Task*`), real `transfer` lifecycle tracking, a single terminal `exit` state, and Native Workflow completion gates; `exit.summary` becomes the final answer. Child agents use isolated session keys while binding business tools to the real parent conversation, and forward `ToolProgress` events to the parent stream and plan API.
 - JSON Schema input/output validation, deterministic `execution_id`, idempotent tool receipts, `JsonlToolExecutionStore`, and a persistent `EvidenceStore`.
 - Acceptance-gated missions: a worker collects real evidence and an independent reviewer returns `met`, `unmet`, or `unresolved` per criterion. The host rejects invented IDs, failed receipts used as `met` evidence, and malformed output, then triggers repair rounds.
 - Persistent mission checkpoints save each worker and reviewer result so interruption before review does not rerun a completed worker.

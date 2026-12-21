@@ -1,14 +1,26 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::config::KnowledgeConfig;
 use crate::db::{Database, DatabaseError, sqlite_time_now};
+use crate::server::ApiError;
 
-const EMBEDDING_DIMENSIONS: usize = 32;
+const LOCAL_EMBEDDING_DIMENSIONS: usize = 256;
+const LOCAL_EMBEDDING_MODEL: &str = "local-hash-v2";
+
+pub fn knowledge_settings(config_document: &serde_yaml::Value) -> KnowledgeConfig {
+    config_document
+        .get("knowledge")
+        .cloned()
+        .and_then(|value| serde_yaml::from_value(value).ok())
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,11 +108,13 @@ pub async fn create_knowledge_item(
         ));
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| DatabaseError::Invalid(format!("failed to create directory: {error}")))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            DatabaseError::Invalid(format!("failed to create directory: {error}"))
+        })?;
     }
-    std::fs::write(&path, content)
-        .map_err(|error| DatabaseError::Invalid(format!("failed to write knowledge file: {error}")))?;
+    std::fs::write(&path, content).map_err(|error| {
+        DatabaseError::Invalid(format!("failed to write knowledge file: {error}"))
+    })?;
     let id = Uuid::new_v4().to_string();
     let now = sqlite_time_now();
     let result = sqlx::query(
@@ -155,11 +169,13 @@ pub async fn update_knowledge_item(
         ));
     }
     if let Some(parent) = new_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| DatabaseError::Invalid(format!("failed to create directory: {error}")))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            DatabaseError::Invalid(format!("failed to create directory: {error}"))
+        })?;
     }
-    std::fs::write(&new_path, content)
-        .map_err(|error| DatabaseError::Invalid(format!("failed to write knowledge file: {error}")))?;
+    std::fs::write(&new_path, content).map_err(|error| {
+        DatabaseError::Invalid(format!("failed to write knowledge file: {error}"))
+    })?;
     if new_path != existing_path {
         let _ = std::fs::remove_file(&existing.file_path);
         if let Some(old_parent) = Path::new(&existing.file_path).parent()
@@ -248,11 +264,10 @@ pub async fn list_knowledge_categories(
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<Value>, i64), DatabaseError> {
-    let total = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(DISTINCT category) FROM knowledge_base_items",
-    )
-    .fetch_one(db.pool())
-    .await?;
+    let total =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(DISTINCT category) FROM knowledge_base_items")
+            .fetch_one(db.pool())
+            .await?;
     let rows = sqlx::query(
         r#"
         SELECT category, COUNT(*) AS item_count
@@ -357,24 +372,47 @@ pub async fn search_knowledge_keyword(
 }
 
 pub async fn index_knowledge_item(db: &Database, item_id: &str) -> Result<usize, DatabaseError> {
+    index_knowledge_item_with_config(db, item_id, &KnowledgeConfig::default()).await
+}
+
+pub async fn index_knowledge_item_with_config(
+    db: &Database,
+    item_id: &str,
+    settings: &KnowledgeConfig,
+) -> Result<usize, DatabaseError> {
     let item = get_knowledge_item(db, item_id)
         .await?
         .ok_or_else(|| DatabaseError::Invalid("knowledge item not found".into()))?;
-    sqlx::query("DELETE FROM knowledge_embeddings WHERE item_id = ?")
-        .bind(item_id)
-        .execute(db.pool())
-        .await?;
-    let chunks = chunk_text(&item.content, 512, 50);
+    let mut chunks = chunk_text_with_config(&item.content, &settings.indexing);
+    let max_chunks = settings.indexing.max_chunks_per_item.max(0) as usize;
+    if max_chunks > 0 {
+        chunks.truncate(max_chunks);
+    }
+    let batch_size = settings.indexing.batch_size.clamp(1, 128) as usize;
+    let mut vectors = Vec::with_capacity(chunks.len());
+    for batch in chunks.chunks(batch_size) {
+        vectors.extend(embed_texts(settings, batch).await?);
+    }
+    if vectors.len() != chunks.len() {
+        return Err(DatabaseError::Invalid(
+            "embedding provider returned an unexpected vector count".into(),
+        ));
+    }
+    let embedding_model = effective_embedding_model(settings);
+    let sub_indexes = normalized_sub_indexes(settings, &item.category).join(",");
     let now = sqlite_time_now();
     let mut transaction = db.pool().begin().await?;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let vector = embed(chunk);
+    sqlx::query("DELETE FROM knowledge_embeddings WHERE item_id = ?")
+        .bind(item_id)
+        .execute(&mut *transaction)
+        .await?;
+    for (index, (chunk, vector)) in chunks.iter().zip(vectors.iter()).enumerate() {
         sqlx::query(
             r#"
             INSERT INTO knowledge_embeddings
                 (id, item_id, chunk_index, chunk_text, embedding, sub_indexes,
                  embedding_model, embedding_dim, created_at)
-            VALUES (?, ?, ?, ?, ?, '', 'rust-hash-v1', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(Uuid::new_v4().to_string())
@@ -382,7 +420,9 @@ pub async fn index_knowledge_item(db: &Database, item_id: &str) -> Result<usize,
         .bind(index as i64)
         .bind(chunk)
         .bind(serde_json::to_string(&vector).unwrap_or_else(|_| "[]".into()))
-        .bind(EMBEDDING_DIMENSIONS as i64)
+        .bind(&sub_indexes)
+        .bind(&embedding_model)
+        .bind(vector.len() as i64)
         .bind(&now)
         .execute(&mut *transaction)
         .await?;
@@ -392,49 +432,68 @@ pub async fn index_knowledge_item(db: &Database, item_id: &str) -> Result<usize,
 }
 
 pub async fn index_missing_knowledge(db: &Database) -> Result<usize, DatabaseError> {
+    index_missing_knowledge_with_config(db, &KnowledgeConfig::default()).await
+}
+
+pub async fn index_missing_knowledge_with_config(
+    db: &Database,
+    settings: &KnowledgeConfig,
+) -> Result<usize, DatabaseError> {
+    let active_model = effective_embedding_model(settings);
     let ids = sqlx::query_scalar::<_, String>(
         r#"
         SELECT i.id FROM knowledge_base_items i
         WHERE NOT EXISTS (
-            SELECT 1 FROM knowledge_embeddings e WHERE e.item_id = i.id
+            SELECT 1 FROM knowledge_embeddings e
+            WHERE e.item_id = i.id
+              AND e.embedding_model = ?
+              AND e.embedding_dim > 0
         )
         "#,
     )
+    .bind(&active_model)
     .fetch_all(db.pool())
     .await?;
     for id in &ids {
-        index_knowledge_item(db, id).await?;
+        index_knowledge_item_with_config(db, id, settings).await?;
     }
     Ok(ids.len())
 }
 
 pub async fn rebuild_knowledge_index(db: &Database) -> Result<usize, DatabaseError> {
+    rebuild_knowledge_index_with_config(db, &KnowledgeConfig::default()).await
+}
+
+pub async fn rebuild_knowledge_index_with_config(
+    db: &Database,
+    settings: &KnowledgeConfig,
+) -> Result<usize, DatabaseError> {
     sqlx::query("DELETE FROM knowledge_embeddings")
         .execute(db.pool())
         .await?;
-    index_missing_knowledge(db).await
+    index_missing_knowledge_with_config(db, settings).await
 }
 
-pub async fn scan_knowledge_files(
-    db: &Database,
-    base_path: &Path,
-) -> Result<usize, DatabaseError> {
+pub async fn scan_knowledge_files(db: &Database, base_path: &Path) -> Result<usize, DatabaseError> {
     if !base_path.exists() {
-        std::fs::create_dir_all(base_path)
-            .map_err(|error| DatabaseError::Invalid(format!("failed to create knowledge dir: {error}")))?;
+        std::fs::create_dir_all(base_path).map_err(|error| {
+            DatabaseError::Invalid(format!("failed to create knowledge dir: {error}"))
+        })?;
         return Ok(0);
     }
-    let existing = sqlx::query("SELECT id, file_path, COALESCE(content, '') AS content FROM knowledge_base_items")
-        .fetch_all(db.pool())
-        .await?
-        .into_iter()
-        .map(|row| {
-            (
-                row.get::<String, _>("file_path"),
-                (row.get::<String, _>("id"), row.get::<String, _>("content")),
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    let existing = sqlx::query(
+        "SELECT id, file_path, COALESCE(content, '') AS content FROM knowledge_base_items",
+    )
+    .fetch_all(db.pool())
+    .await?
+    .into_iter()
+    .map(|row| {
+        (
+            row.get::<String, _>("file_path"),
+            (row.get::<String, _>("id"), row.get::<String, _>("content")),
+        )
+    })
+    .collect::<HashMap<_, _>>();
     let mut changed = 0;
     for path in markdown_files(base_path) {
         let Ok(content) = std::fs::read_to_string(&path) else {
@@ -507,10 +566,41 @@ pub async fn search_knowledge_semantic(
     risk_type: &str,
     limit: i64,
 ) -> Result<Vec<Value>, DatabaseError> {
-    let query_vector = embed(query);
+    search_knowledge_semantic_with_config(
+        db,
+        query,
+        risk_type,
+        limit,
+        &KnowledgeConfig::default(),
+    )
+    .await
+}
+
+pub async fn search_knowledge_semantic_with_config(
+    db: &Database,
+    query: &str,
+    risk_type: &str,
+    limit: i64,
+    settings: &KnowledgeConfig,
+) -> Result<Vec<Value>, DatabaseError> {
+    let limit = if limit <= 0 {
+        settings.retrieval.top_k.clamp(1, 100)
+    } else {
+        limit.clamp(1, 100)
+    };
+    let prefetch = settings
+        .retrieval
+        .post_retrieve
+        .prefetch_top_k
+        .max(limit)
+        .clamp(limit, 500);
+    let threshold = settings.retrieval.similarity_threshold.clamp(0.0, 1.0);
+    let variants = query_variants(query, settings.retrieval.multi_query.max_queries);
+    let query_vectors = embed_texts(settings, &variants).await?;
     let rows = sqlx::query(
         r#"
         SELECT e.item_id, e.chunk_index, e.chunk_text, e.embedding,
+               e.sub_indexes, e.embedding_model,
                i.category, i.title, i.file_path
         FROM knowledge_embeddings e
         JOIN knowledge_base_items i ON i.id = e.item_id
@@ -521,23 +611,65 @@ pub async fn search_knowledge_semantic(
     .bind(risk_type)
     .fetch_all(db.pool())
     .await?;
+    let sub_index_filter = settings
+        .retrieval
+        .sub_index_filter
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
     let mut scored = rows
         .into_iter()
         .filter_map(|row| {
+            let sub_indexes = row.get::<String, _>("sub_indexes");
+            if !sub_index_filter.is_empty() {
+                let available = sub_indexes
+                    .split(',')
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>();
+                if !sub_index_filter
+                    .iter()
+                    .any(|filter| available.iter().any(|value| value == filter))
+                {
+                    return None;
+                }
+            }
             let raw: String = row.get("embedding");
             let vector = serde_json::from_str::<Vec<f32>>(&raw).ok()?;
-            let similarity = cosine_similarity(&query_vector, &vector);
+            let (similarity, matched_query) = query_vectors
+                .iter()
+                .zip(variants.iter())
+                .map(|(query_vector, variant)| {
+                    (cosine_similarity(query_vector, &vector), variant.as_str())
+                })
+                .max_by(|left, right| {
+                    left.0
+                        .partial_cmp(&right.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })?;
+            if similarity < threshold {
+                return None;
+            }
+            let chunk_text = row.get::<String, _>("chunk_text");
+            let lexical = lexical_overlap(query, &chunk_text);
+            let score = similarity * 0.85 + lexical * 0.15;
             Some((
-                similarity,
+                score,
                 json!({
                     "itemId": row.get::<String, _>("item_id"),
                     "chunkIndex": row.get::<i64, _>("chunk_index"),
-                    "chunkText": row.get::<String, _>("chunk_text"),
+                    "chunkText": truncate_context_text(&chunk_text, settings),
                     "category": row.get::<String, _>("category"),
                     "title": row.get::<String, _>("title"),
                     "filePath": row.get::<String, _>("file_path"),
+                    "subIndexes": sub_indexes,
+                    "embeddingModel": row.get::<String, _>("embedding_model"),
                     "similarity": similarity,
-                    "score": similarity,
+                    "lexicalScore": lexical,
+                    "score": score,
+                    "matchedQuery": matched_query,
                 }),
             ))
         })
@@ -548,8 +680,416 @@ pub async fn search_knowledge_semantic(
             .partial_cmp(&left.0)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    scored.truncate(limit.clamp(1, 100) as usize);
+    scored.truncate(prefetch as usize);
+    if !scored.is_empty() {
+        rerank_results(query, settings, &mut scored).await;
+    }
+    scored.truncate(limit as usize);
     Ok(scored.into_iter().map(|(_, value)| value).collect())
+}
+
+fn effective_embedding_model(settings: &KnowledgeConfig) -> String {
+    if uses_local_embedding(settings) {
+        return LOCAL_EMBEDDING_MODEL.into();
+    }
+    let model = settings.embedding.model.trim();
+    if !model.is_empty() {
+        model.to_owned()
+    } else if !settings.embedding.provider.trim().is_empty() {
+        settings.embedding.provider.trim().to_owned()
+    } else {
+        "openai-compatible".into()
+    }
+}
+
+fn uses_local_embedding(settings: &KnowledgeConfig) -> bool {
+    settings.embedding.base_url.trim().is_empty()
+        || matches!(
+            settings
+                .embedding
+                .provider
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "local" | "rust" | "hash" | "local-hash"
+        )
+}
+
+fn normalized_sub_indexes(settings: &KnowledgeConfig, category: &str) -> Vec<String> {
+    let mut indexes = settings
+        .indexing
+        .sub_indexes
+        .iter()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    let category = category.trim().to_ascii_lowercase();
+    if !category.is_empty() {
+        indexes.push(category);
+    }
+    indexes.sort();
+    indexes.dedup();
+    indexes
+}
+
+fn chunk_text_with_config(content: &str, indexing: &crate::config::KnowledgeIndexingConfig) -> Vec<String> {
+    let size = indexing.chunk_size.clamp(128, 4096) as usize;
+    let overlap = indexing
+        .chunk_overlap
+        .clamp(0, indexing.chunk_size.saturating_sub(1).max(0)) as usize;
+    let strategy = indexing.chunk_strategy.trim().to_ascii_lowercase();
+    if !strategy.contains("markdown") {
+        return chunk_text(content, size, overlap);
+    }
+    let mut sections = Vec::new();
+    let mut current = String::new();
+    for line in content.lines() {
+        if line.trim_start().starts_with('#') && !current.trim().is_empty() {
+            sections.push(std::mem::take(&mut current));
+        }
+        current.push_str(line);
+        current.push('\n');
+    }
+    if !current.trim().is_empty() {
+        sections.push(current);
+    }
+    if sections.is_empty() {
+        return vec![String::new()];
+    }
+    sections
+        .into_iter()
+        .flat_map(|section| chunk_text(&section, size, overlap))
+        .collect()
+}
+
+fn query_variants(query: &str, max_queries: i64) -> Vec<String> {
+    let max_queries = max_queries.clamp(1, 8) as usize;
+    let query = query.trim();
+    let mut variants = vec![query.to_owned()];
+    if max_queries == 1 || query.is_empty() {
+        return variants;
+    }
+    let words = query
+        .split(|character: char| !character.is_alphanumeric() && character != '_')
+        .filter(|word| word.chars().count() >= 2)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for word in &words {
+        if variants.len() >= max_queries {
+            break;
+        }
+        if !variants.iter().any(|variant| variant == word) {
+            variants.push(word.clone());
+        }
+    }
+    for pair in words.windows(2) {
+        if variants.len() >= max_queries {
+            break;
+        }
+        let variant = format!("{} {}", pair[0], pair[1]);
+        if !variants.iter().any(|existing| existing == &variant) {
+            variants.push(variant);
+        }
+    }
+    variants
+}
+
+fn lexical_overlap(query: &str, text: &str) -> f64 {
+    let normalized_query = query.to_ascii_lowercase();
+    let query_terms = normalized_query
+        .split(|character: char| !character.is_alphanumeric() && character != '_')
+        .filter(|term| term.chars().count() >= 2)
+        .collect::<Vec<_>>();
+    if query_terms.is_empty() {
+        return 0.0;
+    }
+    let text = text.to_ascii_lowercase();
+    query_terms
+        .iter()
+        .filter(|term| text.contains(**term))
+        .count() as f64
+        / query_terms.len() as f64
+}
+
+fn truncate_context_text(text: &str, settings: &KnowledgeConfig) -> String {
+    let mut limit = settings.retrieval.post_retrieve.max_context_chars.max(0) as usize;
+    let token_limit = settings
+        .retrieval
+        .post_retrieve
+        .max_context_tokens
+        .max(0) as usize;
+    if token_limit > 0 {
+        let token_chars = token_limit.saturating_mul(4);
+        limit = if limit == 0 {
+            token_chars
+        } else {
+            limit.min(token_chars)
+        };
+    }
+    if limit == 0 || text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    text.chars().take(limit).collect()
+}
+
+async fn embed_texts(
+    settings: &KnowledgeConfig,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, DatabaseError> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if uses_local_embedding(settings) {
+        return Ok(texts.iter().map(|text| local_embed(text)).collect());
+    }
+    let model = settings.embedding.model.trim();
+    if model.is_empty() {
+        return Err(DatabaseError::Invalid(
+            "knowledge.embedding.model is required when a remote embedding endpoint is configured"
+                .into(),
+        ));
+    }
+    let base_url = settings.embedding.base_url.trim().trim_end_matches('/');
+    let endpoint = if base_url.ends_with("/embeddings") {
+        base_url.to_owned()
+    } else {
+        format!("{base_url}/embeddings")
+    };
+    let timeout = settings.indexing.request_timeout_seconds.clamp(1, 600) as u64;
+    let retries = settings.indexing.max_retries.clamp(0, 8) as usize;
+    let retry_delay = settings.indexing.retry_delay_ms.clamp(0, 60_000) as u64;
+    let rate_delay = settings.indexing.rate_limit_delay_ms.clamp(0, 60_000) as u64;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout))
+        .build()
+        .map_err(|error| DatabaseError::Invalid(format!("embedding client failed: {error}")))?;
+    let mut last_error = None;
+    for attempt in 0..=retries {
+        let mut request = client.post(&endpoint).json(&json!({
+            "model": model,
+            "input": texts,
+        }));
+        if !settings.embedding.api_key.trim().is_empty() {
+            request = request.bearer_auth(settings.embedding.api_key.trim());
+        }
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                if status.is_success() {
+                    match parse_embedding_response(&body) {
+                        Ok(vectors) if vectors.len() == texts.len() => return Ok(vectors),
+                        Ok(vectors) => {
+                            last_error = Some(format!(
+                                "embedding provider returned {} vectors for {} inputs",
+                                vectors.len(),
+                                texts.len()
+                            ));
+                        }
+                        Err(error) => last_error = Some(error),
+                    }
+                } else {
+                    last_error = Some(format!(
+                        "embedding request failed with status {}: {}",
+                        status.as_u16(),
+                        body.chars().take(300).collect::<String>()
+                    ));
+                }
+            }
+            Err(error) => last_error = Some(format!("embedding request failed: {error}")),
+        }
+        if attempt < retries && retry_delay > 0 {
+            tokio::time::sleep(Duration::from_millis(retry_delay)).await;
+        }
+    }
+    if rate_delay > 0 {
+        tokio::time::sleep(Duration::from_millis(rate_delay)).await;
+    }
+    Err(DatabaseError::Invalid(
+        last_error.unwrap_or_else(|| "embedding request failed".into()),
+    ))
+}
+
+fn parse_embedding_response(body: &str) -> Result<Vec<Vec<f32>>, String> {
+    let value = serde_json::from_str::<Value>(body)
+        .map_err(|error| format!("invalid embedding response: {error}"))?;
+    let data = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("embeddings").and_then(Value::as_array))
+        .ok_or_else(|| "embedding response is missing data".to_owned())?;
+    let mut vectors = Vec::with_capacity(data.len());
+    for item in data {
+        let raw = item
+            .get("embedding")
+            .or_else(|| item.get("vector"))
+            .or_else(|| item.as_array().map(|_| item))
+            .and_then(Value::as_array)
+            .ok_or_else(|| "embedding item is missing a vector".to_owned())?;
+        let vector = raw
+            .iter()
+            .map(|value| {
+                value
+                    .as_f64()
+                    .map(|value| value as f32)
+                    .ok_or_else(|| "embedding vector contains a non-numeric value".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if vector.is_empty() {
+            return Err("embedding vector is empty".into());
+        }
+        vectors.push(vector);
+    }
+    if let Some(width) = vectors.first().map(Vec::len)
+        && vectors.iter().any(|vector| vector.len() != width)
+    {
+        return Err("embedding vectors have inconsistent dimensions".into());
+    }
+    Ok(vectors)
+}
+
+async fn rerank_results(
+    query: &str,
+    settings: &KnowledgeConfig,
+    results: &mut [(f64, Value)],
+) {
+    let rerank = &settings.retrieval.rerank;
+    if rerank.base_url.trim().is_empty() || rerank.model.trim().is_empty() {
+        return;
+    }
+    let base_url = rerank.base_url.trim().trim_end_matches('/');
+    let endpoint = if base_url.ends_with("/rerank") {
+        base_url.to_owned()
+    } else {
+        format!("{base_url}/rerank")
+    };
+    let documents = results
+        .iter()
+        .map(|(_, result)| {
+            result
+                .get("chunkText")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(
+            settings.indexing.request_timeout_seconds.clamp(1, 600) as u64,
+        ))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("knowledge rerank client could not be created: {error}");
+            return;
+        }
+    };
+    let mut request = client.post(endpoint).json(&json!({
+        "model": rerank.model.trim(),
+        "query": query,
+        "documents": documents,
+        "top_n": results.len(),
+    }));
+    if !rerank.api_key.trim().is_empty() {
+        request = request.bearer_auth(rerank.api_key.trim());
+    }
+    let response = match request.send().await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            eprintln!(
+                "knowledge rerank request failed with status {}",
+                response.status().as_u16()
+            );
+            return;
+        }
+        Err(error) => {
+            eprintln!("knowledge rerank request failed: {error}");
+            return;
+        }
+    };
+    let Ok(body) = response.json::<Value>().await else {
+        eprintln!("knowledge rerank returned invalid JSON");
+        return;
+    };
+    let Some(items) = body
+        .get("results")
+        .or_else(|| body.get("data"))
+        .and_then(Value::as_array)
+    else {
+        eprintln!("knowledge rerank response is missing results");
+        return;
+    };
+    let mut reranked = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(index) = item
+            .get("index")
+            .or_else(|| item.get("document_index"))
+            .and_then(Value::as_u64)
+            .map(|index| index as usize)
+        else {
+            continue;
+        };
+        let Some((_, result)) = results.get_mut(index) else {
+            continue;
+        };
+        let score = item
+            .get("relevance_score")
+            .or_else(|| item.get("score"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if let Some(object) = result.as_object_mut() {
+            object.insert("rerankScore".into(), json!(score));
+            object.insert("score".into(), json!(score));
+            object.insert("rerankApplied".into(), json!(true));
+        }
+        reranked.push((score, result.clone()));
+    }
+    if !reranked.is_empty() {
+        reranked.sort_by(|left, right| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (slot, replacement) in results.iter_mut().zip(reranked) {
+            *slot = replacement;
+        }
+    }
+}
+
+fn local_embed(text: &str) -> Vec<f32> {
+    let normalized = text.to_lowercase();
+    let mut counts = HashMap::<String, f32>::new();
+    for token in normalized
+        .split(|character: char| !character.is_alphanumeric() && character != '_')
+        .filter(|token| !token.is_empty())
+    {
+        *counts.entry(token.to_owned()).or_default() += 1.0;
+        let characters = token.chars().collect::<Vec<_>>();
+        if characters.len() > 3 {
+            for window in characters.windows(3) {
+                *counts.entry(window.iter().collect()).or_default() += 0.5;
+            }
+        }
+    }
+    let mut vector = vec![0.0_f32; LOCAL_EMBEDDING_DIMENSIONS];
+    for (token, count) in counts {
+        let mut hash = 2_166_136_261_u32;
+        for byte in token.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(16_777_619);
+        }
+        let index = hash as usize % LOCAL_EMBEDDING_DIMENSIONS;
+        vector[index] += 1.0 + count.ln();
+    }
+    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for value in &mut vector {
+            *value /= norm;
+        }
+    }
+    vector
 }
 
 pub async fn record_retrieval_log(
@@ -633,12 +1173,21 @@ pub async fn delete_retrieval_log(db: &Database, id: &str) -> Result<(), Databas
 }
 
 pub async fn knowledge_index_status(db: &Database) -> Result<Value, DatabaseError> {
+    knowledge_index_status_with_config(db, &KnowledgeConfig::default()).await
+}
+
+pub async fn knowledge_index_status_with_config(
+    db: &Database,
+    settings: &KnowledgeConfig,
+) -> Result<Value, DatabaseError> {
+    let active_model = effective_embedding_model(settings);
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_base_items")
         .fetch_one(db.pool())
         .await?;
     let indexed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT item_id) FROM knowledge_embeddings",
+        "SELECT COUNT(DISTINCT item_id) FROM knowledge_embeddings WHERE embedding_model = ? AND embedding_dim > 0",
     )
+    .bind(&active_model)
     .fetch_one(db.pool())
     .await?;
     let progress = if total == 0 {
@@ -652,6 +1201,7 @@ pub async fn knowledge_index_status(db: &Database) -> Result<Value, DatabaseErro
         "progress_percent": progress,
         "is_complete": indexed >= total,
         "is_rebuilding": false,
+        "embedding_model": active_model,
     }))
 }
 
@@ -667,6 +1217,191 @@ pub async fn knowledge_stats(db: &Database) -> Result<Value, DatabaseError> {
         "total_categories": categories,
         "total_items": items,
     }))
+}
+
+pub(crate) async fn execute_tool_with_config(
+    db: &Database,
+    conversation_id: &str,
+    name: &str,
+    arguments: &Value,
+    settings: &KnowledgeConfig,
+) -> Result<Value, ApiError> {
+    match name {
+        "list_knowledge_risk_types" => {
+            let rows = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT category FROM knowledge_base_items ORDER BY category",
+            )
+            .fetch_all(db.pool())
+            .await
+            .map_err(DatabaseError::from)?;
+            Ok(json!({
+                "risk_types": rows,
+                "count": rows.len(),
+            }))
+        }
+        "search_knowledge_base" => {
+            let query = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| ApiError::BadRequest("query is required".into()))?;
+            let risk_type = arguments
+                .get("risk_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .clamp(1, 20) as i64;
+            let mut results =
+                search_knowledge_semantic_with_config(db, query, risk_type, limit, settings).await?;
+            if results.is_empty() {
+                let keyword_rows = search_knowledge_keyword(db, query, risk_type).await?;
+                results = keyword_rows
+                    .into_iter()
+                    .take(limit as usize)
+                    .map(|item| {
+                        json!({
+                            "itemId": item.id,
+                            "chunkIndex": 0,
+                            "chunkText": item.content,
+                            "category": item.category,
+                            "title": item.title,
+                            "filePath": item.file_path,
+                            "similarity": 0.0,
+                            "score": 0.0,
+                        })
+                    })
+                    .collect();
+            }
+            let item_ids = results
+                .iter()
+                .filter_map(|item| item.get("itemId").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let _ =
+                record_retrieval_log(db, conversation_id, "", query, risk_type, &item_ids).await;
+            Ok(json!({
+                "query": query,
+                "risk_type": risk_type,
+                "results": results,
+                "count": results.len(),
+            }))
+        }
+        "lookup_security_taxonomy" => {
+            let source = arguments
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let query = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if !matches!(source.as_str(), "wstg" | "cwe" | "attack") {
+                return Err(ApiError::BadRequest(
+                    "source must be wstg, cwe or attack".into(),
+                ));
+            }
+            if query.is_empty() {
+                return Err(ApiError::BadRequest("query is required".into()));
+            }
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .clamp(1, 20) as usize;
+            let matches = taxonomy_search(&source, query, limit);
+            Ok(json!({
+                "source": source,
+                "query": query,
+                "entries": matches.into_iter().map(|entry| json!({
+                    "id": entry.id,
+                    "title": entry.title,
+                    "summary": entry.summary,
+                })).collect::<Vec<_>>(),
+                "note": "Taxonomy entries are offline reference material; verify before citing.",
+            }))
+        }
+        _ => Err(ApiError::BadRequest(format!(
+            "unsupported knowledge tool: {name}"
+        ))),
+    }
+}
+
+const TAXONOMY_WSTG: &str = include_str!("../assets/taxonomy/wstg.json");
+const TAXONOMY_CWE: &str = include_str!("../assets/taxonomy/cwe.json");
+const TAXONOMY_ATTACK: &str = include_str!("../assets/taxonomy/attack.json");
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct TaxonomyEntry {
+    id: String,
+    title: String,
+    summary: String,
+}
+
+fn taxonomy_pack() -> &'static std::collections::HashMap<&'static str, Vec<TaxonomyEntry>> {
+    static PACK: std::sync::OnceLock<std::collections::HashMap<&'static str, Vec<TaxonomyEntry>>> =
+        std::sync::OnceLock::new();
+    PACK.get_or_init(|| {
+        let mut pack = std::collections::HashMap::new();
+        for (source, raw) in [
+            ("wstg", TAXONOMY_WSTG),
+            ("cwe", TAXONOMY_CWE),
+            ("attack", TAXONOMY_ATTACK),
+        ] {
+            let entries = serde_json::from_str::<Vec<TaxonomyEntry>>(raw).unwrap_or_default();
+            pack.insert(source, entries);
+        }
+        pack
+    })
+}
+
+fn taxonomy_search(source: &str, query: &str, limit: usize) -> Vec<TaxonomyEntry> {
+    let Some(entries) = taxonomy_pack().get(source) else {
+        return Vec::new();
+    };
+    let terms = query
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let limit = limit.clamp(1, 20);
+    let allow_wstg_v42 =
+        source == "wstg" && query.trim().to_ascii_lowercase().starts_with("wstg-v42-");
+    let mut results = Vec::with_capacity(limit);
+    let mut exact_id: Option<&str> = None;
+    for entry in entries {
+        if entry.id.eq_ignore_ascii_case(query.trim()) {
+            exact_id = Some(entry.id.as_str());
+            results.push(entry.clone());
+            break;
+        }
+    }
+    for entry in entries {
+        if results.len() >= limit {
+            break;
+        }
+        if exact_id.is_some_and(|id| id.eq_ignore_ascii_case(&entry.id)) {
+            continue;
+        }
+        if !allow_wstg_v42 && entry.id.starts_with("WSTG-v42-") {
+            continue;
+        }
+        let text = format!("{} {} {}", entry.id, entry.title, entry.summary).to_ascii_lowercase();
+        if terms.iter().all(|term| text.contains(term)) {
+            results.push(entry.clone());
+        }
+    }
+    results
 }
 
 fn item_from_row(row: sqlx::sqlite::SqliteRow) -> KnowledgeItem {
@@ -737,30 +1472,6 @@ fn chunk_text(content: &str, size: usize, overlap: usize) -> Vec<String> {
     chunks
 }
 
-fn embed(text: &str) -> Vec<f32> {
-    let mut vector = vec![0.0_f32; EMBEDDING_DIMENSIONS];
-    let normalized = text.to_lowercase();
-    for token in normalized
-        .split(|character: char| !character.is_alphanumeric() && character != '_')
-        .filter(|token| !token.is_empty())
-    {
-        let mut hash = 2_166_136_261_u32;
-        for byte in token.as_bytes() {
-            hash ^= u32::from(*byte);
-            hash = hash.wrapping_mul(16_777_619);
-        }
-        let index = hash as usize % EMBEDDING_DIMENSIONS;
-        vector[index] += 1.0;
-    }
-    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for value in &mut vector {
-            *value /= norm;
-        }
-    }
-    vector
-}
-
 fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
     if left.len() != right.len() || left.is_empty() {
         return 0.0;
@@ -776,5 +1487,53 @@ fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
         0.0
     } else {
         f64::from(dot / (left_norm * right_norm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedding_response_parses_openai_and_flat_vectors() {
+        let vectors = parse_embedding_response(
+            r#"{"data":[{"index":1,"embedding":[0.25,0.5]},{"index":0,"embedding":[1,0]}]}"#,
+        )
+        .expect("openai vectors");
+        assert_eq!(vectors, vec![vec![0.25, 0.5], vec![1.0, 0.0]]);
+
+        let vectors = parse_embedding_response(r#"{"embeddings":[[1,2,3]]}"#)
+            .expect("flat vectors");
+        assert_eq!(vectors, vec![vec![1.0, 2.0, 3.0]]);
+    }
+
+    #[test]
+    fn query_variants_are_bounded_and_deduplicated() {
+        let variants = query_variants("sql injection bypass", 4);
+        assert_eq!(variants.len(), 4);
+        assert_eq!(variants[0], "sql injection bypass");
+        assert!(variants.iter().all(|value| !value.trim().is_empty()));
+        assert_eq!(
+            variants.iter().collect::<std::collections::HashSet<_>>().len(),
+            variants.len()
+        );
+    }
+
+    #[test]
+    fn local_embedding_is_deterministic_and_normalized() {
+        let first = local_embed("sql injection");
+        let second = local_embed("SQL injection");
+        assert_eq!(first, second);
+        let norm = first.iter().map(|value| value * value).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 0.0001);
+        assert_ne!(first, local_embed("kerberos delegation"));
+    }
+
+    #[test]
+    fn context_limits_apply_character_and_token_budgets() {
+        let mut settings = KnowledgeConfig::default();
+        settings.retrieval.post_retrieve.max_context_chars = 8;
+        settings.retrieval.post_retrieve.max_context_tokens = 1;
+        assert_eq!(truncate_context_text("abcdefghijk", &settings).chars().count(), 4);
     }
 }

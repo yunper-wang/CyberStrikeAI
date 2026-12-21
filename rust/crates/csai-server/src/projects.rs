@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::db::{sqlite_time_now, Database, DatabaseError};
+use crate::db::{Database, DatabaseError, sqlite_time_now};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -131,6 +131,53 @@ pub struct ProjectFactUpdate {
     pub execution_ids: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProjectFactListFilter {
+    pub category: String,
+    pub confidence: String,
+    pub search: String,
+    pub related_vulnerability_id: String,
+    pub exclude_deprecated: bool,
+    pub sparse_only: bool,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+pub fn requires_attack_chain_body(category: &str, fact_key: &str) -> bool {
+    let category = category.trim().to_ascii_lowercase();
+    if matches!(category.as_str(), "finding" | "chain" | "exploit" | "poc" | "vuln") {
+        return true;
+    }
+    let key = fact_key.trim().to_ascii_lowercase();
+    ["finding/", "chain/", "exploit/", "poc/"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+pub fn is_sparse_fact_body(category: &str, fact_key: &str, body: &str) -> bool {
+    if !requires_attack_chain_body(category, fact_key) {
+        return false;
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    let has_steps = lower.contains("攻击链")
+        || lower.contains("## 攻击")
+        || lower.contains("## exploit")
+        || lower.contains("## poc");
+    let has_http = lower.contains("```http")
+        || lower.contains("```bash")
+        || lower.contains("curl ")
+        || lower.contains("get ")
+        || lower.contains("post ");
+    let has_request = lower.contains("请求")
+        || lower.contains("响应")
+        || lower.contains("payload");
+    !(has_steps || has_http || has_request)
+}
+
 impl Database {
     pub async fn list_projects_for_access(
         &self,
@@ -205,10 +252,7 @@ impl Database {
         .bind(&pattern)
         .fetch_one(self.pool())
         .await?;
-        Ok((
-            rows.into_iter().map(project_from_row).collect(),
-            total,
-        ))
+        Ok((rows.into_iter().map(project_from_row).collect(), total))
     }
 
     pub async fn list_project_summaries(
@@ -537,12 +581,11 @@ impl Database {
         .bind(offset)
         .fetch_all(self.pool())
         .await?;
-        let total = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM conversations WHERE project_id = ?",
-        )
-        .bind(project_id)
-        .fetch_one(self.pool())
-        .await?;
+        let total =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM conversations WHERE project_id = ?")
+                .bind(project_id)
+                .fetch_one(self.pool())
+                .await?;
         Ok((
             rows.into_iter()
                 .map(|row| crate::db::Conversation {
@@ -605,6 +648,138 @@ impl Database {
         .bind(&pattern)
         .bind(&pattern)
         .bind(&pattern)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool())
+        .await?;
+        let mut facts = rows.into_iter().map(fact_from_row).collect::<Vec<_>>();
+        self.load_fact_links(&mut facts).await?;
+        Ok(facts)
+    }
+
+    pub async fn list_project_facts_filtered(
+        &self,
+        project_id: &str,
+        filter: &ProjectFactListFilter,
+    ) -> Result<Vec<ProjectFact>, DatabaseError> {
+        let pattern = format!("%{}%", filter.search);
+        let fetch_limit = if filter.sparse_only {
+            10_000
+        } else {
+            filter.limit.clamp(1, 1000)
+        };
+        let fetch_offset = if filter.sparse_only {
+            0
+        } else {
+            filter.offset.max(0)
+        };
+        let rows = sqlx::query(
+            r#"
+            SELECT id, project_id, fact_key, category, summary,
+                   COALESCE(body, '') AS body, confidence,
+                   COALESCE(source_conversation_id, '') AS source_conversation_id,
+                   COALESCE(source_message_id, '') AS source_message_id,
+                   COALESCE(pinned, 0) AS pinned,
+                   COALESCE(related_vulnerability_id, '') AS related_vulnerability_id,
+                   COALESCE(confirmation_note, '') AS confirmation_note,
+                   created_at, updated_at
+            FROM project_facts
+            WHERE project_id = ?
+              AND (? = '' OR category = ?)
+              AND (? = '' OR confidence = ?)
+              AND (? = 0 OR confidence != 'deprecated')
+              AND (? = '' OR COALESCE(related_vulnerability_id, '') = ?)
+              AND (? = '' OR LOWER(fact_key) LIKE LOWER(?)
+                   OR LOWER(summary) LIKE LOWER(?)
+                   OR LOWER(COALESCE(body, '')) LIKE LOWER(?))
+            ORDER BY pinned DESC, updated_at DESC
+            LIMIT ? OFFSET ?
+            "#,
+        )
+        .bind(project_id)
+        .bind(&filter.category)
+        .bind(&filter.category)
+        .bind(&filter.confidence)
+        .bind(&filter.confidence)
+        .bind(i64::from(filter.exclude_deprecated))
+        .bind(&filter.related_vulnerability_id)
+        .bind(&filter.related_vulnerability_id)
+        .bind(&filter.search)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(fetch_limit)
+        .bind(fetch_offset)
+        .fetch_all(self.pool())
+        .await?;
+        let mut facts = rows.into_iter().map(fact_from_row).collect::<Vec<_>>();
+        if filter.sparse_only {
+            facts.retain(|fact| is_sparse_fact_body(&fact.category, &fact.fact_key, &fact.body));
+            facts = facts
+                .into_iter()
+                .skip(filter.offset.max(0) as usize)
+                .take(filter.limit.clamp(1, 1000) as usize)
+                .collect();
+        }
+        self.load_fact_links(&mut facts).await?;
+        Ok(facts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_project_facts_scoped(
+        &self,
+        project_id: &str,
+        category: &str,
+        confidence: &str,
+        search: &str,
+        source_conversation_id: &str,
+        include_history: bool,
+        context_conversation_id: &str,
+        exclude_deprecated: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ProjectFact>, DatabaseError> {
+        let pattern = format!("%{search}%");
+        let rows = sqlx::query(
+            r#"
+            SELECT id, project_id, fact_key, category, summary,
+                   COALESCE(body, '') AS body, confidence,
+                   COALESCE(source_conversation_id, '') AS source_conversation_id,
+                   COALESCE(source_message_id, '') AS source_message_id,
+                   COALESCE(pinned, 0) AS pinned,
+                   COALESCE(related_vulnerability_id, '') AS related_vulnerability_id,
+                   COALESCE(confirmation_note, '') AS confirmation_note,
+                   created_at, updated_at
+            FROM project_facts
+            WHERE project_id = ?
+              AND (? = '' OR category = ?)
+              AND (? = '' OR confidence = ?)
+              AND (? = 0 OR confidence != 'deprecated')
+              AND (? = '' OR LOWER(fact_key) LIKE LOWER(?)
+                   OR LOWER(summary) LIKE LOWER(?)
+                   OR LOWER(COALESCE(body, '')) LIKE LOWER(?))
+              AND (? = '' OR COALESCE(source_conversation_id, '') = ?)
+              AND (? = 1
+                   OR substr(fact_key, 1, 13) != 'note/context-'
+                   OR COALESCE(source_conversation_id, '') = ?)
+            ORDER BY pinned DESC, updated_at DESC
+            LIMIT ? OFFSET ?
+            "#,
+        )
+        .bind(project_id)
+        .bind(category)
+        .bind(category)
+        .bind(confidence)
+        .bind(confidence)
+        .bind(i64::from(exclude_deprecated))
+        .bind(search)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(source_conversation_id)
+        .bind(source_conversation_id)
+        .bind(i64::from(include_history))
+        .bind(context_conversation_id)
         .bind(limit)
         .bind(offset)
         .fetch_all(self.pool())
@@ -688,12 +863,11 @@ impl Database {
         confirmation_note: &str,
         asset_ids: Option<&[String]>,
         execution_ids: Option<&[String]>,
+        source_conversation_id: Option<&str>,
     ) -> Result<ProjectFact, DatabaseError> {
         validate_fact_key(fact_key)?;
         let now = sqlite_time_now();
-        let existing = self
-            .get_project_fact_by_key(project_id, fact_key)
-            .await?;
+        let existing = self.get_project_fact_by_key(project_id, fact_key).await?;
         if let Some(existing) = existing {
             sqlx::query(
                 r#"
@@ -720,8 +894,9 @@ impl Database {
                 r#"
                 INSERT INTO project_facts
                     (id, project_id, fact_key, category, summary, body, confidence,
-                     pinned, related_vulnerability_id, confirmation_note, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?)
+                     pinned, related_vulnerability_id, confirmation_note,
+                     source_conversation_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, NULLIF(?, ''), ?, ?)
                 "#,
             )
             .bind(&id)
@@ -734,6 +909,7 @@ impl Database {
             .bind(i64::from(pinned))
             .bind(related_vulnerability_id)
             .bind(confirmation_note)
+            .bind(source_conversation_id.unwrap_or(""))
             .bind(&now)
             .bind(&now)
             .execute(self.pool())
@@ -773,9 +949,8 @@ impl Database {
             .bind(fact_id)
             .execute(self.pool())
             .await?;
-        let insert = format!(
-            "INSERT OR IGNORE INTO {table} (fact_id, {value_column}) VALUES (?, ?)"
-        );
+        let insert =
+            format!("INSERT OR IGNORE INTO {table} (fact_id, {value_column}) VALUES (?, ?)");
         for value in values {
             sqlx::query(&insert)
                 .bind(fact_id)
@@ -894,10 +1069,9 @@ impl Database {
             .await?;
         }
         transaction.commit().await?;
-        let fact = self
-            .get_project_fact_by_id(id)
-            .await?
-            .ok_or_else(|| DatabaseError::Invalid("project fact disappeared during update".into()))?;
+        let fact = self.get_project_fact_by_id(id).await?.ok_or_else(|| {
+            DatabaseError::Invalid("project fact disappeared during update".into())
+        })?;
         if let Some(asset_ids) = update.asset_ids {
             self.replace_fact_links("project_fact_assets", "asset_id", &fact.id, &asset_ids)
                 .await?;
@@ -939,6 +1113,116 @@ impl Database {
         .fetch_all(self.pool())
         .await?;
         Ok(rows.into_iter().map(edge_from_row).collect())
+    }
+
+    pub async fn list_incoming_project_fact_edges(
+        &self,
+        project_id: &str,
+        target_fact_key: &str,
+    ) -> Result<Vec<ProjectFactEdge>, DatabaseError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, project_id, source_fact_key, target_fact_key, edge_type,
+                   confidence, COALESCE(source_conversation_id, '') AS source_conversation_id,
+                   created_at, updated_at
+            FROM project_fact_edges
+            WHERE project_id = ? AND target_fact_key = ?
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )
+        .bind(project_id)
+        .bind(target_fact_key)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().map(edge_from_row).collect())
+    }
+
+    pub async fn list_outgoing_project_fact_edges(
+        &self,
+        project_id: &str,
+        source_fact_key: &str,
+    ) -> Result<Vec<ProjectFactEdge>, DatabaseError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, project_id, source_fact_key, target_fact_key, edge_type,
+                   confidence, COALESCE(source_conversation_id, '') AS source_conversation_id,
+                   created_at, updated_at
+            FROM project_fact_edges
+            WHERE project_id = ? AND source_fact_key = ?
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )
+        .bind(project_id)
+        .bind(source_fact_key)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().map(edge_from_row).collect())
+    }
+
+    pub async fn replace_incoming_project_fact_edges(
+        &self,
+        project_id: &str,
+        target_fact_key: &str,
+        inputs: &[(String, String, String)],
+    ) -> Result<(), DatabaseError> {
+        validate_fact_key(target_fact_key)?;
+        let mut normalized = Vec::with_capacity(inputs.len());
+        let mut seen = std::collections::HashSet::new();
+        for (source, edge_type, confidence) in inputs {
+            let source = source.trim();
+            validate_fact_key(source)?;
+            if source == target_fact_key {
+                return Err(DatabaseError::Invalid(format!(
+                    "project fact edge cannot point to itself: {target_fact_key}"
+                )));
+            }
+            let edge_type = normalize_fact_edge_type(edge_type)?;
+            let confidence = normalize_fact_edge_confidence(confidence);
+            if seen.insert((source.to_owned(), edge_type.clone())) {
+                normalized.push((source.to_owned(), edge_type, confidence));
+            }
+        }
+        let now = sqlite_time_now();
+        let mut transaction = self.pool().begin().await?;
+        sqlx::query("DELETE FROM project_fact_edges WHERE project_id = ? AND target_fact_key = ?")
+            .bind(project_id)
+            .bind(target_fact_key)
+            .execute(&mut *transaction)
+            .await?;
+        for (source, edge_type, confidence) in normalized {
+            let source_conversation_id = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT source_conversation_id FROM project_facts WHERE project_id = ? AND fact_key = ?",
+            )
+            .bind(project_id)
+            .bind(&source)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .flatten()
+            .unwrap_or_default();
+            sqlx::query(
+                r#"
+                INSERT INTO project_fact_edges
+                    (id, project_id, source_fact_key, target_fact_key, edge_type,
+                     confidence, source_conversation_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)
+                ON CONFLICT(project_id, source_fact_key, target_fact_key, edge_type)
+                DO UPDATE SET confidence = excluded.confidence, updated_at = excluded.updated_at
+                "#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(project_id)
+            .bind(&source)
+            .bind(target_fact_key)
+            .bind(&edge_type)
+            .bind(&confidence)
+            .bind(source_conversation_id)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     pub async fn create_project_fact_edge(
@@ -1199,6 +1483,34 @@ pub fn validate_fact_key(key: &str) -> Result<(), DatabaseError> {
         ));
     }
     Ok(())
+}
+
+pub fn normalize_fact_edge_type(value: &str) -> Result<String, DatabaseError> {
+    let edge_type = value.trim().to_ascii_lowercase();
+    if !matches!(
+        edge_type.as_str(),
+        "depends_on"
+            | "leads_to"
+            | "enables"
+            | "exploits"
+            | "discovered_on"
+            | "contains"
+            | "part_of"
+            | "supports"
+    ) {
+        return Err(DatabaseError::Invalid(format!(
+            "unsupported project fact edge type: {value}"
+        )));
+    }
+    Ok(edge_type)
+}
+
+pub fn normalize_fact_edge_confidence(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "confirmed" => "confirmed".into(),
+        "deprecated" => "deprecated".into(),
+        _ => "tentative".into(),
+    }
 }
 
 fn validate_lessons_mode(value: &str) -> Result<(), DatabaseError> {

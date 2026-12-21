@@ -345,7 +345,7 @@ export default function KnowledgeSection() {
                     className="settings-knowledge-panel"
                     extra={(
                         <Space wrap>
-                            <Button onClick={() => navigate('/knowledge-management')}>
+                            <Button onClick={() => navigate('/knowledge?tab=management')}>
                                 {t('settings.knowledge.manage')}
                             </Button>
                             {canWrite ? (

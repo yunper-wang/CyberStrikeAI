@@ -17,7 +17,8 @@ pub enum SessionError {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn load(&self, conversation_id: &str) -> Result<Vec<Message>, SessionError>;
-    async fn append(&self, conversation_id: &str, messages: &[Message]) -> Result<(), SessionError>;
+    async fn append(&self, conversation_id: &str, messages: &[Message])
+    -> Result<(), SessionError>;
 }
 
 #[derive(Default)]
@@ -46,7 +47,11 @@ impl SessionStore for InMemorySessionStore {
         Ok(self.snapshot(conversation_id))
     }
 
-    async fn append(&self, conversation_id: &str, messages: &[Message]) -> Result<(), SessionError> {
+    async fn append(
+        &self,
+        conversation_id: &str,
+        messages: &[Message],
+    ) -> Result<(), SessionError> {
         let mut conversations = self
             .conversations
             .lock()

@@ -13,11 +13,11 @@ knowledge:
   embedding:
     provider: openai
     model: text-embedding-v4
-database:
-  knowledge_db_path: data/knowledge.db
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key: sk-...
 ```
 
-Keep the knowledge DB separate when you want portable reusable indexes.
+When `embedding.base_url` is set, indexing and queries call an OpenAI-compatible `/embeddings` endpoint with Bearer authentication. When it is empty (or provider is `local`), the server uses deterministic local feature vectors for offline operation and tests; semantic quality is lower than a remote embedding model. Knowledge and application data share the same SQLite database.
 
 ## Internal Pipeline
 

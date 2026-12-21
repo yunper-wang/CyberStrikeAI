@@ -12,9 +12,9 @@ import {
     confirmAction, toastError, toastSuccess, JsonViewer
 } from '../../components/ui';
 import { formatDateTime } from '../../lib/format';
-import * as c2 from '../c2-sessions/components/c2-api';
+import * as c2 from '../../components/c2/c2-api';
 import ProfileForm from './ProfileForm';
-import '../c2-sessions/components/c2-shared.css';
+import '../../components/c2/c2-shared.css';
 import './page.css';
 
 const { Text } = Typography;

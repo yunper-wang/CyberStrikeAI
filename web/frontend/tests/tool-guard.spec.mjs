@@ -36,7 +36,7 @@ test.describe('tool-guard editor', () => {
     test('summarizes built-ins, retains exact RE2 and saves an ordered draft with its version', async ({ page, mockApi }, testInfo) => {
         expect(rules).toHaveLength(3);
         seed(mockApi);
-        const main = await visit(page, 'tool-guard');
+        const main = await visit(page, 'security?tab=tool-guard');
         await expect(main.getByText('内置', { exact: true })).toHaveCount(3);
         await expect(main.getByText(/\.gov\.cn/)).toBeVisible();
         await expect(main.locator('textarea')).toHaveCount(0);
@@ -76,7 +76,7 @@ test.describe('tool-guard editor', () => {
 
     test('simple additions, validation, cancellation and single vs full dry runs', async ({ page, mockApi }, testInfo) => {
         seed(mockApi, { enabled: true, rules: [] });
-        const main = await visit(page, 'tool-guard');
+        const main = await visit(page, 'security?tab=tool-guard');
         const editor = page.getByRole('dialog');
         await main.getByRole('button', { name: /添加规则/ }).click();
         await editor.getByRole('button', { name: '添加到列表' }).click();
@@ -129,7 +129,7 @@ test.describe('tool-guard editor', () => {
         seed(mockApi, { enabled: true, rules: [changed, ...rules.slice(1)] });
         mockApi.respond('POST', dryRun, { status: 400, json: { error: 'RE2 校验失败' } });
         mockApi.respond('PUT', path, { status: 409, json: { code: 'tool_guard_conflict', error: '版本冲突' } });
-        const main = await visit(page, 'tool-guard');
+        const main = await visit(page, 'security?tab=tool-guard');
         await expect(main.getByText(changed.pattern)).toBeVisible();
         await screenshot(page, testInfo, 'mobile');
         await main.getByRole('button', { name: '编辑 政府网站保护' }).click();
@@ -152,7 +152,7 @@ test.describe('tool-guard editor', () => {
 
 test('tool-guard read-only can view and test but cannot change rules', async ({ page, mockApi }) => {
     seed(mockApi);
-    const main = await visit(page, 'tool-guard');
+    const main = await visit(page, 'security?tab=tool-guard');
     await expect(main.getByRole('button', { name: /添加规则|保存并生效|^(编辑|删除|上移|下移) / })).toHaveCount(0);
     await expect(main.getByRole('switch', { name: '启用 政府网站保护' })).toBeDisabled();
     mockApi.respond('POST', dryRun, { json: { blocked: true, match: {
@@ -175,7 +175,7 @@ test.describe('tool-guard narrow editor', () => {
             const { common, toolGuard } = JSON.parse(readFileSync(new URL(`../../static/i18n/${lang}.json`, import.meta.url)));
             await page.addInitScript(locale => localStorage.setItem('csai_lang', locale), lang);
             seed(mockApi);
-            const main = await visit(page, 'tool-guard');
+            const main = await visit(page, 'security?tab=tool-guard');
             await main.getByRole('button', { name: common.edit + ' ' + toolGuard.defaultNames[rules[0].id] }).click();
             const editor = page.getByRole('dialog');
             await expect(editor.getByText(toolGuard.government)).toBeVisible();
@@ -193,7 +193,7 @@ test.describe('tool-guard drafts and permission scopes', () => {
 
     test('retains both test formats across edits without carrying over results or submitting again', async ({ page, mockApi }) => {
         seed(mockApi);
-        const main = await visit(page, 'tool-guard');
+        const main = await visit(page, 'security?tab=tool-guard');
         const open = main.getByRole('button', { name: /验证全部规则/ });
         const panel = page.getByRole('dialog');
         const text = panel.getByRole('textbox', { name: '文本或网址' });
@@ -247,7 +247,7 @@ test.describe('tool-guard drafts and permission scopes', () => {
                 permissions: ['config:read', 'config:write'], scope: 'all',
                 permission_scopes: { 'config:read': 'all', 'config:write': scope }
             } });
-            const main = await visit(page, 'tool-guard');
+            const main = await visit(page, 'security?tab=tool-guard');
             await expect(main.getByText(/修改规则需要全局配置写入权限/)).toBeVisible();
             await expect(main.getByRole('button', { name: /添加规则|保存并生效|^(编辑|删除|上移|下移) / })).toHaveCount(0);
             await expect(main.getByRole('switch', { name: '启用调用拦截' })).toBeDisabled();
@@ -265,7 +265,7 @@ test.describe('tool-guard drafts and permission scopes', () => {
     test('scope lookup failure allows reading, refresh restores editing, revoked permission preserves undo', async ({ page, mockApi }) => {
         seed(mockApi);
         mockApi.fail('GET', '/api/rbac/me');
-        const main = await visit(page, 'tool-guard');
+        const main = await visit(page, 'security?tab=tool-guard');
         await expect(main.getByText(/暂时无法确认写入权限/)).toBeVisible();
         await expect(main.getByRole('button', { name: '查看 政府网站保护' })).toBeEnabled();
         await expect(main.getByRole('button', { name: /添加规则/ })).toHaveCount(0);
@@ -288,7 +288,7 @@ test.describe('tool-guard roles without auth:self', () => {
         const profile = mockApi.reads.get('/api/auth/validate');
         profile.scope = 'all';
         profile.permission_scopes = { 'config:write': 'own' };
-        const main = await visit(page, 'tool-guard');
+        const main = await visit(page, 'security?tab=tool-guard');
         await expect(main.getByRole('button', { name: '查看 政府网站保护' })).toBeEnabled();
         await expect(main.getByRole('button', { name: /保存并生效/ })).toHaveCount(0);
         profile.permission_scopes = { 'config:write': 'all' };
@@ -305,7 +305,7 @@ for (const lang of ['en-US', 'ru-RU', 'ar-SA']) {
         const { toolGuard } = JSON.parse(readFileSync(new URL(`../../static/i18n/${lang}.json`, import.meta.url)));
         const custom = { ...rules[0], id: 'custom' };
         seed(mockApi, { enabled: true, rules: [...rules, custom] });
-        const main = await visit(page, 'tool-guard');
+        const main = await visit(page, 'security?tab=tool-guard');
         const names = main.locator('.tool-guard-name strong');
         await expect(names).toHaveCount(4);
         await expect(names).toHaveText([...rules.map(rule => toolGuard.defaultNames[rule.id]), custom.name]);
@@ -333,7 +333,7 @@ test.describe('localized rule edits', () => {
     test('only edited fields are saved when working in English', async ({ page, mockApi }) => {
         await page.addInitScript(() => localStorage.setItem('csai_lang', 'en-US'));
         seed(mockApi);
-        const main = await visit(page, 'tool-guard');
+        const main = await visit(page, 'security?tab=tool-guard');
         const editor = page.getByRole('dialog');
         const edit = main.getByRole('button', { name: 'Edit Government website protection' });
         const apply = editor.getByRole('button', { name: 'Update list' });

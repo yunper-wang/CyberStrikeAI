@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use std::time::Duration;
 use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec};
 use agent_tools::{ToolError, ToolExecutor, ToolRegistry};
 use async_trait::async_trait;
+use base64::Engine;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,18 +32,34 @@ impl BuiltinToolset {
         std::fs::create_dir_all(workspace_root.as_ref())?;
         let root = workspace_root.as_ref().canonicalize()?;
         let mut registry = ToolRegistry::new();
-        registry.register("read_file", Arc::new(ReadFileTool { root: root.clone() }));
-        registry.register("write_file", Arc::new(WriteFileTool { root: root.clone() }));
-        registry.register("list_files", Arc::new(ListFilesTool { root: root.clone() }));
-        registry.register("grep", Arc::new(GrepTool { root: root.clone() }));
+        let read_file: Arc<dyn ToolExecutor> = Arc::new(ReadFileTool { root: root.clone() });
+        let write_file: Arc<dyn ToolExecutor> = Arc::new(WriteFileTool { root: root.clone() });
+        let edit_file: Arc<dyn ToolExecutor> = Arc::new(EditFileTool { root: root.clone() });
+        let list_files: Arc<dyn ToolExecutor> = Arc::new(ListFilesTool { root: root.clone() });
+        let ls: Arc<dyn ToolExecutor> = Arc::new(LsTool { root: root.clone() });
+        let glob: Arc<dyn ToolExecutor> = Arc::new(GlobTool { root: root.clone() });
+        let grep: Arc<dyn ToolExecutor> = Arc::new(GrepTool { root: root.clone() });
+        registry.register("read_file", read_file);
+        registry.register("write_file", write_file);
+        registry.register("edit_file", edit_file);
+        registry.register("list_files", list_files.clone());
+        registry.register("ls", ls);
+        registry.register("glob", glob);
+        registry.register("grep", grep);
         let mut specs = vec![
             read_file_spec(),
             write_file_spec(),
+            edit_file_spec(),
             list_files_spec(),
+            ls_spec(),
+            glob_spec(),
             grep_spec(),
         ];
         if shell_enabled {
-            registry.register("shell", Arc::new(ShellTool { root: root.clone() }));
+            let shell: Arc<dyn ToolExecutor> = Arc::new(ShellTool { root: root.clone() });
+            registry.register("shell", shell.clone());
+            registry.register("execute", shell);
+            specs.push(execute_spec());
             specs.push(shell_spec());
         }
         if network_enabled {
@@ -56,10 +74,14 @@ pub fn builtin_tool_specs(shell_enabled: bool, network_enabled: bool) -> Vec<Too
     let mut specs = vec![
         read_file_spec(),
         write_file_spec(),
+        edit_file_spec(),
         list_files_spec(),
+        ls_spec(),
+        glob_spec(),
         grep_spec(),
     ];
     if shell_enabled {
+        specs.push(execute_spec());
         specs.push(shell_spec());
     }
     if network_enabled {
@@ -74,21 +96,51 @@ struct ReadFileTool {
 
 #[async_trait]
 impl ToolExecutor for ReadFileTool {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         if context.cancel.is_cancelled() {
             return Ok(ToolResult::error("tool call cancelled"));
         }
         let result = async {
             let relative = required_string(&call.arguments, "path")?;
             let path = resolve_existing(&self.root, relative)?;
+            if let Some(mime) = image_mime(&path) {
+                let metadata = tokio::fs::metadata(&path)
+                    .await
+                    .map_err(|error| format!("failed to inspect image: {error}"))?;
+                if !metadata.is_file() {
+                    return Err("path is not a regular file".into());
+                }
+                if metadata.len() > 16 * 1024 * 1024 {
+                    return Err("image exceeds the 16 MiB read limit".into());
+                }
+                let bytes = tokio::fs::read(&path)
+                    .await
+                    .map_err(|error| format!("failed to read image: {error}"))?;
+                let mut tool_result = ToolResult::ok(format!(
+                    "Loaded image {relative} ({mime}, {} bytes)",
+                    bytes.len()
+                ));
+                tool_result.images.push(agent_core::ImageData {
+                    mime_type: mime.to_owned(),
+                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                });
+                tool_result.structured = Some(json!({
+                    "path": relative,
+                    "mimeType": mime,
+                    "image": true,
+                }));
+                return Ok::<ToolResult, String>(tool_result);
+            }
             let limit = call
                 .arguments
                 .get("max_bytes")
                 .and_then(Value::as_u64)
+                .or_else(|| {
+                    call.arguments
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|_| MAX_TEXT_BYTES as u64)
+                })
                 .unwrap_or(DEFAULT_READ_BYTES as u64)
                 .clamp(1, MAX_TEXT_BYTES as u64) as usize;
             let file = tokio::fs::File::open(&path)
@@ -102,14 +154,83 @@ impl ToolExecutor for ReadFileTool {
             let truncated = content.len() > limit;
             content.truncate(limit);
             let text = String::from_utf8_lossy(&content).into_owned();
-            Ok::<_, String>(json!({
+            let offset = call
+                .arguments
+                .get("offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let line_limit = call
+                .arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(2000) as usize;
+            if line_limit == 0 && offset == 1 {
+                let mut result = ToolResult::ok(text.clone());
+                result.structured = Some(json!({
+                    "path": relative,
+                    "content": text,
+                    "truncated": truncated,
+                }));
+                return Ok(result);
+            }
+            let lines = text.lines().collect::<Vec<_>>();
+            let page_limit = if line_limit == 0 { 1000 } else { line_limit };
+            let selected = lines
+                .iter()
+                .skip(offset.saturating_sub(1))
+                .take(page_limit)
+                .copied()
+                .collect::<Vec<_>>();
+            let page = selected.join("\n");
+            let has_more = offset.saturating_sub(1).saturating_add(selected.len()) < lines.len();
+            let mut notice = if has_more || truncated {
+                format!(
+                    "\n[lines {}-{} of {}; next offset {}]",
+                    offset,
+                    offset.saturating_add(selected.len().saturating_sub(1)),
+                    lines.len(),
+                    offset.saturating_add(selected.len())
+                )
+            } else {
+                String::new()
+            };
+            if truncated {
+                notice.push_str("\n[file read truncated by max_bytes]");
+            }
+            let content = format!("{page}{notice}");
+            let mut result = ToolResult::ok(content.clone());
+            result.structured = Some(json!({
                 "path": relative,
-                "content": text,
-                "truncated": truncated,
-            }))
+                "content": content,
+                "offset": offset,
+                "limit": page_limit,
+                "totalLines": lines.len(),
+                "truncated": truncated || has_more,
+            }));
+            Ok(result)
         }
         .await;
-        Ok(json_result(result))
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => Ok(ToolResult::error(error)),
+        }
+    }
+}
+
+fn image_mime(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
     }
 }
 
@@ -119,11 +240,7 @@ struct WriteFileTool {
 
 #[async_trait]
 impl ToolExecutor for WriteFileTool {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         if context.cancel.is_cancelled() {
             return Ok(ToolResult::error("tool call cancelled"));
         }
@@ -158,17 +275,154 @@ impl ToolExecutor for WriteFileTool {
     }
 }
 
+struct EditFileTool {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolExecutor for EditFileTool {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
+        if context.cancel.is_cancelled() {
+            return Ok(ToolResult::error("tool call cancelled"));
+        }
+        let root = self.root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let relative = required_string(&call.arguments, "path")?;
+            let path = resolve_existing(&root, relative)?;
+            let original = std::fs::read_to_string(&path)
+                .map_err(|error| format!("failed to read file: {error}"))?;
+            let crlf = original.contains("\r\n");
+            let normalized = original.replace("\r\n", "\n");
+            let mut edits = Vec::<(String, String)>::new();
+            if let Some(items) = call.arguments.get("edits") {
+                let items = items
+                    .as_array()
+                    .ok_or_else(|| "edits must be an array".to_string())?;
+                if items.is_empty() {
+                    return Err("edits must not be empty".into());
+                }
+                for item in items {
+                    let old_text = item
+                        .get("old_text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "edits entries require old_text".to_string())?;
+                    let new_text = item
+                        .get("new_text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    edits.push((old_text.to_owned(), new_text.to_owned()));
+                }
+            } else {
+                let old_text = call
+                    .arguments
+                    .get("old_text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "old_text is required".to_string())?;
+                let new_text = call
+                    .arguments
+                    .get("new_text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                edits.push((old_text.to_owned(), new_text.to_owned()));
+            }
+            let mut current = normalized.clone();
+            for (old_text, new_text) in &edits {
+                let old_text = old_text.replace("\r\n", "\n");
+                let new_text = new_text.replace("\r\n", "\n");
+                if old_text.is_empty() {
+                    return Err("old_text must not be empty".into());
+                }
+                current = replace_unique(&current, &old_text, &new_text)?;
+            }
+            let summary = edit_summary(relative, &normalized, &current);
+            let final_text = if crlf {
+                current.replace('\n', "\r\n")
+            } else {
+                current
+            };
+            std::fs::write(&path, final_text)
+                .map_err(|error| format!("failed to write file: {error}"))?;
+            Ok::<_, String>(json!({
+                "path": relative,
+                "edits_applied": edits.len(),
+                "summary": summary,
+            }))
+        })
+        .await
+        .map_err(|error| ToolError::Execution(error.to_string()))?;
+        Ok(json_result(result))
+    }
+}
+
+fn replace_unique(content: &str, old_text: &str, new_text: &str) -> Result<String, String> {
+    let matches = content.matches(old_text).count();
+    if matches == 1 {
+        return Ok(content.replacen(old_text, new_text, 1));
+    }
+    let escaped = old_text
+        .split('\n')
+        .map(|line| {
+            format!(
+                "{}[ \\t]*",
+                regex::escape(line.trim_end_matches([' ', '\t']))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\\n");
+    let regex = regex::Regex::new(&escaped)
+        .map_err(|error| format!("failed to build flexible matcher: {error}"))?;
+    let locations = regex.find_iter(content).collect::<Vec<_>>();
+    if locations.len() != 1 {
+        return Err(format!(
+            "old_text must match exactly once (found {})",
+            locations.len()
+        ));
+    }
+    let location = locations[0];
+    let mut output = String::with_capacity(content.len() - location.len() + new_text.len());
+    output.push_str(&content[..location.start()]);
+    output.push_str(new_text);
+    output.push_str(&content[location.end()..]);
+    Ok(output)
+}
+
+fn edit_summary(path: &str, old: &str, new: &str) -> String {
+    if old == new {
+        return format!("Updated {path} (no line changes)");
+    }
+    let old_lines = old.lines().collect::<Vec<_>>();
+    let new_lines = new.lines().collect::<Vec<_>>();
+    let prefix = old_lines
+        .iter()
+        .zip(new_lines.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut output = format!("Updated {path} (first changed line {})\n", prefix + 1);
+    for line in old_lines.iter().skip(prefix.saturating_sub(2)).take(2) {
+        output.push_str("  ");
+        output.push_str(line);
+        output.push('\n');
+    }
+    for line in old_lines.iter().skip(prefix).take(16) {
+        output.push('-');
+        output.push_str(line);
+        output.push('\n');
+    }
+    for line in new_lines.iter().skip(prefix).take(16) {
+        output.push('+');
+        output.push_str(line);
+        output.push('\n');
+    }
+    output.trim_end().to_owned()
+}
+
 struct ListFilesTool {
     root: PathBuf,
 }
 
 #[async_trait]
 impl ToolExecutor for ListFilesTool {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         if context.cancel.is_cancelled() {
             return Ok(ToolResult::error("tool call cancelled"));
         }
@@ -205,17 +459,142 @@ impl ToolExecutor for ListFilesTool {
     }
 }
 
+struct LsTool {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolExecutor for LsTool {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
+        if context.cancel.is_cancelled() {
+            return Ok(ToolResult::error("tool call cancelled"));
+        }
+        let root = self.root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let relative = optional_string(&call.arguments, "path").unwrap_or(".");
+            let path = resolve_existing(&root, relative)?;
+            if !path.is_dir() {
+                return Err("path is not a directory".into());
+            }
+            let mut entries = BTreeMap::<String, Value>::new();
+            for child in std::fs::read_dir(&path)
+                .map_err(|error| format!("failed to list directory: {error}"))?
+                .filter_map(Result::ok)
+            {
+                let name = child.file_name().to_string_lossy().into_owned();
+                let metadata = child.metadata().ok();
+                let directory = metadata.as_ref().is_some_and(|value| value.is_dir());
+                entries.insert(
+                    name.clone(),
+                    json!({
+                        "name": name,
+                        "kind": if directory { "directory" } else { "file" },
+                        "size": metadata.as_ref().map(|value| value.len()).unwrap_or(0),
+                    }),
+                );
+            }
+            Ok::<_, String>(json!({
+                "path": relative,
+                "entries": entries.into_values().collect::<Vec<_>>(),
+            }))
+        })
+        .await
+        .map_err(|error| ToolError::Execution(error.to_string()))?;
+        Ok(json_result(result))
+    }
+}
+
+struct GlobTool {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolExecutor for GlobTool {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
+        if context.cancel.is_cancelled() {
+            return Ok(ToolResult::error("tool call cancelled"));
+        }
+        let root = self.root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let relative = optional_string(&call.arguments, "path").unwrap_or(".");
+            let pattern = required_string(&call.arguments, "pattern")?;
+            let pattern = pattern.replace('\\', "/");
+            if pattern.starts_with('/') {
+                return Err("glob pattern must be relative to path".into());
+            }
+            let start = resolve_existing(&root, relative)?;
+            if !start.is_dir() {
+                return Err("path is not a directory".into());
+            }
+            let files = collect_files(&root, &start, MAX_SEARCH_FILES)?;
+            let mut matches = files
+                .into_iter()
+                .filter_map(|file| {
+                    let path = file
+                        .strip_prefix(&start)
+                        .unwrap_or(&file)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    glob_matches(&pattern, &path).then(|| relative_path(&root, &file))
+                })
+                .collect::<Vec<_>>();
+            matches.sort();
+            Ok::<_, String>(json!({
+                "path": relative,
+                "pattern": pattern,
+                "matches": matches,
+            }))
+        })
+        .await
+        .map_err(|error| ToolError::Execution(error.to_string()))?;
+        Ok(json_result(result))
+    }
+}
+
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    fn segment(pattern: &[&str], path: &[&str]) -> bool {
+        match pattern.first() {
+            None => path.is_empty(),
+            Some(&"**") => (0..=path.len()).any(|index| segment(&pattern[1..], &path[index..])),
+            Some(pattern_segment) => {
+                let Some(path_segment) = path.first() else {
+                    return false;
+                };
+                if path_segment.starts_with('.') && !pattern_segment.starts_with('.') {
+                    return false;
+                }
+                wildcard_match(pattern_segment, path_segment) && segment(&pattern[1..], &path[1..])
+            }
+        }
+    }
+    segment(
+        &pattern.split('/').collect::<Vec<_>>(),
+        &path.split('/').collect::<Vec<_>>(),
+    )
+}
+
+fn wildcard_match(pattern: &str, value: &str) -> bool {
+    fn inner(pattern: &[u8], value: &[u8]) -> bool {
+        match (pattern.first(), value.first()) {
+            (None, None) => true,
+            (Some(b'*'), Some(_)) => inner(&pattern[1..], value) || inner(pattern, &value[1..]),
+            (Some(b'?'), Some(_)) => inner(&pattern[1..], &value[1..]),
+            (Some(&expected), Some(&actual)) if expected == actual => {
+                inner(&pattern[1..], &value[1..])
+            }
+            _ => false,
+        }
+    }
+    inner(pattern.as_bytes(), value.as_bytes())
+}
+
 struct GrepTool {
     root: PathBuf,
 }
 
 #[async_trait]
 impl ToolExecutor for GrepTool {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         if context.cancel.is_cancelled() {
             return Ok(ToolResult::error("tool call cancelled"));
         }
@@ -234,6 +613,9 @@ impl ToolExecutor for GrepTool {
                 .and_then(Value::as_u64)
                 .unwrap_or(100)
                 .clamp(1, 1_000) as usize;
+            let include = optional_string(&call.arguments, "include")
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
             let regex = RegexBuilder::new(pattern)
                 .case_insensitive(!case_sensitive)
                 .build()
@@ -244,6 +626,18 @@ impl ToolExecutor for GrepTool {
             for file in files {
                 if matches.len() >= limit {
                     break;
+                }
+                if let Some(include) = include {
+                    let name = file
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default();
+                    if !include.split(',').any(|pattern| {
+                        let pattern = pattern.trim();
+                        !pattern.is_empty() && wildcard_match(pattern, name)
+                    }) {
+                        continue;
+                    }
                 }
                 let Ok(bytes) = std::fs::read(&file) else {
                     continue;
@@ -259,7 +653,8 @@ impl ToolExecutor for GrepTool {
                         matches.push(json!({
                             "path": relative_path(&root, &file),
                             "line": index + 1,
-                            "text": line.chars().take(500).collect::<String>(),
+                            "text": line.chars().take(4096).collect::<String>(),
+                            "line_truncated": line.chars().count() > 4096,
                         }));
                         if matches.len() >= limit {
                             break;
@@ -284,11 +679,7 @@ struct ShellTool {
 
 #[async_trait]
 impl ToolExecutor for ShellTool {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         if context.cancel.is_cancelled() {
             return Ok(ToolResult::error("tool call cancelled"));
         }
@@ -301,20 +692,44 @@ impl ToolExecutor for ShellTool {
         let timeout_seconds = call
             .arguments
             .get("timeout_seconds")
+            .or_else(|| call.arguments.get("timeout"))
             .and_then(Value::as_u64)
             .unwrap_or(60)
             .clamp(1, 300);
-        let mut process = if cfg!(windows) {
+        let output_limit = call
+            .arguments
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(256 * 1024)
+            .clamp(1, 2 * 1024 * 1024) as usize;
+        let cwd = match optional_string(&call.arguments, "cwd") {
+            Some(cwd) => match resolve_existing(&self.root, cwd) {
+                Ok(path) if path.is_dir() => path,
+                Ok(_) => return Ok(ToolResult::error("cwd is not a directory")),
+                Err(error) => return Ok(ToolResult::error(error)),
+            },
+            None => self.root.clone(),
+        };
+        let (mut process, process_group) = if cfg!(windows) {
             let mut process = tokio::process::Command::new("cmd");
             process.arg("/C").arg(command);
-            process
+            (process, false)
         } else {
-            let mut process = tokio::process::Command::new("/bin/sh");
-            process.arg("-c").arg(command);
-            process
+            let setsid_available =
+                Path::new("/usr/bin/setsid").exists() || Path::new("/bin/setsid").exists();
+            let process = if setsid_available {
+                let mut process = tokio::process::Command::new("setsid");
+                process.arg("/bin/sh").arg("-c").arg(command);
+                process
+            } else {
+                let mut process = tokio::process::Command::new("/bin/sh");
+                process.arg("-c").arg(command);
+                process
+            };
+            (process, setsid_available)
         };
         process
-            .current_dir(&self.root)
+            .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -322,29 +737,32 @@ impl ToolExecutor for ShellTool {
         let mut child = process
             .spawn()
             .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let child_id = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let stdout_task = tokio::spawn(read_limited(stdout, 1024 * 1024));
-        let stderr_task = tokio::spawn(read_limited(stderr, 1024 * 1024));
+        let stdout_task = tokio::spawn(read_limited(stdout, output_limit));
+        let stderr_task = tokio::spawn(read_limited(stderr, output_limit));
         let status = tokio::select! {
             status = child.wait() => status.map_err(|error| ToolError::Execution(error.to_string()))?,
             _ = tokio::time::sleep(Duration::from_secs(timeout_seconds)) => {
-                let _ = child.kill().await;
+                terminate_process_tree(&mut child, child_id, process_group).await;
                 let _ = child.wait().await;
                 return Ok(ToolResult::error(format!("command timed out after {timeout_seconds} seconds")));
             }
             _ = context.cancel.cancelled() => {
-                let _ = child.kill().await;
+                terminate_process_tree(&mut child, child_id, process_group).await;
                 let _ = child.wait().await;
                 return Ok(ToolResult::error("tool call cancelled"));
             }
         };
-        let (stdout, _) = stdout_task.await.unwrap_or_default();
-        let (stderr, _) = stderr_task.await.unwrap_or_default();
+        let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
+        let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
+        let truncated = stdout_truncated || stderr_truncated;
         let result = json!({
             "exit_code": status.code().unwrap_or(-1),
             "stdout": String::from_utf8_lossy(&stdout),
             "stderr": String::from_utf8_lossy(&stderr),
+            "truncated": truncated,
         });
         let mut result = ToolResult::ok(result.to_string());
         result.structured = Some(result_json_with_success(&result.content));
@@ -355,22 +773,46 @@ impl ToolExecutor for ShellTool {
     }
 }
 
+async fn terminate_process_tree(
+    child: &mut tokio::process::Child,
+    child_id: Option<u32>,
+    process_group: bool,
+) {
+    #[cfg(unix)]
+    if process_group && let Some(pid) = child_id {
+        let pid = pid.to_string();
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .status()
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status()
+            .await;
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child_id {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+}
+
 struct HttpFetchTool;
 
 #[async_trait]
 impl ToolExecutor for HttpFetchTool {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         if context.cancel.is_cancelled() {
             return Ok(ToolResult::error("tool call cancelled"));
         }
         let result = async {
             let raw_url = required_string(&call.arguments, "url")?;
-            let url = reqwest::Url::parse(raw_url)
-                .map_err(|error| format!("invalid URL: {error}"))?;
+            let url =
+                reqwest::Url::parse(raw_url).map_err(|error| format!("invalid URL: {error}"))?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err("only http and https URLs are supported".into());
             }
@@ -407,11 +849,7 @@ impl ToolExecutor for HttpFetchTool {
                 .to_owned();
             let mut body = Vec::new();
             let mut truncated = false;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|error| error.to_string())?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
                 let remaining = max_bytes.saturating_sub(body.len());
                 if chunk.len() > remaining {
                     body.extend_from_slice(&chunk[..remaining]);
@@ -483,9 +921,12 @@ fn optional_string<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
 fn ensure_relative(raw: &str) -> Result<PathBuf, String> {
     let path = Path::new(raw);
     if path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         return Err("path must stay inside the workspace".into());
     }
@@ -608,12 +1049,45 @@ fn relative_path(root: &Path, path: &Path) -> String {
 fn read_file_spec() -> ToolSpec {
     ToolSpec {
         name: "read_file".into(),
-        description: "Read a UTF-8 or binary file from the workspace with bounded output.".into(),
+        description: "Read a text file with 1-based line offset/limit pagination, or load a supported PNG/JPEG/GIF/WebP image for vision analysis.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Workspace-relative path" },
+                "offset": { "type": "integer", "minimum": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000 },
                 "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_TEXT_BYTES }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        output_schema: None,
+    }
+}
+
+fn edit_file_spec() -> ToolSpec {
+    ToolSpec {
+        name: "edit_file".into(),
+        description: "Replace exact text in a file. Supports one old_text/new_text pair or a batch edits array, preserves CRLF, requires each old_text to match uniquely, and returns a change summary.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "old_text": { "type": "string" },
+                "new_text": { "type": "string" },
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": { "type": "string" },
+                            "new_text": { "type": "string" }
+                        },
+                        "required": ["old_text", "new_text"],
+                        "additionalProperties": false
+                    }
+                }
             },
             "required": ["path"],
             "additionalProperties": false
@@ -656,6 +1130,38 @@ fn list_files_spec() -> ToolSpec {
     }
 }
 
+fn ls_spec() -> ToolSpec {
+    ToolSpec {
+        name: "ls".into(),
+        description: "List the immediate entries of a workspace directory.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "default": "." }
+            },
+            "additionalProperties": false
+        }),
+        output_schema: None,
+    }
+}
+
+fn glob_spec() -> ToolSpec {
+    ToolSpec {
+        name: "glob".into(),
+        description: "Find files recursively using filename or path glob patterns, including * and ** wildcards.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "default": "." },
+                "pattern": { "type": "string", "minLength": 1 }
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        }),
+        output_schema: None,
+    }
+}
+
 fn grep_spec() -> ToolSpec {
     ToolSpec {
         name: "grep".into(),
@@ -665,10 +1171,30 @@ fn grep_spec() -> ToolSpec {
             "properties": {
                 "pattern": { "type": "string" },
                 "path": { "type": "string", "default": "." },
+                "include": { "type": "string" },
                 "case_sensitive": { "type": "boolean", "default": false },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
             },
             "required": ["pattern"],
+            "additionalProperties": false
+        }),
+        output_schema: None,
+    }
+}
+
+fn execute_spec() -> ToolSpec {
+    ToolSpec {
+        name: "execute".into(),
+        description: "Execute a shell command in the workspace with bounded output, a timeout, and process-tree cancellation.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "minLength": 1 },
+                "cwd": { "type": "string" },
+                "timeout": { "type": "integer", "minimum": 1, "maximum": 300 },
+                "max_bytes": { "type": "integer", "minimum": 1, "maximum": 2097152 }
+            },
+            "required": ["command"],
             "additionalProperties": false
         }),
         output_schema: None,
@@ -720,12 +1246,20 @@ mod tests {
         ToolContext {
             run_id: "run".into(),
             conversation_id: "conversation".into(),
+            resource_conversation_id: None,
             call_id: "call".into(),
             execution_id: "run:call".into(),
             cancel: CancellationToken::new(),
             session_entry_id: None,
+            events: None,
             model: None,
             tools: None,
+            orchestration: None,
+            orchestration_requires_plan: true,
+            specialists: Vec::new(),
+            owner_user_id: None,
+            project_id: None,
+            task_call_budget: None,
         }
     }
 
@@ -761,13 +1295,13 @@ mod tests {
             )
             .await;
         assert!(!read.is_error);
-        assert_eq!(read.structured.as_ref().unwrap()["content"], "alpha\nbravo\n");
+        assert_eq!(
+            read.structured.as_ref().unwrap()["content"],
+            "alpha\nbravo\n"
+        );
         let search = tools
             .registry
-            .execute(
-                call("grep", json!({ "pattern": "^BRAVO$" })),
-                context(),
-            )
+            .execute(call("grep", json!({ "pattern": "^BRAVO$" })), context())
             .await;
         assert!(!search.is_error, "{}", search.content);
         assert_eq!(

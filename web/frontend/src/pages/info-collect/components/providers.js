@@ -81,13 +81,6 @@ export function providerConfig(provider) {
     return INFO_PROVIDERS[provider] || INFO_PROVIDERS.fofa;
 }
 
-export function splitFields(raw) {
-    return String(raw || '')
-        .split(',')
-        .map(field => field.trim())
-        .filter(Boolean);
-}
-
 export function defaultVisibleFields(fields, limit = 5) {
     const preferred = ['host', 'ip', 'port', 'domain', 'title', 'protocol', 'server', 'country', 'city'];
     const picked = preferred.filter(field => fields.includes(field));

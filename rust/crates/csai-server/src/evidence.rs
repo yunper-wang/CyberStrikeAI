@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 use sqlx::{QueryBuilder, Row, Sqlite};
 use uuid::Uuid;
 
-use crate::server::{ApiError, AppState, Authenticated, persist_config_document};
+use crate::server::{
+    ApiError, AppState, Authenticated, ensure_permission as require,
+};
+use crate::server::config::persist_config_document;
 
 const DEFAULT_RETENTION_DAYS: u32 = 7;
 const DEFAULT_MAX_BODY_BYTES: u32 = 256 * 1024;
@@ -224,33 +227,20 @@ fn permission_scope(session: &crate::auth::Session, permission: &str) -> String 
         .unwrap_or_else(|| session.scope.clone())
 }
 
-fn require(session: &crate::auth::Session, permission: &str) -> Result<(), ApiError> {
-    if session.has_permission(permission) {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden(format!(
-            "missing permission: {permission}"
-        )))
-    }
-}
-
 async fn ensure_conversation_access(
     state: &AppState,
     session: &crate::auth::Session,
     conversation_id: &str,
 ) -> Result<(), ApiError> {
-    if conversation_id.is_empty() {
-        return Ok(());
-    }
     let scope = permission_scope(session, "monitor:read");
-    if !state
-        .db
-        .user_can_access(&session.user.id, &scope, "conversation", conversation_id)
-        .await?
-    {
-        return Err(ApiError::Forbidden("conversation access denied".into()));
-    }
-    Ok(())
+    crate::access::ensure_conversation_access(
+        state,
+        session,
+        conversation_id,
+        Some(&scope),
+        crate::access::MissingResource::Allow,
+    )
+    .await
 }
 
 async fn ensure_project_access(
@@ -258,21 +248,15 @@ async fn ensure_project_access(
     session: &crate::auth::Session,
     project_id: &str,
 ) -> Result<(), ApiError> {
-    if project_id.is_empty() {
-        return Ok(());
-    }
-    if state.db.get_project(project_id).await?.is_none() {
-        return Ok(());
-    }
     let scope = permission_scope(session, "project:read");
-    if !state
-        .db
-        .user_can_access_project(&session.user.id, &scope, project_id)
-        .await?
-    {
-        return Err(ApiError::Forbidden("project access denied".into()));
-    }
-    Ok(())
+    crate::access::ensure_project_access(
+        state,
+        session,
+        project_id,
+        Some(&scope),
+        crate::access::MissingResource::Allow,
+    )
+    .await
 }
 
 pub fn operations_config(state: &AppState) -> OperationsConfig {
@@ -306,8 +290,9 @@ pub async fn update_operations(
 ) -> Result<Json<OperationsConfig>, ApiError> {
     require(&authenticated.0, "config:write")?;
     let next = payload.validate()?;
-    let yaml = serde_yaml::to_value(&next)
-        .map_err(|error| ApiError::Internal(format!("failed to encode operations config: {error}")))?;
+    let yaml = serde_yaml::to_value(&next).map_err(|error| {
+        ApiError::Internal(format!("failed to encode operations config: {error}"))
+    })?;
     let mut document = state
         .config_document
         .write()
@@ -368,6 +353,18 @@ pub async fn operations_health(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "config:read")?;
     let config = operations_config(&state);
+    let prompt_guard_enabled = state
+        .config_document
+        .read()
+        .ok()
+        .and_then(|document| {
+            document
+                .get("multi_agent")
+                .and_then(|section| section.get("runtime"))
+                .and_then(|runtime| runtime.get("prompt_guard_tool_results"))
+                .and_then(serde_yaml::Value::as_bool)
+        })
+        .unwrap_or(false);
     let mut sandbox = docker_status().await;
     if let Some(object) = sandbox.as_object_mut() {
         object.insert("network_mode".into(), json!(config.sandbox.network));
@@ -394,26 +391,65 @@ pub async fn operations_health(
     } else {
         "off".into()
     };
+    let noise_governor = state.noise_governor.snapshot().await;
+    let external_mcp_trust = crate::external_mcp::trust_summary(&state).await;
+    let http_tool_evidence_mode = if config.record_http {
+        "enforced (http_request / web_fetch)"
+    } else {
+        "off"
+    };
     let entries = [
         ("chat", "普通对话", "runtime + host tools"),
+        ("multi_agent", "多代理", "subagents inherit session authority"),
         ("workflow", "工作流", "runtime + host tools"),
         ("deep_assessment", "深度测评", "task + project scope"),
         ("batch_task", "批量任务", "bound project scope"),
+        ("robot", "机器人入口", "single/multi-agent runtime"),
+        ("direct_mcp", "内置/YAML MCP", "host tool authorization"),
         ("manual_repeater", "手动 HTTP 重发器", "agent:execute"),
-        ("external_mcp", "外部 MCP", "global configuration"),
+        ("external_mcp", "外部 MCP", "external process or remote server"),
+        ("plugin_import", "浏览器/Burp 证据导入", "passive evidence import"),
     ]
     .into_iter()
     .map(|(entry, label, note)| {
         json!({
             "entry": entry,
             "label": label,
-            "rbac": "enforced",
-            "hitl": if entry == "external_mcp" { "enforced via runtime" } else { "enforced" },
-            "scope_exclude": if entry == "external_mcp" { "host managed" } else { "enforced (bound project)" },
-            "strict_targets": "opt-in per project",
-            "noise_governor": if entry == "external_mcp" { "not enforced externally" } else { "runtime shared per host" },
-            "http_evidence": if entry == "external_mcp" { "not captured automatically" } else { http_evidence_mode },
-            "sandbox": if entry == "external_mcp" { "host / remote" } else { sandbox_mode.as_str() },
+            "rbac": match entry {
+                "external_mcp" => "enforced (global)",
+                "manual_repeater" | "plugin_import" => "enforced (agent:execute)",
+                _ => "enforced",
+            },
+            "hitl": match entry {
+                "external_mcp" => "enforced via runtime",
+                "manual_repeater" => "human-initiated",
+                "plugin_import" => "n/a (passive import)",
+                _ => "enforced",
+            },
+            "scope_exclude": match entry {
+                "plugin_import" => "n/a (passive import)",
+                "external_mcp" => "host managed",
+                _ => "enforced (bound project)",
+            },
+            "strict_targets": if entry == "plugin_import" { "n/a (passive import)" } else { "opt-in per project" },
+            "noise_governor": match entry {
+                "external_mcp" => "not enforced externally",
+                "plugin_import" => "n/a",
+                "manual_repeater" => "runtime (shared per-host)",
+                _ => "runtime shared per host",
+            },
+            "http_evidence": match entry {
+                "external_mcp" => "not captured automatically",
+                "plugin_import" => "explicit import always saved",
+                "chat" | "multi_agent" | "deep_assessment" | "workflow" | "batch_task" | "robot" | "direct_mcp" => http_tool_evidence_mode,
+                _ => http_evidence_mode,
+            },
+            "sandbox": match entry {
+                "external_mcp" => "host / remote (outside container)",
+                "plugin_import" => "n/a",
+                "manual_repeater" => "Rust host network",
+                _ => sandbox_mode.as_str(),
+            },
             "notes": note,
         })
     })
@@ -428,7 +464,7 @@ pub async fn operations_health(
             "script_review": config.script_review,
             "allow_private_http": config.allow_private_http,
             "sandbox_enabled": config.sandbox.enabled,
-            "prompt_guard_tool_result": false,
+            "prompt_guard_tool_result": prompt_guard_enabled,
         },
         "backup_posture": {
             "encrypted_export_required": true,
@@ -437,19 +473,8 @@ pub async fn operations_health(
             "local_secret_key_present": local_key,
         },
         "sandbox": sandbox,
-        "noise_governor": {
-            "active_hosts": 0,
-            "active_backoffs": 0,
-            "total_throttled": 0,
-            "hosts": [],
-        },
-        "external_mcp_trust": {
-            "configured": 0,
-            "trusted": 0,
-            "drifted": 0,
-            "unreviewed": 0,
-            "drifted_servers": [],
-        },
+        "noise_governor": noise_governor,
+        "external_mcp_trust": external_mcp_trust,
         "entry_matrix": entries,
     })))
 }
@@ -552,8 +577,9 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<EvidenceRecord, ApiE
     let provenance = if provenance_raw.trim().is_empty() {
         EvidenceProvenance::default()
     } else {
-        serde_json::from_str(&provenance_raw)
-            .map_err(|error| ApiError::Internal(format!("evidence provenance is invalid: {error}")))?
+        serde_json::from_str(&provenance_raw).map_err(|error| {
+            ApiError::Internal(format!("evidence provenance is invalid: {error}"))
+        })?
     };
     Ok(EvidenceRecord {
         id: row.get("id"),
@@ -673,10 +699,14 @@ pub async fn list_evidence(
         builder.push("e.kind = ").push_bind(kind);
     }
     if !conversation_id.is_empty() {
-        builder.push(" AND e.conversation_id = ").push_bind(conversation_id);
+        builder
+            .push(" AND e.conversation_id = ")
+            .push_bind(conversation_id);
     }
     if !execution_id.is_empty() {
-        builder.push(" AND e.execution_id = ").push_bind(execution_id);
+        builder
+            .push(" AND e.execution_id = ")
+            .push_bind(execution_id);
     }
     if !vulnerability_id.is_empty() {
         builder
@@ -882,9 +912,7 @@ fn is_private_ip(ip: IpAddr) -> bool {
 
 async fn validate_target(url: &reqwest::Url, allow_private: bool) -> Result<(), ApiError> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(ApiError::BadRequest(
-            "仅支持有效的 http(s) 请求地址".into(),
-        ));
+        return Err(ApiError::BadRequest("仅支持有效的 http(s) 请求地址".into()));
     }
     if allow_private {
         return Ok(());
@@ -895,7 +923,9 @@ async fn validate_target(url: &reqwest::Url, allow_private: bool) -> Result<(), 
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(raw_host);
     let domain = host.trim_end_matches('.');
-    if domain.eq_ignore_ascii_case("localhost") || domain.to_ascii_lowercase().ends_with(".localhost") {
+    if domain.eq_ignore_ascii_case("localhost")
+        || domain.to_ascii_lowercase().ends_with(".localhost")
+    {
         return Err(ApiError::Forbidden(
             "未开启 allow_private_http，禁止访问私网或本机地址".into(),
         ));
@@ -932,8 +962,9 @@ async fn store_evidence(
     payload: EvidencePayload,
     provenance: EvidenceProvenance,
 ) -> Result<String, ApiError> {
-    let plaintext = serde_json::to_string(&payload)
-        .map_err(|error| ApiError::Internal(format!("failed to encode evidence payload: {error}")))?;
+    let plaintext = serde_json::to_string(&payload).map_err(|error| {
+        ApiError::Internal(format!("failed to encode evidence payload: {error}"))
+    })?;
     let digest = hex::encode(Sha256::digest(plaintext.as_bytes()));
     let sealed = crate::secrets::encrypt_for_state(state, &plaintext)?;
     let provenance_json = serde_json::to_string(&provenance)
@@ -1035,12 +1066,23 @@ pub(crate) async fn send_request(
         request.project_id.as_deref(),
     )
     .await?;
-    if let Some(replay) = request.replay_of.as_deref().filter(|value| !value.trim().is_empty()) {
+    if let Some(replay) = request
+        .replay_of
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
         let original = load_authorized_record(&state, &authenticated.0, replay, false).await?;
         if original.kind != "http" {
             return Err(ApiError::Conflict("只能重发 HTTP 证据".into()));
         }
     }
+    let noise_profile =
+        crate::noise_governor::resolve_profile(&state, &conversation_id, &project_id).await;
+    let request_host = url.host_str().unwrap_or_default().to_owned();
+    let _noise_permit = state
+        .noise_governor
+        .acquire(&request_host, &noise_profile)
+        .await;
     let request_headers = parse_flexible_headers(&request.headers);
     let timeout = request.timeout_seconds.unwrap_or(30).clamp(1, 120);
     let client = reqwest::Client::builder()
@@ -1068,13 +1110,24 @@ pub(crate) async fn send_request(
         .await
         .map_err(|error| ApiError::BadGateway(format!("HTTP 请求失败: {error}")))?;
     let status = response.status().as_u16() as i64;
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    state
+        .noise_governor
+        .observe_response(&request_host, status as u16, &retry_after)
+        .await;
     let response_headers = headers_to_map(response.headers());
     let max_bytes = config.max_body_bytes as usize;
     let mut response_body = Vec::new();
     let mut truncated = false;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| ApiError::BadGateway(format!("读取响应失败: {error}")))?;
+        let chunk =
+            chunk.map_err(|error| ApiError::BadGateway(format!("读取响应失败: {error}")))?;
         let remaining = max_bytes.saturating_sub(response_body.len());
         if chunk.len() > remaining {
             response_body.extend_from_slice(&chunk[..remaining]);
@@ -1176,9 +1229,7 @@ pub(crate) async fn import_evidence(
     let url = reqwest::Url::parse(request.url.trim())
         .map_err(|_| ApiError::BadRequest("仅支持导入有效的 http(s) URL".into()))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(ApiError::BadRequest(
-            "仅支持导入有效的 http(s) URL".into(),
-        ));
+        return Err(ApiError::BadRequest("仅支持导入有效的 http(s) URL".into()));
     }
     let method = if request.method.trim().is_empty() {
         "GET"
@@ -1208,8 +1259,10 @@ pub(crate) async fn import_evidence(
         request.project_id.as_deref(),
     )
     .await?;
-    let (request_headers, request_redacted) = redact_headers(&parse_flexible_headers(&request.request_headers));
-    let (response_headers, response_redacted) = redact_headers(&parse_flexible_headers(&request.response_headers));
+    let (request_headers, request_redacted) =
+        redact_headers(&parse_flexible_headers(&request.request_headers));
+    let (response_headers, response_redacted) =
+        redact_headers(&parse_flexible_headers(&request.response_headers));
     let mut transforms = Vec::new();
     if request.truncated {
         transforms.push("truncated".into());
@@ -1299,8 +1352,7 @@ pub(crate) async fn bind_evidence(
         || archived
         || (record.source == "web_fetch" && request.role != "supporting")
         || !((!record.project_id.is_empty() && record.project_id == vuln_project)
-            || (!record.conversation_id.is_empty()
-                && record.conversation_id == vuln_conversation))
+            || (!record.conversation_id.is_empty() && record.conversation_id == vuln_conversation))
     {
         return Err(ApiError::Conflict(
             "仅可关联同项目或同对话的 HTTP 证据，归档漏洞只读".into(),
@@ -1321,6 +1373,243 @@ pub(crate) async fn bind_evidence(
     .execute(state.db.pool())
     .await?;
     Ok(Json(json!({ "success": true })))
+}
+
+pub(crate) async fn execute_http_tool(
+    state: &AppState,
+    session: crate::auth::Session,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, ApiError> {
+    match name {
+        "http_request" => {
+            let request: EvidenceRequest = serde_json::from_value(arguments.clone())
+                .map_err(|error| ApiError::BadRequest(format!("invalid arguments: {error}")))?;
+            let Json(value) =
+                send_request(State(state.clone()), Authenticated(session), Json(request)).await?;
+            Ok(value)
+        }
+        "web_fetch" => web_fetch_tool(state, session, arguments).await,
+        "read_http_evidence" => {
+            require(&session, "agent:execute")?;
+            let id = arguments
+                .get("evidence_id")
+                .or_else(|| arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| ApiError::BadRequest("evidence_id is required".into()))?;
+            let record = load_authorized_record(state, &session, id, true).await?;
+            let payload = record.payload.clone();
+            let request_text = payload
+                .as_ref()
+                .map(|payload| payload.request_body.clone())
+                .unwrap_or_default();
+            let response_text = payload
+                .as_ref()
+                .map(|payload| payload.response_body.clone())
+                .unwrap_or_default();
+            Ok(json!({
+                "record": record,
+                "request_text": request_text,
+                "response_text": response_text,
+            }))
+        }
+        "bind_http_evidence" => {
+            require(&session, "agent:execute")?;
+            let id = arguments
+                .get("evidence_id")
+                .or_else(|| arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| ApiError::BadRequest("evidence_id is required".into()))?;
+            let request = BindRequest {
+                vulnerability_id: arguments
+                    .get("vulnerability_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                role: arguments
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("proof")
+                    .trim()
+                    .to_owned(),
+                note: arguments
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(2000)
+                    .collect(),
+            };
+            if request.vulnerability_id.is_empty() {
+                return Err(ApiError::BadRequest("vulnerability_id is required".into()));
+            }
+            let Json(value) = bind_evidence(
+                State(state.clone()),
+                Authenticated(session),
+                Path(id.to_owned()),
+                Json(request),
+            )
+            .await?;
+            Ok(value)
+        }
+        _ => Err(ApiError::BadRequest(format!(
+            "unsupported HTTP tool: {name}"
+        ))),
+    }
+}
+
+async fn web_fetch_tool(
+    state: &AppState,
+    session: crate::auth::Session,
+    arguments: &Value,
+) -> Result<Value, ApiError> {
+    require(&session, "agent:execute")?;
+    let config = operations_config(state);
+    if !config.fetch_enabled {
+        return Err(ApiError::Forbidden(
+            "web_fetch is disabled; enable operations.fetch_enabled first".into(),
+        ));
+    }
+    let url_text = arguments
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("url is required".into()))?;
+    let url =
+        reqwest::Url::parse(url_text).map_err(|_| ApiError::BadRequest("invalid url".into()))?;
+    validate_target(&url, false).await?;
+    let conversation_id = arguments
+        .get("conversationId")
+        .or_else(|| arguments.get("conversation_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let project_id = arguments
+        .get("projectId")
+        .or_else(|| arguments.get("project_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let noise_profile =
+        crate::noise_governor::resolve_profile(state, conversation_id, project_id).await;
+    let request_host = url.host_str().unwrap_or_default().to_owned();
+    let _noise_permit = state
+        .noise_governor
+        .acquire(&request_host, &noise_profile)
+        .await;
+    let timeout = arguments
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .clamp(1, 120);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .timeout(Duration::from_secs(timeout))
+        .user_agent("Mozilla/5.0 (compatible; CyberStrikeAI/1.0)")
+        .build()
+        .map_err(|error| ApiError::Internal(format!("failed to build HTTP client: {error}")))?;
+    let started = Instant::now();
+    let response = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|error| ApiError::BadGateway(format!("web fetch failed: {error}")))?;
+    let status = response.status().as_u16() as i64;
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    state
+        .noise_governor
+        .observe_response(&request_host, status as u16, &retry_after)
+        .await;
+    let response_headers = headers_to_map(response.headers());
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let max_bytes = config.max_body_bytes as usize;
+    let mut body = Vec::new();
+    let mut truncated = false;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|error| ApiError::BadGateway(format!("failed to read response: {error}")))?;
+        let remaining = max_bytes.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+        if body.len() >= max_bytes {
+            truncated = true;
+            break;
+        }
+    }
+    let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    let (redacted_headers, headers_redacted) = redact_headers(&response_headers);
+    let mut transforms = Vec::new();
+    if truncated {
+        transforms.push("truncated".into());
+    }
+    if headers_redacted {
+        transforms.push("headers_redacted".into());
+    }
+    let provenance = EvidenceProvenance {
+        capture_mode: "web_fetch".into(),
+        importer: String::new(),
+        client_truncated: false,
+        headers_redacted,
+        body_redacted: false,
+        transforms,
+        note: String::new(),
+    };
+    let mut record = EvidenceRecord {
+        id: Uuid::new_v4().to_string(),
+        owner_id: session.user.id.clone(),
+        project_id: String::new(),
+        conversation_id: String::new(),
+        execution_id: String::new(),
+        kind: "http".into(),
+        source: "web_fetch".into(),
+        method: "GET".into(),
+        url: safe_url(url.as_str()),
+        status,
+        duration_ms,
+        truncated,
+        sha256: String::new(),
+        created_at: now_rfc3339(),
+        payload: None,
+        provenance: EvidenceProvenance::default(),
+        bindings: Vec::new(),
+    };
+    let content = String::from_utf8_lossy(&body).into_owned();
+    let payload = EvidencePayload {
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        response_headers: redacted_headers,
+        response_body: content.clone(),
+    };
+    let evidence_id = store_evidence(state, &mut record, payload, provenance).await?;
+    Ok(json!({
+        "evidence_id": evidence_id,
+        "url": record.url,
+        "status": status,
+        "content_type": content_type,
+        "duration_ms": duration_ms,
+        "truncated": truncated,
+        "sha256": record.sha256,
+        "content": content,
+    }))
 }
 
 pub async fn delete_evidence(
@@ -1358,11 +1647,7 @@ pub async fn review_timeline(
     Query(query): Query<ReviewQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "monitor:read")?;
-    let conversation_id = query
-        .conversation_id
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+    let conversation_id = query.conversation_id.unwrap_or_default().trim().to_owned();
     if conversation_id.is_empty() {
         return Err(ApiError::BadRequest("请提供 conversation_id".into()));
     }
@@ -1501,10 +1786,7 @@ pub async fn review_timeline(
         object.insert("hitl_rejected".into(), json!(rejected));
         object.insert("http_evidence_count".into(), json!(evidence_count));
         object.insert("vulnerabilities_count".into(), json!(vulnerability_count));
-        object.insert(
-            "all_stopped".into(),
-            json!(running == 0 && pending == 0),
-        );
+        object.insert("all_stopped".into(), json!(running == 0 && pending == 0));
     }
     Ok(Json(json!({ "summary": summary, "events": events })))
 }

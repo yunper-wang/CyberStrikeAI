@@ -11,7 +11,7 @@ test.describe('global operations',()=>{
  test('opens scoped evidence and sends an edited replay only on explicit submit',async({page,mockApi})=>{
   const record={id:'fixture-evidence',kind:'http',source:'http_request',method:'GET',url:'https://example.com/a?b=%2f',status:200,duration_ms:20,sha256:'fixturehash',created_at:'2026-12-09T00:00:00Z',conversation_id:'fixture-conversation',payload:{request_headers:{Authorization:['[REDACTED]']},response_headers:{'Content-Type':['text/plain']}}};
   mockApi.respond('GET','/api/evidence',{json:{items:[record],next_offset:1,has_more:false}});mockApi.respond('GET','/api/evidence/fixture-evidence',{json:{record,request_text:'',response_text:'original response'}});mockApi.respond('POST','/api/evidence/request',{json:{status:200,duration_ms:12}});
-  const main=await visit(page,'evidence');await main.getByRole('button',{name:'GET https://example.com/a?b=%2f'}).click();await page.getByRole('button',{name:'编辑并重发'}).click();expect(mockApi.calls('POST','/api/evidence/request')).toHaveLength(0);await page.getByRole('button',{name:'发送一次'}).click();
+  const main=await visit(page,'mcp?tab=evidence');await main.getByRole('button',{name:'GET https://example.com/a?b=%2f'}).click();await page.getByRole('button',{name:'编辑并重发'}).click();expect(mockApi.calls('POST','/api/evidence/request')).toHaveLength(0);await page.getByRole('button',{name:'发送一次'}).click();
   await expect.poll(()=>mockApi.calls('POST','/api/evidence/request').length).toBe(1);expect(mockApi.calls('POST','/api/evidence/request')[0].body).toMatchObject({method:'GET',url:'https://example.com/a?b=%2f',headers:{},replay_of:'fixture-evidence'});
  });
  test('backup UI requires manual offline restore and never applies on upload',async({page})=>{

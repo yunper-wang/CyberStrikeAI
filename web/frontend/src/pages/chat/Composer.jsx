@@ -56,13 +56,13 @@ export default function Composer({
     const modeOptions = useMemo(() => [
         {
             value: 'single',
-            title: t('chat.agentModePiSingle', null, '单代理'),
-            description: t('chat.agentModePiSingleHint', null, '使用设置中选择的 Pi 或兼容运行时执行单代理任务')
+            title: t('chat.agentModeRuntimeSingle', null, '单代理'),
+            description: t('chat.agentModeRuntimeSingleHint', null, '使用设置中选择的 Agent 运行时执行单代理任务')
         },
         {
             value: 'deep',
             title: t('chat.agentModeDeep', null, 'Deep（DeepAgent）'),
-            description: t('chat.agentModeDeepHint', null, 'Pi 多代理，适合复杂安全测试、多阶段 task 子代理委派与汇总')
+            description: t('chat.agentModeDeepHint', null, '多代理，适合复杂安全测试、多阶段 task 子代理委派与汇总')
         },
         {
             value: 'plan_execute',

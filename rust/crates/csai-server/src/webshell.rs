@@ -2,16 +2,17 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::Json;
+use axum::Router;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{get, post};
-use axum::Router;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::auth::Session;
 use crate::db::{DatabaseError, sqlite_time_now};
 use crate::server::{ApiError, AppState, Authenticated};
 
@@ -61,10 +62,6 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/webshell/connections/{id}/state",
             get(get_state).put(save_state),
-        )
-        .route(
-            "/api/webshell/connections/{id}/ai-history",
-            get(get_ai_history),
         )
         .route(
             "/api/webshell/connections/{id}/ai-conversations",
@@ -154,6 +151,21 @@ async fn list_connections(
     )))
 }
 
+async fn ensure_project_access(
+    state: &AppState,
+    authenticated: &Authenticated,
+    project_id: &str,
+) -> Result<(), ApiError> {
+    crate::access::ensure_project_access(
+        state,
+        &authenticated.0,
+        project_id,
+        None,
+        crate::access::MissingResource::Allow,
+    )
+    .await
+}
+
 async fn create_connection(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -161,6 +173,8 @@ async fn create_connection(
 ) -> Result<Json<Value>, ApiError> {
     let url = field(&payload, "url");
     validate_url(&url)?;
+    let project_id = field(&payload, "project_id");
+    ensure_project_access(&state, &authenticated, &project_id).await?;
     let id = new_id();
     let method = match field(&payload, "method").to_ascii_lowercase().as_str() {
         "get" => "get",
@@ -168,13 +182,17 @@ async fn create_connection(
     };
     let shell_type = {
         let value = field(&payload, "type").to_ascii_lowercase();
-        if value.is_empty() { "php".into() } else { value }
+        if value.is_empty() {
+            "php".into()
+        } else {
+            value
+        }
     };
     sqlx::query(
         "INSERT INTO webshell_connections (id, project_id, url, password, type, method, cmd_param, remark, encoding, os, created_at, owner_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
-    .bind(optional(&field(&payload, "project_id")))
+    .bind(optional(&project_id))
     .bind(url)
     .bind(field(&payload, "password"))
     .bind(shell_type)
@@ -236,32 +254,69 @@ async fn update_connection(
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let current = connection_row(&state, &authenticated, &id).await?;
-    let url = field(&payload, "url");
+    let url = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| current.get::<String, _>("url"));
     validate_url(&url)?;
-    let password = match field(&payload, "password").as_str() {
-        "***" => current.get::<String, _>("password"),
-        value => value.to_owned(),
+    let password = match payload.get("password").and_then(Value::as_str) {
+        Some("***") | None => current.get::<String, _>("password"),
+        Some(value) => value.to_owned(),
     };
-    let method = match field(&payload, "method").to_ascii_lowercase().as_str() {
-        "get" => "get",
-        _ => "post",
+    let method = match payload.get("method").and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => {
+            if value.eq_ignore_ascii_case("get") {
+                "get".to_owned()
+            } else {
+                "post".to_owned()
+            }
+        }
+        _ => current.get::<String, _>("method"),
     };
-    let shell_type = {
-        let value = field(&payload, "type").to_ascii_lowercase();
-        if value.is_empty() { "php".into() } else { value }
+    let shell_type = match payload.get("type").and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => value.trim().to_ascii_lowercase(),
+        _ => current.get::<String, _>("type"),
+    };
+    let project_id = match payload.get("project_id").and_then(Value::as_str) {
+        Some(value) => value.trim().to_owned(),
+        None => current
+            .try_get::<Option<String>, _>("project_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+    };
+    ensure_project_access(&state, &authenticated, &project_id).await?;
+    let cmd_param = match payload.get("cmd_param").and_then(Value::as_str) {
+        Some(value) => value.trim().to_owned(),
+        None => current.get::<String, _>("cmd_param"),
+    };
+    let remark = match payload.get("remark").and_then(Value::as_str) {
+        Some(value) => value.to_owned(),
+        None => current.get::<String, _>("remark"),
+    };
+    let encoding = match payload.get("encoding").and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => normalize_encoding(value),
+        _ => current.get::<String, _>("encoding"),
+    };
+    let os = match payload.get("os").and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => normalize_os(value),
+        _ => current.get::<String, _>("os"),
     };
     sqlx::query(
         "UPDATE webshell_connections SET project_id = ?, url = ?, password = ?, type = ?, method = ?, cmd_param = ?, remark = ?, encoding = ?, os = ? WHERE id = ?",
     )
-    .bind(optional(&field(&payload, "project_id")))
+    .bind(optional(&project_id))
     .bind(url)
     .bind(password)
     .bind(shell_type)
     .bind(method)
-    .bind(field(&payload, "cmd_param"))
-    .bind(field(&payload, "remark"))
-    .bind(normalize_encoding(&field(&payload, "encoding")))
-    .bind(normalize_os(&field(&payload, "os")))
+    .bind(cmd_param)
+    .bind(remark)
+    .bind(encoding)
+    .bind(os)
     .bind(&id)
     .execute(state.db.pool())
     .await
@@ -328,63 +383,6 @@ async fn save_state(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn get_ai_history(
-    State(state): State<AppState>,
-    authenticated: Authenticated,
-    Path(id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    connection_row(&state, &authenticated, &id).await?;
-    let conversation_id = sqlx::query_scalar::<_, String>(
-        "SELECT id FROM conversations WHERE webshell_connection_id = ? ORDER BY updated_at DESC LIMIT 1",
-    )
-    .bind(&id)
-    .fetch_optional(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?;
-    let Some(conversation_id) = conversation_id else {
-        return Ok(Json(json!({"conversationId": null, "messages": []})));
-    };
-    let with_details = query
-        .get("include_process_details")
-        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
-    let rows = sqlx::query(
-        "SELECT id, conversation_id, role, content, reasoning_content, mcp_execution_ids, created_at, updated_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
-    )
-    .bind(&conversation_id)
-    .fetch_all(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?;
-    let messages = rows
-        .iter()
-        .map(|row| {
-            let mut value = json!({
-                "id": row.get::<String, _>("id"),
-                "conversation_id": row.get::<String, _>("conversation_id"),
-                "role": row.get::<String, _>("role"),
-                "content": row.get::<String, _>("content"),
-                "reasoning_content": row.try_get::<Option<String>, _>("reasoning_content").ok().flatten(),
-                "created_at": row.get::<String, _>("created_at"),
-                "updated_at": row.get::<String, _>("updated_at"),
-            });
-            if with_details {
-                value["mcp_execution_ids"] = serde_json::from_str::<Value>(
-                    &row.try_get::<Option<String>, _>("mcp_execution_ids")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| "[]".into()),
-                )
-                .unwrap_or_else(|_| json!([]));
-            }
-            value
-        })
-        .collect::<Vec<_>>();
-    Ok(Json(json!({
-        "conversationId": conversation_id,
-        "messages": messages,
-    })))
-}
-
 async fn list_ai_conversations(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -440,9 +438,7 @@ async fn exec_command(
     }
     let command = field(&payload, "command");
     if command.is_empty() {
-        return Err(ApiError::BadRequest(
-            "url and command are required".into(),
-        ));
+        return Err(ApiError::BadRequest("url and command are required".into()));
     }
     validate_url(&url)?;
     let cmd_param = if cmd_param.is_empty() {
@@ -458,13 +454,19 @@ async fn exec_command(
     let response = if method.eq_ignore_ascii_case("get") {
         client
             .get(&url)
-            .query(&[("pass", password.as_str()), (cmd_param.as_str(), command.as_str())])
+            .query(&[
+                ("pass", password.as_str()),
+                (cmd_param.as_str(), command.as_str()),
+            ])
             .send()
             .await
     } else {
         client
             .post(&url)
-            .form(&[("pass", password.as_str()), (cmd_param.as_str(), command.as_str())])
+            .form(&[
+                ("pass", password.as_str()),
+                (cmd_param.as_str(), command.as_str()),
+            ])
             .send()
             .await
     };
@@ -517,7 +519,11 @@ async fn file_operation(
     let path = field(&payload, "path");
     let shell_type = {
         let value = field(&payload, "type").to_ascii_lowercase();
-        if value.is_empty() { "php".into() } else { value }
+        if value.is_empty() {
+            "php".into()
+        } else {
+            value
+        }
     };
     let command = match action.as_str() {
         "list" => format!("ls -la -- {}", shell_quote(&path)),
@@ -536,7 +542,11 @@ async fn file_operation(
                 field(&payload, "content")
             };
             let redirect = if action == "upload_chunk"
-                && payload.get("chunk_index").and_then(Value::as_i64).unwrap_or(0) > 0
+                && payload
+                    .get("chunk_index")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    > 0
             {
                 ">>"
             } else {
@@ -581,6 +591,189 @@ fn decode_base64_text(value: &str) -> Result<String, ApiError> {
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn tool_permission(authenticated: &Authenticated, permission: &str) -> Result<(), ApiError> {
+    if authenticated.0.has_permission(permission) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(format!(
+            "missing permission: {permission}"
+        )))
+    }
+}
+
+fn raw_tool_string(arguments: &Value, key: &str) -> String {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+pub(crate) async fn execute_tool(
+    state: &AppState,
+    session: Session,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, ApiError> {
+    let authenticated = Authenticated(session);
+    let state_for_call = state.clone();
+    match name {
+        "webshell_exec" => {
+            tool_permission(&authenticated, "webshell:write")?;
+            let payload = json!({
+                "connection_id": raw_tool_string(arguments, "connection_id"),
+                "url": raw_tool_string(arguments, "url"),
+                "password": raw_tool_string(arguments, "password"),
+                "method": raw_tool_string(arguments, "method"),
+                "cmd_param": raw_tool_string(arguments, "cmd_param"),
+                "encoding": raw_tool_string(arguments, "encoding"),
+                "command": raw_tool_string(arguments, "command"),
+            });
+            exec_command(State(state_for_call), authenticated, Json(payload))
+                .await
+                .map(|response| response.0)
+        }
+        "webshell_file_list" | "webshell_file_read" | "webshell_file_write" => {
+            let action = match name {
+                "webshell_file_list" => "list",
+                "webshell_file_read" => "read",
+                _ => "write",
+            };
+            if action == "write" {
+                tool_permission(&authenticated, "webshell:write")?;
+            } else {
+                tool_permission(&authenticated, "webshell:read")?;
+            }
+            let mut payload = json!({
+                "connection_id": raw_tool_string(arguments, "connection_id"),
+                "action": action,
+                "path": raw_tool_string(arguments, "path"),
+                "content": raw_tool_string(arguments, "content"),
+                "encoding": raw_tool_string(arguments, "encoding"),
+            });
+            if action == "write" && !payload["encoding"].as_str().unwrap_or_default().is_empty() {
+                let encoding = payload["encoding"].as_str().unwrap_or_default().to_owned();
+                payload["encoding"] = Value::String(encoding);
+            }
+            file_operation(State(state_for_call), authenticated, Json(payload))
+                .await
+                .map(|response| response.0)
+        }
+        "manage_webshell_list" => {
+            tool_permission(&authenticated, "webshell:read")?;
+            let project_id = raw_tool_string(arguments, "project_id");
+            let mut query = HashMap::new();
+            if !project_id.is_empty() {
+                query.insert("project_id".to_owned(), project_id);
+            }
+            list_connections(State(state_for_call), authenticated, Query(query))
+                .await
+                .map(|response| response.0)
+        }
+        "manage_webshell_add" => {
+            tool_permission(&authenticated, "webshell:write")?;
+            let payload = json!({
+                "project_id": raw_tool_string(arguments, "project_id"),
+                "url": raw_tool_string(arguments, "url"),
+                "password": raw_tool_string(arguments, "password"),
+                "type": raw_tool_string(arguments, "type"),
+                "method": raw_tool_string(arguments, "method"),
+                "cmd_param": raw_tool_string(arguments, "cmd_param"),
+                "remark": raw_tool_string(arguments, "remark"),
+                "encoding": raw_tool_string(arguments, "encoding"),
+                "os": raw_tool_string(arguments, "os"),
+            });
+            create_connection(State(state_for_call), authenticated, Json(payload))
+                .await
+                .map(|response| response.0)
+        }
+        "manage_webshell_update" => {
+            tool_permission(&authenticated, "webshell:write")?;
+            let connection_id = field(arguments, "connection_id");
+            if connection_id.is_empty() {
+                return Err(ApiError::BadRequest("connection_id is required".into()));
+            }
+            let payload = json!({
+                "project_id": arguments.get("project_id").cloned().unwrap_or(Value::Null),
+                "url": arguments.get("url").cloned().unwrap_or(Value::Null),
+                "password": arguments.get("password").cloned().unwrap_or(Value::Null),
+                "type": arguments.get("type").cloned().unwrap_or(Value::Null),
+                "method": arguments.get("method").cloned().unwrap_or(Value::Null),
+                "cmd_param": arguments.get("cmd_param").cloned().unwrap_or(Value::Null),
+                "remark": arguments.get("remark").cloned().unwrap_or(Value::Null),
+                "encoding": arguments.get("encoding").cloned().unwrap_or(Value::Null),
+                "os": arguments.get("os").cloned().unwrap_or(Value::Null),
+            });
+            update_connection(
+                State(state_for_call),
+                authenticated,
+                Path(connection_id),
+                Json(payload),
+            )
+            .await
+            .map(|response| response.0)
+        }
+        "manage_webshell_delete" => {
+            tool_permission(&authenticated, "webshell:delete")?;
+            let connection_id = field(arguments, "connection_id");
+            if connection_id.is_empty() {
+                return Err(ApiError::BadRequest("connection_id is required".into()));
+            }
+            delete_connection(State(state_for_call), authenticated, Path(connection_id))
+                .await
+                .map(|response| response.0)
+        }
+        "manage_webshell_test" => {
+            tool_permission(&authenticated, "webshell:write")?;
+            let connection_id = field(arguments, "connection_id");
+            if connection_id.is_empty() {
+                return Err(ApiError::BadRequest("connection_id is required".into()));
+            }
+            let row = connection_row(state, &authenticated, &connection_id).await?;
+            let shell_type = row.get::<String, _>("type");
+            let command = {
+                let requested = field(arguments, "command");
+                if requested.is_empty() {
+                    if shell_type == "asp" || shell_type == "aspx" {
+                        "dir".to_owned()
+                    } else {
+                        "whoami".to_owned()
+                    }
+                } else {
+                    requested
+                }
+            };
+            let payload = json!({
+                "connection_id": connection_id,
+                "command": command,
+            });
+            let response = exec_command(State(state_for_call), authenticated, Json(payload))
+                .await?
+                .0;
+            let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if !ok {
+                return Err(ApiError::BadGateway(
+                    response
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("webshell connection test failed")
+                        .to_owned(),
+                ));
+            }
+            Ok(json!({
+                "ok": true,
+                "connection_id": connection_id,
+                "test_command": command,
+                "output": response.get("output").cloned().unwrap_or(Value::Null),
+                "http_code": response.get("http_code").cloned().unwrap_or(Value::Null),
+            }))
+        }
+        _ => Err(ApiError::BadRequest(format!(
+            "unsupported webshell tool: {name}"
+        ))),
+    }
 }
 
 #[cfg(test)]

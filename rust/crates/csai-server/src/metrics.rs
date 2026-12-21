@@ -70,10 +70,7 @@ pub async fn record_request(
     response
 }
 
-pub async fn prometheus(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn prometheus(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Ok(expected) = std::env::var("CSAI_METRICS_TOKEN") {
         let expected = expected.trim();
         if !expected.is_empty() {
@@ -83,10 +80,7 @@ pub async fn prometheus(
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .unwrap_or_default();
             if supplied != expected {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    "metrics bearer token required\n",
-                )
+                return (StatusCode::UNAUTHORIZED, "metrics bearer token required\n")
                     .into_response();
             }
         }
@@ -120,8 +114,11 @@ pub async fn prometheus(
     };
 
     let requests = state.metrics.requests_total.load(Ordering::Relaxed);
-    let duration_seconds =
-        state.metrics.request_duration_micros_total.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+    let duration_seconds = state
+        .metrics
+        .request_duration_micros_total
+        .load(Ordering::Relaxed) as f64
+        / 1_000_000.0;
     let body = format!(
         concat!(
             "# HELP csai_up CyberStrikeAI server is running.\n",

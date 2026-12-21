@@ -19,12 +19,47 @@ const SILENT_EVENT_TYPES = new Set([
 const MAX_EVENTS = 200;
 const MAX_BLOCK_TEXT = 20000;
 
+const LEGACY_EVENT_TYPES = {
+    pi_pending_orphaned: 'agent_pending_orphaned',
+    pi_model_retry: 'agent_model_retry',
+    pi_model_failover: 'agent_model_failover',
+    pi_stream_error: 'agent_stream_error'
+};
+
 function str(value) {
     return value === undefined || value === null ? '' : String(value);
 }
 
 function asObject(value) {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+export function normalizeLegacyEventType(value) {
+    const type = str(value);
+    return LEGACY_EVENT_TYPES[type] || type;
+}
+
+export function normalizeLegacyEventValue(value) {
+    if (Array.isArray(value)) return value.map(normalizeLegacyEventValue);
+    if (!value || typeof value !== 'object') return value;
+    const result = {};
+    for (const [key, item] of Object.entries(value)) {
+        const nextKey = key === 'piScope' ? 'agentScope' : key;
+        result[nextKey] = key === 'eventType'
+            ? normalizeLegacyEventType(item)
+            : normalizeLegacyEventValue(item);
+    }
+    return result;
+}
+
+function normalizeLegacyEvent(event) {
+    const normalized = normalizeLegacyEventValue(event);
+    normalized.type = normalizeLegacyEventType(normalized.type);
+    return normalized;
+}
+
+function agentScopeOf(data) {
+    return str(data.agentScope ?? data.piScope).trim();
 }
 
 export function truncateText(value, limit = MAX_BLOCK_TEXT) {
@@ -222,6 +257,7 @@ function addToolEvent(timeline, type, data, message, key, processDetailId) {
  */
 export function applyStreamEvent(state, event) {
     if (!state || !event || typeof event !== 'object') return state;
+    event = normalizeLegacyEvent(event);
     const type = str(event.type);
     const data = asObject(event.data) || {};
 
@@ -241,7 +277,7 @@ export function applyStreamEvent(state, event) {
             break;
         case 'iteration': {
             const n = Number(data.iteration) || 1;
-            const scope = str(data.piScope).trim();
+            const scope = agentScopeOf(data);
             const agentName = str(data.agentName).trim();
             const mainLabel = translate('agentsPage.badgeOrchestrator', null, '主代理');
             const subLabel = translate('agentsPage.badgeSub', null, '子代理');
@@ -339,7 +375,7 @@ export function applyStreamEvent(state, event) {
             break;
         case 'warning':
         case 'iteration_limit_reached':
-        case 'pi_pending_orphaned':
+        case 'agent_pending_orphaned':
             pushNote(state, { title: `⚠️ ${str(event.message) || translate('chat.streamNoticeFallback', null, '提示')}`, message: str(event.message), tone: 'warning', data });
             break;
         case 'finalization_check':
@@ -350,9 +386,9 @@ export function applyStreamEvent(state, event) {
         case 'finalization_pending_tools_cancelled':
         case 'agent_empty_response_continue':
         case 'agent_run_retry':
-        case 'pi_model_retry':
-        case 'pi_model_failover':
-        case 'pi_stream_error':
+        case 'agent_model_retry':
+        case 'agent_model_failover':
+        case 'agent_stream_error':
             pushNote(state, { title: str(event.message) || translate('chat.streamRunNoticeFallback', null, '运行提示'), message: str(event.message), tone: 'warning', data });
             break;
         case 'agent_usage_summary':
@@ -415,10 +451,6 @@ export function applyStreamEvent(state, event) {
     return state;
 }
 
-export function isLiveStreaming(live) {
-    return Boolean(live) && live.status === 'streaming';
-}
-
 // Labels are getters so the badge follows the active language on every render.
 export const LIVE_STATUS_META = {
     streaming: { get label() { return translate('chat.liveStatus.streaming', null, '生成中'); }, color: 'blue' },
@@ -446,14 +478,14 @@ export function buildHistoryBlocks(message) {
 
     const details = Array.isArray(message?.processDetails) ? message.processDetails : [];
     details.forEach(detail => {
-        const eventType = str(detail?.eventType);
-        const data = asObject(detail?.data) || {};
+        const eventType = normalizeLegacyEventType(detail?.eventType);
+        const data = normalizeLegacyEventValue(asObject(detail?.data) || {});
         const text = str(detail?.message);
 
         switch (eventType) {
             case 'iteration': {
                 const n = Number(data.iteration) || 1;
-                const scope = str(data.piScope).trim();
+                const scope = agentScopeOf(data);
                 const agent = str(data.agentName).trim();
                 const scopeLabel = scope === 'main'
                     ? translate('agentsPage.badgeOrchestrator', null, '主代理')

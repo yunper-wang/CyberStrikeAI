@@ -7,26 +7,26 @@ use std::time::{Duration, SystemTime};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::HeaderValue;
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::Response;
-use axum::Json;
 use chrono::{SecondsFormat, Utc};
+use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
-use rand::rngs::OsRng;
 use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tar::{Builder, EntryType, Header};
 use tempfile::NamedTempFile;
 
-use crate::server::{ApiError, AppState, Authenticated};
+use crate::server::{ApiError, AppState, Authenticated, ensure_permission as require};
 
 const MAGIC: &[u8; 8] = b"CSAIBKP1";
 const HEADER_BYTES: usize = 45;
@@ -157,11 +157,14 @@ pub(crate) async fn export_backup(
         Utc::now().format("%Y%m%d-%H%M%S")
     );
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"backup.csai-backup\""));
+        .unwrap_or_else(|_| {
+            HeaderValue::from_static("attachment; filename=\"backup.csai-backup\"")
+        });
     let mut response = Response::new(Body::from(archived));
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
     response
         .headers_mut()
         .insert(CONTENT_DISPOSITION, disposition);
@@ -211,9 +214,8 @@ pub(crate) async fn inspect_backup(
             _ => {}
         }
     }
-    let uploaded = uploaded.ok_or_else(|| {
-        ApiError::BadRequest("请选择已加密的 .csai-backup 备份文件".into())
-    })?;
+    let uploaded = uploaded
+        .ok_or_else(|| ApiError::BadRequest("请选择已加密的 .csai-backup 备份文件".into()))?;
     if passphrase.trim().is_empty() {
         return Err(ApiError::BadRequest("请输入备份解密口令".into()));
     }
@@ -233,16 +235,6 @@ pub(crate) async fn inspect_backup(
         "staged_path": staged_path.display().to_string(),
         "instructions": "备份内容与加密校验均通过。恢复前请停止 CyberStrikeAI，保留目标实例的 data 目录与主密钥，并按照备份清单离线恢复；恢复完成后不会自动启动任务。",
     })))
-}
-
-fn require(session: &crate::auth::Session, permission: &str) -> Result<(), ApiError> {
-    if session.has_permission(permission) {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden(format!(
-            "missing permission: {permission}"
-        )))
-    }
 }
 
 fn validate_passphrase(passphrase: &str) -> Result<(), ApiError> {
@@ -301,15 +293,21 @@ fn build_plan(state: &AppState) -> Result<BackupPlan, ApiError> {
         state.config.agent.workspace_root_dir.trim()
     };
     let workspace_root = runtime_path(workspace_raw);
-    let sessions_root = runtime_path(
-        state
-            .config
-            .agent_runtime
-            .session_dir
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("data/pi-sessions"),
-    );
+    let configured_sessions = state
+        .config
+        .agent_runtime
+        .session_dir
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let sessions_root = runtime_path(configured_sessions.unwrap_or_else(|| {
+        let current = Path::new("data/agent-sessions");
+        let legacy = Path::new("data/pi-sessions");
+        if !current.exists() && legacy.exists() {
+            "data/pi-sessions"
+        } else {
+            "data/agent-sessions"
+        }
+    }));
     let reduction_root = document
         .get("multi_agent")
         .and_then(|value| value.get("runtime"))
@@ -327,22 +325,16 @@ fn build_plan(state: &AppState) -> Result<BackupPlan, ApiError> {
         });
     let mut roots = BTreeMap::new();
     roots.insert("data".into(), data_root.display().to_string());
-    roots.insert(
-        "sessions".into(),
-        sessions_root.display().to_string(),
-    );
-    roots.insert(
-        "workspace".into(),
-        workspace_root.display().to_string(),
-    );
+    roots.insert("sessions".into(), sessions_root.display().to_string());
+    roots.insert("workspace".into(), workspace_root.display().to_string());
     roots.insert(
         "knowledge".into(),
         base_join(
             &config_base,
             yaml_string(&document, &["knowledge", "base_path"]).unwrap_or("knowledge_base"),
         )
-            .display()
-            .to_string(),
+        .display()
+        .to_string(),
     );
     roots.insert(
         "skills".into(),
@@ -350,8 +342,8 @@ fn build_plan(state: &AppState) -> Result<BackupPlan, ApiError> {
             &config_base,
             yaml_string(&document, &["skills_dir"]).unwrap_or("skills"),
         )
-            .display()
-            .to_string(),
+        .display()
+        .to_string(),
     );
     roots.insert(
         "roles".into(),
@@ -359,8 +351,8 @@ fn build_plan(state: &AppState) -> Result<BackupPlan, ApiError> {
             &config_base,
             yaml_string(&document, &["roles_dir"]).unwrap_or("roles"),
         )
-            .display()
-            .to_string(),
+        .display()
+        .to_string(),
     );
     roots.insert(
         "agents".into(),
@@ -368,8 +360,8 @@ fn build_plan(state: &AppState) -> Result<BackupPlan, ApiError> {
             &config_base,
             yaml_string(&document, &["agents_dir"]).unwrap_or("agents"),
         )
-            .display()
-            .to_string(),
+        .display()
+        .to_string(),
     );
     roots.insert(
         "uploads".into(),
@@ -552,10 +544,8 @@ fn collect_sources(
                 let name = child.file_name();
                 let name_text = name.to_string_lossy();
                 if metadata.is_dir() {
-                    if matches!(
-                        name_text.as_ref(),
-                        ".git" | "node_modules" | ".backups"
-                    ) || name_text.starts_with(".restore-")
+                    if matches!(name_text.as_ref(), ".git" | "node_modules" | ".backups")
+                        || name_text.starts_with(".restore-")
                     {
                         skipped.push(display_archive_name(root_name, &root, &path));
                     } else {
@@ -615,7 +605,9 @@ fn file_identity(path: &Path) -> PathBuf {
 
 fn is_excluded_file(path: &Path, file_name: &str, plan: &BackupPlan) -> bool {
     let identity = absolutize(path);
-    plan.secret_key_paths.iter().any(|secret| *secret == identity)
+    plan.secret_key_paths
+        .iter()
+        .any(|secret| *secret == identity)
         || file_name.ends_with("-wal")
         || file_name.ends_with("-shm")
         || file_name == ".instance.lock"
@@ -670,8 +662,8 @@ fn archive_and_encrypt(
     passphrase: &str,
 ) -> Result<Vec<u8>, ApiError> {
     let archive_path = temporary_root.join("archive.tar.gz");
-    let archive_file = File::create(&archive_path)
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let archive_file =
+        File::create(&archive_path).map_err(|error| ApiError::Internal(error.to_string()))?;
     let encoder = GzEncoder::new(BufWriter::new(archive_file), Compression::default());
     let mut builder = Builder::new(encoder);
     let mut manifest = BackupManifest {
@@ -689,8 +681,8 @@ fn archive_and_encrypt(
     };
     let mut archived_bytes = 0_u64;
     for (name, source) in sources {
-        let metadata = fs::metadata(&source)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
+        let metadata =
+            fs::metadata(&source).map_err(|error| ApiError::Internal(error.to_string()))?;
         if !metadata.is_file() || metadata.len() > MAX_ARCHIVE_BYTES {
             return Err(ApiError::Internal(format!(
                 "backup entry is not a regular file: {name}"
@@ -701,8 +693,8 @@ fn archive_and_encrypt(
             return Err(ApiError::Internal("备份解压后超过 50 GiB".into()));
         }
         let digest = hash_file(&source)?;
-        let mut file = File::open(&source)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
+        let mut file =
+            File::open(&source).map_err(|error| ApiError::Internal(error.to_string()))?;
         let mut header = Header::new_gnu();
         header.set_entry_type(EntryType::Regular);
         header.set_mode(0o600);
@@ -730,8 +722,8 @@ fn archive_and_encrypt(
             return Err(ApiError::Internal("备份文件数量过多".into()));
         }
     }
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let manifest_bytes =
+        serde_json::to_vec(&manifest).map_err(|error| ApiError::Internal(error.to_string()))?;
     if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(ApiError::Internal("备份清单超过 32 MiB".into()));
     }
@@ -750,7 +742,11 @@ fn archive_and_encrypt(
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     manifest_header.set_cksum();
     builder
-        .append_data(&mut manifest_header, "manifest.json", manifest_bytes.as_slice())
+        .append_data(
+            &mut manifest_header,
+            "manifest.json",
+            manifest_bytes.as_slice(),
+        )
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     let encoder = builder
         .into_inner()
@@ -762,8 +758,8 @@ fn archive_and_encrypt(
         .flush()
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     drop(writer);
-    let archive = File::open(&archive_path)
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let archive =
+        File::open(&archive_path).map_err(|error| ApiError::Internal(error.to_string()))?;
     encrypt_reader(BufReader::new(archive), passphrase)
 }
 
@@ -876,10 +872,7 @@ fn chunk_aad(header_bytes: &[u8], sequence: u32, final_chunk: bool) -> Vec<u8> {
     aad
 }
 
-fn encrypt_reader<R: Read>(
-    reader: R,
-    passphrase: &str,
-) -> Result<Vec<u8>, ApiError> {
+fn encrypt_reader<R: Read>(reader: R, passphrase: &str) -> Result<Vec<u8>, ApiError> {
     validate_passphrase(passphrase)?;
     let header = EncryptedHeader::random()?;
     let header_bytes = header.marshal();
@@ -928,39 +921,35 @@ fn encrypt_reader<R: Read>(
         if final_chunk {
             break;
         }
-        sequence = sequence
-            .checked_add(1)
-            .ok_or_else(|| ApiError::Internal("encrypted backup exceeds maximum chunk count".into()))?;
+        sequence = sequence.checked_add(1).ok_or_else(|| {
+            ApiError::Internal("encrypted backup exceeds maximum chunk count".into())
+        })?;
     }
     Ok(output)
 }
 
-fn decrypt_file(
-    input_path: &Path,
-    output_path: &Path,
-    passphrase: &str,
-) -> Result<(), ApiError> {
+fn decrypt_file(input_path: &Path, output_path: &Path, passphrase: &str) -> Result<(), ApiError> {
     let input = File::open(input_path).map_err(|error| ApiError::BadRequest(error.to_string()))?;
     let mut reader = BufReader::new(input);
     let mut header_bytes = [0_u8; HEADER_BYTES];
-    reader.read_exact(&mut header_bytes).map_err(|_| {
-        ApiError::BadRequest("无法读取加密备份头（归档为空或已损坏）".into())
-    })?;
+    reader
+        .read_exact(&mut header_bytes)
+        .map_err(|_| ApiError::BadRequest("无法读取加密备份头（归档为空或已损坏）".into()))?;
     let header = EncryptedHeader::parse(&header_bytes)?;
     let key = derive_key(passphrase, &header)?;
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|_| ApiError::Internal("failed to initialize backup cipher".into()))?;
-    let output = File::create(output_path)
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let output =
+        File::create(output_path).map_err(|error| ApiError::Internal(error.to_string()))?;
     let mut writer = BufWriter::new(output);
     let mut sequence = 0_u32;
     let max_ciphertext = header.chunk_bytes as usize + 16;
     let mut total = 0_u64;
     loop {
         let mut frame = [0_u8; 5];
-        reader.read_exact(&mut frame).map_err(|_| {
-            ApiError::BadRequest("加密备份不完整或已被截断".into())
-        })?;
+        reader
+            .read_exact(&mut frame)
+            .map_err(|_| ApiError::BadRequest("加密备份不完整或已被截断".into()))?;
         let length = u32::from_be_bytes(frame[..4].try_into().unwrap_or_default()) as usize;
         let final_flag = frame[4];
         if final_flag > 1 {
@@ -970,9 +959,9 @@ fn decrypt_file(
             return Err(ApiError::BadRequest("加密备份块长度无效".into()));
         }
         let mut ciphertext = vec![0_u8; length];
-        reader.read_exact(&mut ciphertext).map_err(|_| {
-            ApiError::BadRequest("加密备份不完整或已被截断".into())
-        })?;
+        reader
+            .read_exact(&mut ciphertext)
+            .map_err(|_| ApiError::BadRequest("加密备份不完整或已被截断".into()))?;
         let nonce = chunk_nonce(&header.nonce_prefix, sequence);
         let aad = chunk_aad(&header_bytes, sequence, final_flag == 1);
         let plaintext = cipher
@@ -1029,8 +1018,7 @@ fn inspect_backup_file(path: &Path, passphrase: &str) -> Result<BackupManifest, 
             "仅支持通过控制台检验已加密的 .csai-backup 备份文件（旧版明文 tar.gz 请直接在命令行离线恢复）".into(),
         ));
     }
-    let temporary = tempfile::tempdir()
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let temporary = tempfile::tempdir().map_err(|error| ApiError::Internal(error.to_string()))?;
     let archive = temporary.path().join("archive.tar.gz");
     decrypt_file(path, &archive, passphrase)?;
     inspect_archive(&archive)
@@ -1057,8 +1045,9 @@ pub fn restore_backup_file(
         return Err(ApiError::BadRequest("恢复目标不能为空".into()));
     }
     let destination_existed = validate_restore_destination(destination)?;
-    let temporary = tempfile::tempdir()
-        .map_err(|error| ApiError::Internal(format!("failed to create restore staging dir: {error}")))?;
+    let temporary = tempfile::tempdir().map_err(|error| {
+        ApiError::Internal(format!("failed to create restore staging dir: {error}"))
+    })?;
     let archive_path = temporary.path().join("archive.tar.gz");
     decrypt_file(encrypted_path, &archive_path, passphrase)?;
     let manifest = inspect_archive(&archive_path)?;
@@ -1077,12 +1066,14 @@ pub fn restore_backup_file(
         .prefix(".csai-restore-")
         .tempdir_in(parent)
         .map_err(|error| {
-            ApiError::Internal(format!("failed to create restore staging directory: {error}"))
+            ApiError::Internal(format!(
+                "failed to create restore staging directory: {error}"
+            ))
         })?;
     let staging_path = staging.path().to_path_buf();
 
-    let archive_file = File::open(&archive_path)
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let archive_file =
+        File::open(&archive_path).map_err(|error| ApiError::Internal(error.to_string()))?;
     let decoder = GzDecoder::new(BufReader::new(archive_file));
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
@@ -1090,12 +1081,10 @@ pub fn restore_backup_file(
         .map_err(|error| ApiError::BadRequest(format!("备份归档无法读取: {error}")))?;
     let mut restored_entries = 0_usize;
     for entry in entries {
-        let mut entry = entry
-            .map_err(|error| ApiError::BadRequest(format!("备份归档损坏: {error}")))?;
+        let mut entry =
+            entry.map_err(|error| ApiError::BadRequest(format!("备份归档损坏: {error}")))?;
         if !entry.header().entry_type().is_file() {
-            return Err(ApiError::BadRequest(
-                "备份含不允许的路径或文件类型".into(),
-            ));
+            return Err(ApiError::BadRequest("备份含不允许的路径或文件类型".into()));
         }
         let raw_path = entry
             .path()
@@ -1110,8 +1099,9 @@ pub fn restore_backup_file(
             .ok_or_else(|| ApiError::BadRequest("备份包含清单外条目".into()))?;
         let target = staging_path.join(&name);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| ApiError::Internal(format!("failed to create {}: {error}", parent.display())))?;
+            fs::create_dir_all(parent).map_err(|error| {
+                ApiError::Internal(format!("failed to create {}: {error}", parent.display()))
+            })?;
         }
         let mut output = OpenOptions::new()
             .write(true)
@@ -1122,18 +1112,13 @@ pub fn restore_backup_file(
             })?;
         let (size, digest) = copy_entry_with_digest(&mut entry, &mut output, expected_entry.size)
             .map_err(|error| {
-                ApiError::BadRequest(format!(
-                    "恢复条目 {} 校验失败: {error}",
-                    target.display()
-                ))
-            })?;
-        output
-            .sync_all()
-            .map_err(|error| ApiError::Internal(format!("failed to sync {}: {error}", target.display())))?;
+            ApiError::BadRequest(format!("恢复条目 {} 校验失败: {error}", target.display()))
+        })?;
+        output.sync_all().map_err(|error| {
+            ApiError::Internal(format!("failed to sync {}: {error}", target.display()))
+        })?;
         if size != expected_entry.size || digest != expected_entry.sha256 {
-            return Err(ApiError::BadRequest(format!(
-                "恢复条目摘要不匹配: {name}"
-            )));
+            return Err(ApiError::BadRequest(format!("恢复条目摘要不匹配: {name}")));
         }
         restored_entries += 1;
     }
@@ -1141,9 +1126,8 @@ pub fn restore_backup_file(
         return Err(ApiError::BadRequest("恢复条目数量与清单不匹配".into()));
     }
     let manifest_path = staging_path.join("manifest.json");
-    let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
     let mut manifest_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1194,9 +1178,7 @@ fn validate_restore_destination(destination: &Path) -> Result<bool, ApiError> {
             Ok(true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => {
-            Err(ApiError::BadRequest(format!("无法检查恢复目录: {error}")))
-        }
+        Err(error) => Err(ApiError::BadRequest(format!("无法检查恢复目录: {error}"))),
     }
 }
 
@@ -1207,7 +1189,9 @@ fn publish_restore(
 ) -> Result<(), ApiError> {
     if destination_existed {
         fs::remove_dir(destination).map_err(|error| {
-            ApiError::Internal(format!("failed to replace empty restore destination: {error}"))
+            ApiError::Internal(format!(
+                "failed to replace empty restore destination: {error}"
+            ))
         })?;
     }
     if let Err(error) = fs::rename(staging, destination) {
@@ -1258,12 +1242,10 @@ fn inspect_archive(path: &Path) -> Result<BackupManifest, ApiError> {
         .entries()
         .map_err(|error| ApiError::BadRequest(format!("备份归档无法读取: {error}")))?;
     for entry in entries {
-        let mut entry = entry
-            .map_err(|error| ApiError::BadRequest(format!("备份归档损坏: {error}")))?;
+        let mut entry =
+            entry.map_err(|error| ApiError::BadRequest(format!("备份归档损坏: {error}")))?;
         if !entry.header().entry_type().is_file() {
-            return Err(ApiError::BadRequest(
-                "备份含不允许的路径或文件类型".into(),
-            ));
+            return Err(ApiError::BadRequest("备份含不允许的路径或文件类型".into()));
         }
         let raw_path = entry
             .path()
@@ -1289,9 +1271,10 @@ fn inspect_archive(path: &Path) -> Result<BackupManifest, ApiError> {
             entry
                 .read_to_end(&mut data)
                 .map_err(|error| ApiError::BadRequest(format!("备份清单损坏: {error}")))?;
-            manifest = Some(serde_json::from_slice(&data).map_err(|error| {
-                ApiError::BadRequest(format!("备份清单格式无效: {error}"))
-            })?);
+            manifest = Some(
+                serde_json::from_slice(&data)
+                    .map_err(|error| ApiError::BadRequest(format!("备份清单格式无效: {error}")))?,
+            );
             continue;
         }
         if actual.len() >= MAX_FILE_ENTRIES {
@@ -1335,9 +1318,7 @@ fn inspect_archive(path: &Path) -> Result<BackupManifest, ApiError> {
 
 fn validate_archive_name(path: &Path) -> Result<String, ApiError> {
     let Some(name) = path.to_str() else {
-        return Err(ApiError::BadRequest(
-            "备份含不允许的路径或文件类型".into(),
-        ));
+        return Err(ApiError::BadRequest("备份含不允许的路径或文件类型".into()));
     };
     if name.is_empty()
         || name.starts_with('/')
@@ -1346,18 +1327,14 @@ fn validate_archive_name(path: &Path) -> Result<String, ApiError> {
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
     {
-        return Err(ApiError::BadRequest(
-            "备份含不允许的路径或文件类型".into(),
-        ));
+        return Err(ApiError::BadRequest("备份含不允许的路径或文件类型".into()));
     }
     if name
         .rsplit('/')
         .next()
         .is_some_and(|part| matches!(part, "secret.key" | "secrets.key"))
     {
-        return Err(ApiError::BadRequest(
-            "备份不允许包含明文 secret.key".into(),
-        ));
+        return Err(ApiError::BadRequest("备份不允许包含明文 secret.key".into()));
     }
     Ok(name.to_owned())
 }
@@ -1444,7 +1421,8 @@ mod tests {
 
     #[test]
     fn wrong_passphrase_is_rejected() {
-        let encrypted = encrypt_reader(Cursor::new(b"secret archive"), "backup-passphrase").unwrap();
+        let encrypted =
+            encrypt_reader(Cursor::new(b"secret archive"), "backup-passphrase").unwrap();
         let temporary = tempfile::tempdir().unwrap();
         let encrypted_path = temporary.path().join("backup.csai-backup");
         let decrypted_path = temporary.path().join("archive.tar.gz");
@@ -1483,8 +1461,8 @@ mod tests {
         let encoder = builder.into_inner().unwrap();
         let mut writer = encoder.finish().unwrap();
         writer.flush().unwrap();
-        let encrypted = encrypt_reader(File::open(&archive_path).unwrap(), "backup-passphrase")
-            .unwrap();
+        let encrypted =
+            encrypt_reader(File::open(&archive_path).unwrap(), "backup-passphrase").unwrap();
         let encrypted_path = temporary.path().join("backup.csai-backup");
         fs::write(&encrypted_path, encrypted).unwrap();
         let error = inspect_backup_file(&encrypted_path, "backup-passphrase").unwrap_err();
@@ -1521,7 +1499,10 @@ mod tests {
         .unwrap();
         write_test_archive(
             &archive_path,
-            &[("manifest.json", manifest.as_slice()), ("manifest.json", manifest.as_slice())],
+            &[
+                ("manifest.json", manifest.as_slice()),
+                ("manifest.json", manifest.as_slice()),
+            ],
         );
         let error = inspect_archive(&archive_path).unwrap_err();
         assert!(error.to_string().contains("重复 manifest.json"));
@@ -1552,14 +1533,14 @@ mod tests {
                 ("data/conversations.db", data.as_slice()),
             ],
         );
-        let encrypted = encrypt_reader(File::open(&archive_path).unwrap(), "backup-passphrase")
-            .unwrap();
+        let encrypted =
+            encrypt_reader(File::open(&archive_path).unwrap(), "backup-passphrase").unwrap();
         let backup_path = temporary.path().join("backup.csai-backup");
         fs::write(&backup_path, encrypted).unwrap();
         let destination = temporary.path().join("restore");
         fs::create_dir(&destination).unwrap();
-        let error = restore_backup_file(&backup_path, "backup-passphrase", &destination)
-            .unwrap_err();
+        let error =
+            restore_backup_file(&backup_path, "backup-passphrase", &destination).unwrap_err();
         assert!(error.to_string().contains("校验失败"));
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
     }
@@ -1590,17 +1571,19 @@ mod tests {
                 ("data/conversations.db", data.as_slice()),
             ],
         );
-        let encrypted = encrypt_reader(File::open(&archive_path).unwrap(), "backup-passphrase")
-            .unwrap();
+        let encrypted =
+            encrypt_reader(File::open(&archive_path).unwrap(), "backup-passphrase").unwrap();
         let backup_path = temporary.path().join("backup.csai-backup");
         fs::write(&backup_path, encrypted).unwrap();
         let destination = temporary.path().join("restore");
         fs::create_dir(&destination).unwrap();
 
-        let report =
-            restore_backup_file(&backup_path, "backup-passphrase", &destination).unwrap();
+        let report = restore_backup_file(&backup_path, "backup-passphrase", &destination).unwrap();
         assert_eq!(report.restored_entries, 1);
-        assert_eq!(fs::read(destination.join("data/conversations.db")).unwrap(), data);
+        assert_eq!(
+            fs::read(destination.join("data/conversations.db")).unwrap(),
+            data
+        );
         assert!(destination.join("manifest.json").is_file());
     }
 }

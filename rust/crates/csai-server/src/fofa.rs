@@ -54,16 +54,17 @@ fn provider_label(provider: &str) -> &'static str {
 fn default_fields(provider: &str) -> &'static str {
     match provider {
         "zoomeye" => "ip,port,domain,hostname,title,service,app,country,city",
-        "quake" => "ip,port,domain,service.name,service.http.title,location.country_cn,location.province_cn,location.city_cn",
-        "shodan" => "ip_str,port,hostnames,domains,org,isp,location.country_name,location.city,product,transport",
+        "quake" => {
+            "ip,port,domain,service.name,service.http.title,location.country_cn,location.province_cn,location.city_cn"
+        }
+        "shodan" => {
+            "ip_str,port,hostnames,domains,org,isp,location.country_name,location.city,product,transport"
+        }
         _ => "host,ip,port,domain,title,protocol,country,region,city,server",
     }
 }
 
-fn provider_config_from_document(
-    document: &serde_yaml::Value,
-    provider: &str,
-) -> ProviderConfig {
+fn provider_config_from_document(document: &serde_yaml::Value, provider: &str) -> ProviderConfig {
     let environment_key = match provider {
         "zoomeye" => "ZOOMEYE_API_KEY",
         "quake" => "QUAKE_API_KEY",
@@ -135,8 +136,9 @@ pub async fn search_configured(
     fields: &str,
     full: bool,
 ) -> Result<Value, String> {
-    let provider = normalize_provider(provider)
-        .ok_or_else(|| "provider is unsupported; expected fofa, zoomeye, quake or shodan".to_owned())?;
+    let provider = normalize_provider(provider).ok_or_else(|| {
+        "provider is unsupported; expected fofa, zoomeye, quake or shodan".to_owned()
+    })?;
     let query = query.trim();
     if query.is_empty() {
         return Err("query must not be empty".into());
@@ -144,7 +146,11 @@ pub async fn search_configured(
     let mut request = SpaceSearchRequest {
         provider: provider.to_owned(),
         query: query.to_owned(),
-        size: if size <= 0 { 100 } else { size.clamp(1, 10_000) },
+        size: if size <= 0 {
+            100
+        } else {
+            size.clamp(1, 10_000)
+        },
         page: if page <= 0 { 1 } else { page },
         fields: fields.trim().to_owned(),
         full,
@@ -156,7 +162,13 @@ pub async fn search_configured(
         request.fields = request
             .fields
             .split(',')
-            .map(|field| if field.trim() == "province" { "region" } else { field.trim() })
+            .map(|field| {
+                if field.trim() == "province" {
+                    "region"
+                } else {
+                    field.trim()
+                }
+            })
             .collect::<Vec<_>>()
             .join(",");
     }
@@ -261,12 +273,11 @@ pub async fn parse_natural_language(
     _authenticated: Authenticated,
     Json(request): Json<ParseRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let provider =
-        normalize_provider(&request.provider).ok_or_else(|| {
-            ApiError::BadRequest(
-                "provider is unsupported; expected fofa, zoomeye, quake or shodan".into(),
-            )
-        })?;
+    let provider = normalize_provider(&request.provider).ok_or_else(|| {
+        ApiError::BadRequest(
+            "provider is unsupported; expected fofa, zoomeye, quake or shodan".into(),
+        )
+    })?;
     let text = request.text.trim();
     if text.is_empty() {
         return Err(ApiError::BadRequest("text must not be empty".into()));
@@ -392,16 +403,8 @@ fn parse_query(provider: &str, text: &str) -> Value {
 
 fn looks_like_native_query(provider: &str, text: &str) -> bool {
     match provider {
-        "quake" => {
-            text.contains(" AND ")
-                || text.contains(" OR ")
-                || text.contains(':')
-        }
-        "shodan" => {
-            text.contains(':')
-                && !text.contains("http://")
-                && !text.contains("https://")
-        }
+        "quake" => text.contains(" AND ") || text.contains(" OR ") || text.contains(':'),
+        "shodan" => text.contains(':') && !text.contains("http://") && !text.contains("https://"),
         _ => {
             text.contains("&&")
                 || text.contains("||")
@@ -439,7 +442,13 @@ pub async fn search(
         request.fields = request
             .fields
             .split(',')
-            .map(|field| if field.trim() == "province" { "region" } else { field.trim() })
+            .map(|field| {
+                if field.trim() == "province" {
+                    "region"
+                } else {
+                    field.trim()
+                }
+            })
             .collect::<Vec<_>>()
             .join(",");
     }
@@ -492,9 +501,7 @@ async fn search_fofa(
         .await
         .map_err(|_| ApiError::BadGateway("FOFA returned invalid JSON".into()))?;
     if !status.is_success() {
-        return Err(ApiError::BadGateway(format!(
-            "FOFA returned HTTP {status}"
-        )));
+        return Err(ApiError::BadGateway(format!("FOFA returned HTTP {status}")));
     }
     if value.get("error").and_then(Value::as_bool) == Some(true) {
         return Err(ApiError::BadGateway(
@@ -528,9 +535,18 @@ async fn search_fofa(
         "fofa",
         &request,
         fields,
-        value.get("size").and_then(Value::as_i64).unwrap_or(request.size),
-        value.get("page").and_then(Value::as_i64).unwrap_or(request.page),
-        value.get("total").and_then(Value::as_i64).unwrap_or(rows.len() as i64),
+        value
+            .get("size")
+            .and_then(Value::as_i64)
+            .unwrap_or(request.size),
+        value
+            .get("page")
+            .and_then(Value::as_i64)
+            .unwrap_or(request.page),
+        value
+            .get("total")
+            .and_then(Value::as_i64)
+            .unwrap_or(rows.len() as i64),
         rows,
     )))
 }
@@ -571,9 +587,7 @@ async fn post_provider_json(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|error| {
-            ApiError::BadGateway(format!("{provider} request failed: {error}"))
-        })?;
+        .map_err(|error| ApiError::BadGateway(format!("{provider} request failed: {error}")))?;
     let status = response.status();
     let value: Value = response
         .json()
@@ -619,9 +633,18 @@ async fn search_zoomeye(
         "zoomeye",
         &request,
         fields,
-        value.get("pagesize").and_then(Value::as_i64).unwrap_or(request.size),
-        value.get("page").and_then(Value::as_i64).unwrap_or(request.page),
-        value.get("total").and_then(Value::as_i64).unwrap_or(rows.len() as i64),
+        value
+            .get("pagesize")
+            .and_then(Value::as_i64)
+            .unwrap_or(request.size),
+        value
+            .get("page")
+            .and_then(Value::as_i64)
+            .unwrap_or(request.page),
+        value
+            .get("total")
+            .and_then(Value::as_i64)
+            .unwrap_or(rows.len() as i64),
         rows,
     )))
 }
@@ -647,7 +670,10 @@ async fn search_quake(
     .await?;
     let code = value
         .get("code")
-        .and_then(|code| code.as_i64().or_else(|| code.as_str().and_then(|text| text.parse().ok())))
+        .and_then(|code| {
+            code.as_i64()
+                .or_else(|| code.as_str().and_then(|text| text.parse().ok()))
+        })
         .unwrap_or(-1);
     if code != 0 {
         return Err(ApiError::BadGateway(
@@ -710,10 +736,7 @@ async fn search_shodan(
                 response_error(&value).unwrap_or_else(|| format!("Shodan returned HTTP {status}")),
             ));
         }
-        total = value
-            .get("total")
-            .and_then(Value::as_i64)
-            .unwrap_or(total);
+        total = value.get("total").and_then(Value::as_i64).unwrap_or(total);
         let page_rows = rows_from_data(value.get("matches")).map_err(ApiError::BadGateway)?;
         if page_rows.is_empty() {
             break;

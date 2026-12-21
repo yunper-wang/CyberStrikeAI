@@ -449,7 +449,7 @@ export default function ResourcesTab({ resourcesRes, canManage, openCreateSignal
                                 />
                             </div>
                             <div className="asm-form-field">
-                                <Text size="small" strong>{t('asmScan.resources.deliveryLabel', null, '投递时机（Pi Runtime）')}</Text>
+                                <Text size="small" strong>{t('asmScan.resources.deliveryLabel', null, '投递时机（Agent Runtime）')}</Text>
                                 <Select
                                     optionList={buildDeliveryModeOptions(t)}
                                     value={form.delivery_mode}

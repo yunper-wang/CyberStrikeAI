@@ -1,4 +1,4 @@
-/** 新建深度测评表单：字段与 internal/handler/deep_assessment.go 的创建结构体一致。 */
+/** 新建深度测评表单：字段与 rust/crates/csai-server/src/deep_assessment.rs 的创建结构体一致。 */
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Banner, Button, Form, Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import { IconPlus } from '@douyinfe/semi-icons';

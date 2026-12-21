@@ -206,7 +206,7 @@ export default function DashboardPage() {
                 value: displayCount(summary?.totalCalls),
                 detail: t('dashboard.cards.tools', { count: displayCount(summary?.toolCount) }),
                 icon: <IconTerminal />,
-                onClick: () => navigate('/mcp-monitor')
+                onClick: () => navigate('/mcp?tab=monitor')
             },
             {
                 id: 'rate',
@@ -215,7 +215,7 @@ export default function DashboardPage() {
                 detail: effective === null ? t('dashboard.cards.resultsUnavailable') : effective === 0 ? t('dashboard.cards.noCalls') : t('dashboard.cards.failures', { count: displayCount(failedCalls) }),
                 tone: rate !== null && rate < 0.8 ? 'warning' : undefined,
                 icon: <IconCheckCircleStroked />,
-                onClick: () => navigate('/mcp-monitor')
+                onClick: () => navigate('/mcp?tab=monitor')
             },
             {
                 id: 'tokens',
@@ -234,26 +234,26 @@ export default function DashboardPage() {
         const critical = severityCount(data?.vulnStats, 'critical');
         if (critical > 0) list.push({ id: 'critical', text: t('dashboard.cards.critical', { count: displayCount(critical) }), page: '/vulnerabilities' });
         const pending = asCount(data?.hitlPending?.total);
-        if (pending > 0) list.push({ id: 'pending', text: t('dashboard.cards.pending', { count: displayCount(pending) }), page: '/hitl' });
+        if (pending > 0) list.push({ id: 'pending', text: t('dashboard.cards.pending', { count: displayCount(pending) }), page: '/security?tab=hitl' });
         const failed = asCount(data?.monitorStats?.summary?.failedCalls);
-        if (failed > 0) list.push({ id: 'failed', text: t('dashboard.cards.toolFailures', { count: displayCount(failed) }), page: '/mcp-monitor' });
+        if (failed > 0) list.push({ id: 'failed', text: t('dashboard.cards.toolFailures', { count: displayCount(failed) }), page: '/mcp?tab=monitor' });
         const mcpTotal = asCount(extra?.externalMcp?.total);
         const mcpConnected = asCount(extra?.externalMcp?.connected);
         if (mcpTotal !== null && mcpConnected !== null && mcpTotal > mcpConnected) {
-            list.push({ id: 'mcp', text: t('dashboard.cards.offline', { count: displayCount(mcpTotal - mcpConnected) }), page: '/mcp-management' });
+            list.push({ id: 'mcp', text: t('dashboard.cards.offline', { count: displayCount(mcpTotal - mcpConnected) }), page: '/mcp?tab=management' });
         }
         return list;
     }, [data, extra, t]);
 
     const capability = useMemo(() => [
-        { id: 'tools', label: t('dashboard.cards.toolLabel'), value: extra?.toolsConfig?.total, page: '/mcp-management' },
-        { id: 'knowledge', label: t('knowledge.library.entries'), value: extra?.knowledgeStats?.total_items, page: '/knowledge-management' },
-        { id: 'skills', label: t('nav.skills'), value: extra?.skillsStats?.total_skills, page: '/skills-management' },
+        { id: 'tools', label: t('dashboard.cards.toolLabel'), value: extra?.toolsConfig?.total, page: '/mcp?tab=management' },
+        { id: 'knowledge', label: t('knowledge.library.entries'), value: extra?.knowledgeStats?.total_items, page: '/knowledge?tab=management' },
+        { id: 'skills', label: t('nav.skills'), value: extra?.skillsStats?.total_skills, page: '/skills?tab=management' },
         { id: 'roles', label: t('nav.roles'), value: countList(extra?.roles, 'roles'), page: '/roles-management' },
-        { id: 'agents', label: t('nav.agents'), value: countList(extra?.agents, 'agents'), page: '/agents-management' },
+        { id: 'agents', label: t('nav.agents'), value: countList(extra?.agents, 'agents'), page: '/agents?tab=catalog' },
         { id: 'webshell', label: t('rbac.resourceTypes.webshell'), value: countList(extra?.webshell, 'connections'), page: '/webshell' },
-        { id: 'listeners', label: t('rbac.resourceTypes.c2_listener'), value: countList(extra?.c2Listeners, 'listeners'), page: '/c2-listeners' },
-        { id: 'sessions', label: t('dashboard.cards.sessions'), value: countList(extra?.c2Sessions, 'sessions', 'items'), page: '/c2-sessions' }
+        { id: 'listeners', label: t('rbac.resourceTypes.c2_listener'), value: countList(extra?.c2Listeners, 'listeners'), page: '/c2?tab=listeners' },
+        { id: 'sessions', label: t('dashboard.cards.sessions'), value: countList(extra?.c2Sessions, 'sessions', 'items'), page: '/c2?tab=sessions' }
     ], [extra, t]);
 
     const lastUpdated = data?.loadedAt ? formatDateTime(data.loadedAt) : '—';
@@ -328,7 +328,7 @@ export default function DashboardPage() {
                     </SectionCard>
                     <SectionCard
                         title={t('dashboard.toolsTop', null, '工具调用 Top')}
-                        extra={<Button theme="borderless" size="small" onClick={() => navigate('/mcp-monitor')}>{t('dashboard.cards.monitor')}</Button>}
+                        extra={<Button theme="borderless" size="small" onClick={() => navigate('/mcp?tab=monitor')}>{t('dashboard.cards.monitor')}</Button>}
                     >
                         <TopTools data={data?.monitorStats} loading={loading} />
                     </SectionCard>

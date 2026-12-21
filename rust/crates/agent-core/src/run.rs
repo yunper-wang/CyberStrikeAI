@@ -35,6 +35,20 @@ pub struct NativeWorkflow {
     pub wrapup_turns: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecialistSpec {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Usage {
     #[serde(default)]
@@ -64,6 +78,8 @@ impl Usage {
 pub struct RunRequest {
     pub run_id: String,
     pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_conversation_id: Option<String>,
     #[serde(default)]
     pub system_prompt: String,
     #[serde(default)]
@@ -74,6 +90,16 @@ pub struct RunRequest {
     pub tools: Vec<ToolSpec>,
     #[serde(default)]
     pub enforce_tool_allowlist: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration_mode: Option<String>,
+    #[serde(default)]
+    pub orchestration_requires_plan: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub specialists: Vec<SpecialistSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub tool_search: bool,
     #[serde(default = "default_tool_search_min_tools")]
@@ -93,9 +119,13 @@ pub struct RunRequest {
     #[serde(default)]
     pub generate_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_guard_tool_results: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_workflow: Option<NativeWorkflow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_call_limit: Option<u32>,
     #[serde(default)]
     pub fallback_models: Vec<ModelSpec>,
     #[serde(default)]
@@ -124,12 +154,18 @@ impl RunRequest {
         Self {
             run_id: run_id.into(),
             conversation_id: conversation_id.into(),
+            resource_conversation_id: None,
             system_prompt: String::new(),
             history: Vec::new(),
             user_message: Message::user(user_message),
             model,
             tools: Vec::new(),
             enforce_tool_allowlist: false,
+            orchestration_mode: None,
+            orchestration_requires_plan: true,
+            specialists: Vec::new(),
+            owner_user_id: None,
+            project_id: None,
             tool_search: false,
             tool_search_min_tools: default_tool_search_min_tools(),
             always_visible_tools: Vec::new(),
@@ -139,8 +175,10 @@ impl RunRequest {
             approval_required_tools: Vec::new(),
             approval_timeout_ms: None,
             generate_only: false,
+            prompt_guard_tool_results: None,
             session_dir: None,
             native_workflow: None,
+            task_call_limit: None,
             fallback_models: Vec::new(),
             retry_max: 0,
             retry_max_delay_ms: 0,
@@ -158,9 +196,39 @@ impl RunRequest {
         self
     }
 
+    pub fn with_resource_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
+        self.resource_conversation_id = Some(conversation_id.into());
+        self
+    }
+
     pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
         self.tools = tools;
         self.enforce_tool_allowlist = true;
+        self
+    }
+
+    pub fn with_orchestration_mode(mut self, mode: impl Into<String>) -> Self {
+        self.orchestration_mode = Some(mode.into());
+        self
+    }
+
+    pub fn with_orchestration_plan_required(mut self, required: bool) -> Self {
+        self.orchestration_requires_plan = required;
+        self
+    }
+
+    pub fn with_specialists(mut self, specialists: Vec<SpecialistSpec>) -> Self {
+        self.specialists = specialists;
+        self
+    }
+
+    pub fn with_identity(
+        mut self,
+        owner_user_id: Option<String>,
+        project_id: Option<String>,
+    ) -> Self {
+        self.owner_user_id = owner_user_id;
+        self.project_id = project_id;
         self
     }
 
@@ -205,6 +273,11 @@ impl RunRequest {
         self
     }
 
+    pub fn with_prompt_guard_tool_results(mut self, enabled: bool) -> Self {
+        self.prompt_guard_tool_results = Some(enabled);
+        self
+    }
+
     pub fn with_session_dir(mut self, directory: impl Into<String>) -> Self {
         self.session_dir = Some(directory.into());
         self
@@ -212,6 +285,11 @@ impl RunRequest {
 
     pub fn with_native_workflow(mut self, workflow: NativeWorkflow) -> Self {
         self.native_workflow = Some(workflow);
+        self
+    }
+
+    pub fn with_task_call_limit(mut self, limit: u32) -> Self {
+        self.task_call_limit = (limit > 0).then_some(limit);
         self
     }
 

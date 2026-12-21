@@ -23,7 +23,7 @@ flowchart LR
 
 ## Default Rust service
 
-The entry point is `rust/crates/csai-server/src/main.rs`; routing and shared state live in `server.rs`, while SQLite schema and compatibility setup live in `db.rs` and `assets/application.sql`.
+The entry point is `rust/crates/csai-server/src/main.rs`; route assembly and shared state live in `server.rs`, while SQLite schema and compatibility setup live in `db.rs` and `assets/application.sql`. `server.rs`, `compat.rs`, and `asm.rs` are split into focused submodules, and runtime state (deep-assessment workers, the C2 watchdog and connection registry, ASM continuation jobs, plugin leases, robot login state, and system-update jobs) is owned by `AppState`.
 
 - `agent-core`: messages, model configuration, tools, Run requests/events, and errors.
 - `agent-provider`: unified streaming events plus DeepSeek, OpenAI, Anthropic, Echo, and test providers.
@@ -55,7 +55,9 @@ The Rust runtime directly owns built-in tools, YAML recipes, providers, HITL, se
 `csai-server` is split into focused modules:
 
 - `auth.rs` / `rbac.rs`: login, persisted sessions, roles, permissions, and resource scope.
-- `server.rs`: conversations, messages, Agent and Runtime APIs, configuration, static hosting, and compatibility routes.
+- `server.rs` / `server/*`: route assembly, auth and RBAC, conversations and Runtime routes, configuration, projects/assets, vulnerabilities, batch jobs, knowledge, HITL, and related handlers.
+- `compat.rs` / `compat/*`: Agent tasks, probes, plan and monitoring, project credentials, storage/terminal, and vulnerability exports.
+- `asm.rs` / `asm/*`: ASM resources, tasks, result sync, screenshots, asset and vulnerability imports, and automatic continuation.
 - `c2.rs`: listeners, sessions, tasks, profiles, payloads, HTTP/HTTPS beacons, and multiple transports.
 - `webshell.rs`: connection management, execution history, command execution, and file operations.
 - `robot.rs` / `robot_background.rs`: bindings, callback verification, long-lived gateways, and vulnerability alert queues.
@@ -85,7 +87,8 @@ High-risk modules include Terminal, WebShell, C2, external MCP, plugins, filesys
 
 ## Maintenance hotspots
 
-- `rust/crates/csai-server/src/server.rs`: routes, authentication, and handler assembly.
+- `rust/crates/csai-server/src/server.rs` and `server/*`: routes, authentication, shared state, and grouped handlers.
+- `rust/crates/csai-server/src/{compat,asm}.rs` and their subdirectories: compatibility endpoints and ASM domain logic.
 - `rust/crates/csai-server/src/db.rs`: SQLite schema and legacy-data compatibility.
 - `rust/crates/agent-runtime/src/runtime.rs`: Agent state machine, tool loop, approvals, and events.
 - `rust/crates/csai-server/src/{c2,robot,plugin}.rs`: external protocols, permissions, and persistence boundaries.

@@ -3,11 +3,11 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Input, Space, Typography } from '@douyinfe/semi-ui';
-import { IconRefresh } from '@douyinfe/semi-icons';
+import { IconRefresh, IconUpload } from '@douyinfe/semi-icons';
 import { useT } from '../../lib/i18n';
 import { DataTable, ErrorBanner, toastError, toastSuccess, toastWarning } from '../../components/ui';
-import * as c2 from './components/c2-api';
-import { joinRemotePath, normalizeRemotePath, parseC2Listing, remoteParentPath } from './components/c2-ls';
+import * as c2 from '../../components/c2/c2-api';
+import { joinRemotePath, normalizeRemotePath, parseC2Listing, remoteParentPath } from '../../components/c2/c2-ls';
 
 const { Text } = Typography;
 
@@ -35,6 +35,8 @@ export default function SessionFiles({ session, canWrite }) {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState(null);
     const [filter, setFilter] = useState('');
+    const [uploading, setUploading] = useState(false);
+    const fileInputRef = useRef(null);
     const alive = useRef(true);
     const autoLoadedRef = useRef('');
 
@@ -116,6 +118,44 @@ export default function SessionFiles({ session, canWrite }) {
         }
     };
 
+    const upload = async event => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        if (!canWrite) {
+            toastWarning(t('c2.files.writeRequired', null, '当前账号没有下发任务的权限'));
+            return;
+        }
+        const remote = joinRemotePath(path, file.name);
+        setUploading(true);
+        try {
+            const staged = await c2.uploadFile(session.id, remote, file);
+            const fileId = staged?.file_id;
+            if (!fileId) throw new Error(t('c2.files.failed', null, '失败'));
+            const created = await c2.createTask({
+                session_id: session.id,
+                task_type: 'upload',
+                payload: { remote_path: remote, file_id: fileId }
+            });
+            const taskId = created?.task?.id;
+            if (!taskId) throw new Error(t('c2.files.failed', null, '失败'));
+            if (created?.task?.status === 'pending_approval') {
+                toastSuccess(t('c2.files.uploadPendingApproval', null, '上传任务待人机协同审批'));
+                return;
+            }
+            const task = await waitTask(taskId);
+            if (!task || task.status !== 'success') {
+                throw new Error(task?.error || t('c2.files.failed', null, '失败'));
+            }
+            toastSuccess(t('c2.files.uploadOk', null, '上传成功'));
+            load(path);
+        } catch (err) {
+            toastError(err, t('c2.files.failed', null, '失败'));
+        } finally {
+            if (alive.current) setUploading(false);
+        }
+    };
+
     const visible = items.filter(item => {
         const keyword = filter.trim().toLowerCase();
         return !keyword || item.name.toLowerCase().includes(keyword);
@@ -155,6 +195,16 @@ export default function SessionFiles({ session, canWrite }) {
                 <Space spacing={8} wrap>
                     <Button size="small" onClick={() => load(remoteParentPath(path))}>{t('c2.files.parent', null, '上级目录')}</Button>
                     <Button size="small" icon={<IconRefresh />} loading={loading} onClick={() => load(path)}>{t('c2.files.refresh', null, '刷新')}</Button>
+                    <Button
+                        size="small"
+                        icon={<IconUpload />}
+                        loading={uploading}
+                        disabled={!canWrite || uploading}
+                        onClick={() => fileInputRef.current?.click()}
+                    >
+                        {t('c2.files.upload', null, '上传')}
+                    </Button>
+                    <input ref={fileInputRef} type="file" hidden onChange={upload} />
                     <Input
                         size="small"
                         value={pathInput}

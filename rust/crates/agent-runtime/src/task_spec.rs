@@ -33,7 +33,10 @@ impl ScopedTaskSpec {
             return Ok(None);
         };
         let scope = parse_scope(arguments.get("scope"))?;
-        let inputs = arguments.get("inputs").cloned().filter(|value| !value.is_null());
+        let inputs = arguments
+            .get("inputs")
+            .cloned()
+            .filter(|value| !value.is_null());
         let expected_outputs = parse_value_list(arguments.get("expected_outputs"))?;
         let parent_artifacts = parse_value_list(arguments.get("parent_artifacts"))?;
         let constraints = parse_string_list(arguments.get("constraints"))?;

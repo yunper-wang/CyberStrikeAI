@@ -191,7 +191,7 @@ update:
 
 若从旧版安装迁移而来，请在 `config.yaml` 或 **系统设置 → 一键更新** 中确认更新源已设为 `https://github.com/Sycun/CyberStrikeAI`（`update.repo` 留空仍指向已停止开源更新的旧仓库地址）。Rust 更新链路会拉取源码、构建并原子替换 release 二进制，保留上一版本用于回滚，同时保留现有自签 TLS 证书与登录会话；详细步骤见[部署指南](docs/zh-CN/deployment.md)与 [`rust/README.md`](rust/README.md)。
 
-历史数据库、配置键与兼容 API 仍可读取；旧版 Go/Pi 二进制已从仓库移除，升级前请备份配置与数据库，并结束活跃任务。详见 [Agent Runtime](docs/zh-CN/agent-runtime.md)。
+历史数据库、配置键与兼容 API 仍可读取；旧版运行时的二进制已从仓库移除，升级前请备份配置与数据库，并结束活跃任务。详见 [Agent Runtime](docs/zh-CN/agent-runtime.md)。
 
 ## 验证与质量边界
 

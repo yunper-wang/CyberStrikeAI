@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use agent_core::{RunRequest, ToolSpec};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const TOOL_SEARCH_NAME: &str = "tool_search";
 pub const CODEMODE_NAME: &str = "codemode";
@@ -50,8 +50,7 @@ pub fn tool_search_spec() -> ToolSpec {
     ToolSpec {
         name: TOOL_SEARCH_NAME.into(),
         description:
-            "Search available tools by name or description and make matching tools callable."
-                .into(),
+            "Search available tools by name or description and make matching tools callable.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -71,8 +70,8 @@ pub fn tool_search_spec() -> ToolSpec {
 pub fn codemode_spec() -> ToolSpec {
     ToolSpec {
         name: CODEMODE_NAME.into(),
-        description:
-            "Run up to 20 tool calls in order and return every result as structured JSON.".into(),
+        description: "Run up to 20 tool calls in order and return every result as structured JSON."
+            .into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -110,12 +109,10 @@ pub fn search_tools(request: &RunRequest, query: &str) -> Vec<ToolSpec> {
         .tools
         .iter()
         .filter(|tool| {
-            tool.name != TOOL_SEARCH_NAME
-                && !(request.codemode && tool.name == CODEMODE_NAME)
+            tool.name != TOOL_SEARCH_NAME && !(request.codemode && tool.name == CODEMODE_NAME)
         })
         .filter_map(|tool| {
-            let haystack =
-                format!("{} {}", tool.name, tool.description).to_lowercase();
+            let haystack = format!("{} {}", tool.name, tool.description).to_lowercase();
             if !terms.iter().all(|term| haystack.contains(term)) {
                 return None;
             }

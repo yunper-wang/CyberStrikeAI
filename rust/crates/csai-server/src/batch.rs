@@ -349,15 +349,116 @@ impl Database {
         id: &str,
         enabled: bool,
     ) -> Result<bool, DatabaseError> {
-        Ok(sqlx::query(
-            "UPDATE batch_task_queues SET schedule_enabled = ? WHERE id = ?",
+        Ok(
+            sqlx::query("UPDATE batch_task_queues SET schedule_enabled = ? WHERE id = ?")
+                .bind(i64::from(enabled))
+                .bind(id)
+                .execute(self.pool())
+                .await?
+                .rows_affected()
+                > 0,
         )
-        .bind(i64::from(enabled))
+    }
+
+    pub async fn cron_scheduled_batch_queues(&self) -> Result<Vec<BatchQueue>, DatabaseError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM batch_task_queues
+            WHERE schedule_mode = 'cron'
+              AND schedule_enabled = 1
+              AND status NOT IN ('cancelled', 'running', 'paused')
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| queue_from_row(row, Vec::new()))
+            .collect())
+    }
+
+    pub async fn set_batch_queue_schedule_error(
+        &self,
+        id: &str,
+        error: &str,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query("UPDATE batch_task_queues SET last_schedule_error = ? WHERE id = ?")
+            .bind(error)
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn refresh_batch_queue_next_run(
+        &self,
+        id: &str,
+        next_run_at: &str,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query(
+            "UPDATE batch_task_queues SET next_run_at = ? WHERE id = ? AND schedule_mode = 'cron'",
+        )
+        .bind(next_run_at)
         .bind(id)
         .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn claim_scheduled_batch_queue_run(
+        &self,
+        id: &str,
+        next_run_at: &str,
+    ) -> Result<Option<String>, DatabaseError> {
+        let now = sqlite_time_now();
+        let mut transaction = self.pool().begin().await?;
+        let owner = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT owner_user_id FROM batch_task_queues WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *transaction)
         .await?
-        .rows_affected()
-            > 0)
+        .flatten();
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        let updated = sqlx::query(
+            r#"
+            UPDATE batch_task_queues
+            SET status = 'running', started_at = ?, completed_at = NULL,
+                current_index = 0, last_run_error = '',
+                last_schedule_trigger_at = ?, last_schedule_error = '',
+                next_run_at = ?
+            WHERE id = ?
+              AND schedule_mode = 'cron'
+              AND schedule_enabled = 1
+              AND status NOT IN ('running', 'paused', 'cancelled')
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(next_run_at)
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            return Ok(None);
+        }
+        sqlx::query(
+            r#"
+            UPDATE batch_tasks
+            SET status = 'pending', started_at = NULL, completed_at = NULL,
+                error = '', result = '', conversation_id = NULL
+            WHERE queue_id = ?
+            "#,
+        )
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(Some(owner))
     }
 
     pub async fn begin_batch_queue(&self, id: &str) -> Result<bool, DatabaseError> {
@@ -449,7 +550,9 @@ impl Database {
         message: &str,
     ) -> Result<BatchTask, DatabaseError> {
         if message.trim().is_empty() {
-            return Err(DatabaseError::Invalid("task message must not be empty".into()));
+            return Err(DatabaseError::Invalid(
+                "task message must not be empty".into(),
+            ));
         }
         let id = Uuid::new_v4().simple().to_string()[..8].to_owned();
         sqlx::query(
@@ -507,25 +610,22 @@ impl Database {
     }
 
     pub async fn delete_batch_queue(&self, id: &str) -> Result<bool, DatabaseError> {
-        let status = sqlx::query_scalar::<_, String>(
-            "SELECT status FROM batch_task_queues WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(self.pool())
-        .await?;
+        let status =
+            sqlx::query_scalar::<_, String>("SELECT status FROM batch_task_queues WHERE id = ?")
+                .bind(id)
+                .fetch_optional(self.pool())
+                .await?;
         if status.as_deref() == Some("running") {
             return Err(DatabaseError::Invalid(
                 "batch queue is still running".into(),
             ));
         }
-        Ok(
-            sqlx::query("DELETE FROM batch_task_queues WHERE id = ?")
-                .bind(id)
-                .execute(self.pool())
-                .await?
-                .rows_affected()
-                > 0,
-        )
+        Ok(sqlx::query("DELETE FROM batch_task_queues WHERE id = ?")
+            .bind(id)
+            .execute(self.pool())
+            .await?
+            .rows_affected()
+            > 0)
     }
 
     pub async fn pending_batch_tasks(
@@ -552,10 +652,7 @@ impl Database {
         .collect())
     }
 
-    pub async fn mark_batch_task_running(
-        &self,
-        task_id: &str,
-    ) -> Result<bool, DatabaseError> {
+    pub async fn mark_batch_task_running(&self, task_id: &str) -> Result<bool, DatabaseError> {
         Ok(sqlx::query(
             r#"
             UPDATE batch_tasks
@@ -570,6 +667,28 @@ impl Database {
         .await?
         .rows_affected()
             > 0)
+    }
+
+    pub async fn fail_pending_batch_tasks(
+        &self,
+        queue_id: &str,
+        status: &str,
+        error: &str,
+    ) -> Result<u64, DatabaseError> {
+        Ok(sqlx::query(
+            r#"
+            UPDATE batch_tasks
+            SET status = ?, completed_at = ?, error = ?
+            WHERE queue_id = ? AND status IN ('pending', 'cancelled')
+            "#,
+        )
+        .bind(status)
+        .bind(sqlite_time_now())
+        .bind(error)
+        .bind(queue_id)
+        .execute(self.pool())
+        .await?
+        .rows_affected())
     }
 
     pub async fn reset_batch_task(
@@ -630,7 +749,9 @@ fn queue_from_row(row: sqlx::sqlite::SqliteRow, tasks: Vec<BatchTask>) -> BatchQ
         hitl_policy: row.get("hitl_policy"),
         agent_mode: row.get("agent_mode"),
         schedule_mode: row.get("schedule_mode"),
-        cron_expr: row.get::<Option<String>, _>("cron_expr").unwrap_or_default(),
+        cron_expr: row
+            .get::<Option<String>, _>("cron_expr")
+            .unwrap_or_default(),
         next_run_at: row.get("next_run_at"),
         schedule_enabled: row.get::<i64, _>("schedule_enabled") != 0,
         last_schedule_trigger_at: row.get("last_schedule_trigger_at"),
@@ -640,11 +761,16 @@ fn queue_from_row(row: sqlx::sqlite::SqliteRow, tasks: Vec<BatchTask>) -> BatchQ
         last_run_error: row
             .get::<Option<String>, _>("last_run_error")
             .unwrap_or_default(),
-        project_id: row.get::<Option<String>, _>("project_id").unwrap_or_default(),
+        project_id: row
+            .get::<Option<String>, _>("project_id")
+            .unwrap_or_default(),
         collection_id: row
             .get::<Option<String>, _>("collection_id")
             .unwrap_or_default(),
-        concurrency: row.get::<Option<i64>, _>("concurrency").unwrap_or(1).clamp(1, 8),
+        concurrency: row
+            .get::<Option<i64>, _>("concurrency")
+            .unwrap_or(1)
+            .clamp(1, 8),
         tasks,
         status: row.get("status"),
         created_at: row.get("created_at"),

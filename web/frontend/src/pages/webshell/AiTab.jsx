@@ -1,23 +1,22 @@
 /**
- * WebShell AI 会话：列出该连接绑定的 AI 对话并只读查看历史消息。
+ * WebShell AI 会话：只展示绑定关系，消息统一在 Chat 工作台查看，避免重复实现聊天渲染。
  */
 import { useCallback, useEffect, useState } from 'react';
-import { Button, Empty, Spin, Tag, Typography } from '@douyinfe/semi-ui';
+import { useNavigate } from 'react-router-dom';
+import { Button, Empty, Spin, Typography } from '@douyinfe/semi-ui';
 import { IconRefresh } from '@douyinfe/semi-icons';
 import { useT } from '../../lib/i18n';
-import { ErrorBanner, MarkdownView } from '../../components/ui';
+import { ErrorBanner } from '../../components/ui';
 import { formatDateTime } from '../../lib/format';
-import { getAiHistory, getConversation, listAiConversations } from './api';
+import { listAiConversations } from './api';
 
 const { Text } = Typography;
 
-const ROLE_COLOR = { user: 'blue', assistant: 'green', system: 'grey', tool: 'violet' };
-
 export default function AiTab({ connection }) {
     const t = useT();
+    const navigate = useNavigate();
     const [conversations, setConversations] = useState([]);
     const [activeId, setActiveId] = useState('');
-    const [messages, setMessages] = useState([]);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState(null);
 
@@ -26,22 +25,10 @@ export default function AiTab({ connection }) {
         setLoading(true);
         setError(null);
         try {
-            const [list, history] = await Promise.all([
-                listAiConversations(connection.id).catch(() => []),
-                getAiHistory(connection.id).catch(() => null)
-            ]);
+            const list = await listAiConversations(connection.id);
             const items = Array.isArray(list) ? list : [];
             setConversations(items);
-            const current = history?.conversationId || items[0]?.id || '';
-            setActiveId(current);
-            if (history?.conversationId) {
-                setMessages(Array.isArray(history.messages) ? history.messages : []);
-            } else if (current) {
-                const conversation = await getConversation(current).catch(() => null);
-                setMessages(Array.isArray(conversation?.messages) ? conversation.messages : []);
-            } else {
-                setMessages([]);
-            }
+            setActiveId(current => (items.some(item => item.id === current) ? current : (items[0]?.id || '')));
         } catch (err) {
             setError(err);
         } finally {
@@ -51,20 +38,7 @@ export default function AiTab({ connection }) {
 
     useEffect(() => { load(); }, [load]);
 
-    const openConversation = async id => {
-        if (!id) return;
-        setActiveId(id);
-        setLoading(true);
-        try {
-            const conversation = await getConversation(id);
-            setMessages(Array.isArray(conversation?.messages) ? conversation.messages : []);
-        } catch (err) {
-            setError(err);
-            setMessages([]);
-        } finally {
-            setLoading(false);
-        }
-    };
+    const active = conversations.find(item => item.id === activeId) || null;
 
     return (
         <div className="webshell-ai">
@@ -82,7 +56,7 @@ export default function AiTab({ connection }) {
                                 <button
                                     type="button"
                                     className={`webshell-ai-item ${item.id === activeId ? 'is-active' : ''}`}
-                                    onClick={() => openConversation(item.id)}
+                                    onClick={() => setActiveId(item.id)}
                                 >
                                     <span className="webshell-ai-title">{item.title || item.id}</span>
                                     <span className="webshell-ai-time">{formatDateTime(item.updatedAt)}</span>
@@ -95,18 +69,25 @@ export default function AiTab({ connection }) {
             <div className="webshell-ai-main">
                 <ErrorBanner error={error} onRetry={load} />
                 {loading && <div className="webshell-ai-loading"><Spin /></div>}
-                {!loading && messages.length === 0 && (
+                {!loading && !active && (
                     <Empty title={t('webshell.aiNoMessage', null, '暂无对话消息')} description={null} style={{ padding: 48 }} />
                 )}
-                {!loading && messages.map(message => (
-                    <div className="webshell-ai-message" key={message.id || `${message.role}-${message.createdAt}`}>
-                        <div className="webshell-ai-message-head">
-                            <Tag size="small" color={ROLE_COLOR[message.role] || 'grey'}>{message.role || 'message'}</Tag>
-                            <Text type="tertiary" size="small">{formatDateTime(message.createdAt)}</Text>
-                        </div>
-                        <MarkdownView content={message.content || ''} />
+                {!loading && active && (
+                    <div className="webshell-ai-message">
+                        <Text strong>{active.title || active.id}</Text>
+                        <Text type="tertiary">{formatDateTime(active.updatedAt)}</Text>
+                        <Text type="secondary">
+                            {t('webshell.aiUnifiedHint', null, '消息记录统一在 Chat 工作台查看，这里只保留会话绑定关系。')}
+                        </Text>
+                        <Button
+                            theme="solid"
+                            type="primary"
+                            onClick={() => navigate(`/chat?conversation=${encodeURIComponent(active.id)}`)}
+                        >
+                            {t('webshell.aiOpenInChat', null, '在 Chat 中打开')}
+                        </Button>
                     </div>
-                ))}
+                )}
             </div>
         </div>
     );

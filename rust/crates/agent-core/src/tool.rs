@@ -1,8 +1,11 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::ModelSpec;
+use crate::{ModelSpec, RunEventPublisher, SpecialistSpec};
 
 fn default_parameters() -> Value {
     serde_json::json!({
@@ -70,14 +73,38 @@ impl ToolResult {
 pub struct ToolContext {
     pub run_id: String,
     pub conversation_id: String,
+    #[doc(hidden)]
+    pub resource_conversation_id: Option<String>,
     pub call_id: String,
     pub execution_id: String,
     pub cancel: CancellationToken,
     pub session_entry_id: Option<String>,
     #[doc(hidden)]
+    pub events: Option<RunEventPublisher>,
+    #[doc(hidden)]
     pub model: Option<ModelSpec>,
     #[doc(hidden)]
     pub tools: Option<Vec<ToolSpec>>,
+    #[doc(hidden)]
+    pub orchestration: Option<String>,
+    #[doc(hidden)]
+    pub orchestration_requires_plan: bool,
+    #[doc(hidden)]
+    pub specialists: Vec<SpecialistSpec>,
+    #[doc(hidden)]
+    pub owner_user_id: Option<String>,
+    #[doc(hidden)]
+    pub project_id: Option<String>,
+    #[doc(hidden)]
+    pub task_call_budget: Option<Arc<AtomicU32>>,
+}
+
+impl ToolContext {
+    pub fn resource_conversation_id(&self) -> &str {
+        self.resource_conversation_id
+            .as_deref()
+            .unwrap_or(&self.conversation_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,6 +112,8 @@ pub struct ApprovalDecision {
     pub approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
 }
 
 impl ApprovalDecision {
@@ -92,6 +121,7 @@ impl ApprovalDecision {
         Self {
             approved: true,
             reason: None,
+            arguments: None,
         }
     }
 
@@ -99,6 +129,15 @@ impl ApprovalDecision {
         Self {
             approved: false,
             reason: Some(reason.into()),
+            arguments: None,
+        }
+    }
+
+    pub fn approved_with_arguments(arguments: Value) -> Self {
+        Self {
+            approved: true,
+            reason: None,
+            arguments: Some(arguments),
         }
     }
 }

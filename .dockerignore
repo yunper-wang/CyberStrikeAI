@@ -54,7 +54,7 @@ rust/target/
 web/frontend/node_modules/
 web/frontend/test-results/
 web/frontend/playwright-report/
-skills/.pi/
+skills/.agent/
 
 # Documentation, screenshots & desktop plugins not needed in runtime image
 docs/

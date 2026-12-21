@@ -68,15 +68,19 @@ test('c2 session detail renders shell console tabs, runs commands, and lazy-load
 
     mockApi.respond('POST', `/api/c2/sessions/${activeSession.id}/tasks`, req => enqueueTask(activeSession.id, req.body));
     mockApi.respond('POST', '/api/c2/tasks', req => enqueueTask(req.body.session_id, req.body));
+    mockApi.respond('POST', '/api/c2/files/upload', () => ({
+        json: { file_id: 'f_upload_01', size: 12, filename: 'drop.bin', remote_path: 'drop.bin' }
+    }));
 
-    const main = await visit(page, 'c2-sessions');
+    const main = await visit(page, 'c2?tab=sessions');
     await main.locator('.c2-session-item').filter({ hasText: 'prod-centos' }).click();
 
     // All 4 tabs and the shell console must be visible immediately after selecting a session.
-    await expect(main.getByRole('tab', { name: label('c2.sessions.terminal', '终端') })).toBeVisible();
-    await expect(main.getByRole('tab', { name: label('c2.sessions.files', '文件') })).toBeVisible();
-    await expect(main.getByRole('tab', { name: label('c2.sessions.tasks', '任务') })).toBeVisible();
-    await expect(main.getByRole('tab', { name: label('c2.sessions.info', '信息') })).toBeVisible();
+    const sessionTabs = main.locator('.c2-session-tabs');
+    await expect(sessionTabs.getByRole('tab', { name: label('c2.sessions.terminal', '终端') })).toBeVisible();
+    await expect(sessionTabs.getByRole('tab', { name: label('c2.sessions.files', '文件') })).toBeVisible();
+    await expect(sessionTabs.getByRole('tab', { name: label('c2.sessions.tasks', '任务') })).toBeVisible();
+    await expect(sessionTabs.getByRole('tab', { name: label('c2.sessions.info', '信息') })).toBeVisible();
 
     const terminalLog = main.locator('.c2-terminal-log');
     await expect(terminalLog).toBeVisible();
@@ -107,6 +111,18 @@ test('c2 session detail renders shell console tabs, runs commands, and lazy-load
     await main.getByRole('tab', { name: label('c2.sessions.files', '文件') }).click();
     await expect(main.locator('.c2-files').getByText('flag.txt')).toBeVisible();
     expect(mockApi.calls('POST', '/api/c2/tasks').length).toBe(1);
+
+    await main.locator('.c2-files input[type=file]').setInputFiles({
+        name: 'drop.bin',
+        mimeType: 'application/octet-stream',
+        buffer: Buffer.from('upload-bytes')
+    });
+    await expect.poll(() => mockApi.calls('POST', '/api/c2/files/upload').length).toBe(1);
+    await expect.poll(() => mockApi.calls('POST', '/api/c2/tasks').some(call =>
+        call.body?.task_type === 'upload'
+        && call.body?.payload?.file_id === 'f_upload_01'
+        && call.body?.payload?.remote_path === 'drop.bin'
+    )).toBe(true);
 
     // Switching to Info and back to Terminal preserves existing terminal output (keepDOM).
     await main.getByRole('tab', { name: label('c2.sessions.info', '信息') }).click();

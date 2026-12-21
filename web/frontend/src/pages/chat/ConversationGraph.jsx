@@ -5,7 +5,7 @@ import { ErrorBanner, toastError, toastSuccess } from '../../components/ui';
 import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
 import { api } from '../../lib/http';
-import RecordGraph from '../graph/RecordGraph';
+import RecordGraph from '../../components/graph/RecordGraph';
 
 export default function ConversationGraph({ item, onClose }) {
     const t = useT();

@@ -8,8 +8,8 @@ import { SectionCard, ErrorBanner, JsonViewer, KeyValueList, toastError } from '
 import { formatDateTime } from '../../lib/format';
 import { GraphNodeIcon } from '../../components/graph-card';
 import { GRAPH_KIND_COLOR, kindText, stateText, truncateText } from './labels';
-import LineageReader from '../graph/LineageReader';
-import { makeLineage } from '../graph/lineage';
+import LineageReader from '../../components/graph/LineageReader';
+import { makeLineage } from '../../components/graph/lineage';
 import GraphCanvas from './GraphCanvas';
 import GraphBrief from './GraphBrief';
 import { prepareGraph } from './graphLayout';

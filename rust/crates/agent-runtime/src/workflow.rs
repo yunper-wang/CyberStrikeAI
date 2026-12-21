@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use agent_core::{
-    ModelSpec, RunRequest, RuntimeError, StopReason, ToolSpec, Usage,
-};
+use agent_core::{ModelSpec, RunRequest, RuntimeError, StopReason, ToolSpec, Usage};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 
-use crate::subagent::run_to_completion;
 use crate::AgentRuntime;
+use crate::subagent::run_to_completion;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowStep {
@@ -153,9 +151,7 @@ impl Workflow {
                 let request = RunRequest::new(
                     format!("{run_id}:{}", step.id),
                     format!("{conversation_id}:{}", step.id),
-                    step.model
-                        .clone()
-                        .unwrap_or_else(|| default_model.clone()),
+                    step.model.clone().unwrap_or_else(|| default_model.clone()),
                     prompt,
                 )
                 .with_system_prompt(step.system_prompt.clone())
@@ -165,11 +161,12 @@ impl Workflow {
                 requests.push((index, request));
             }
 
-            let completed_wave = join_all(requests.into_iter().map(|(index, request)| async move {
-                let outcome = run_to_completion(runtime.start(request)).await;
-                (index, outcome)
-            }))
-            .await;
+            let completed_wave =
+                join_all(requests.into_iter().map(|(index, request)| async move {
+                    let outcome = run_to_completion(runtime.start(request)).await;
+                    (index, outcome)
+                }))
+                .await;
             for (index, outcome) in completed_wave {
                 let outcome = outcome?;
                 let step = &self.steps[index];

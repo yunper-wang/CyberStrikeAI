@@ -269,7 +269,7 @@ storage:
 | `workspace` | 30 天 | Agent 工作区 `tmp/workspace` |
 | `reduction` | 7 天 | 超长工具输出落盘 `tmp/reduction` |
 | `conversation_artifacts` | 30 天 | 摘要与超长输入台账 `data/conversation_artifacts` |
-| `plantask` | 30 天 | 多代理计划看板 `skills/.pi/plantask` |
+| `plantask` | 30 天 | 多代理计划看板 `skills/.agent/plantask` |
 | `c2_artifacts` | 30 天 | C2 回传/上传/下发/payload `tmp/c2`（清理 payload 后下载链接失效） |
 | `chat_uploads` | 90 天 | 对话上传附件 `chat_uploads` |
 | `workflow_checkpoints` | 7 天 | 工作流断点 `data/workflow-checkpoints` |

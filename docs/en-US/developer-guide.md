@@ -2,7 +2,7 @@
 
 [中文](../zh-CN/developer-guide.md)
 
-CyberStrikeAI is now a Rust backend and Agent Runtime with a React + Semi Design frontend. The Go/Pi runtime has been removed.
+CyberStrikeAI is now a Rust backend and Agent Runtime with a React + Semi Design frontend. The legacy runtime has been removed.
 
 ## Project layout
 

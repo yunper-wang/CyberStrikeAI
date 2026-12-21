@@ -47,7 +47,7 @@ export default function OperationsSection() {
     return <>
         <SectionCard
             title={t('operations.researchTitle', null, '全局研究与证据')}
-            description={t('operations.researchDesc', null, '普通对话、Pi 多代理、批量任务和深度测评共用。')}
+            description={t('operations.researchDesc', null, '普通对话、多代理、批量任务和深度测评共用。')}
         >
             {switches.map(([key, label]) => (
                 <div key={key} style={{ marginBottom: 16 }}>
@@ -60,7 +60,7 @@ export default function OperationsSection() {
             <Banner
                 type="info"
                 closeIcon={null}
-                description={t('operations.researchBanner', null, '网页读取只访问公开地址。HTTP 请求不会自动重试或跟随重定向；保存 HTTP 证据同时覆盖 http_request、http-framework-test 与网页读取。模型诊断使用 Pi 原生 provider 回调；正文加密保存，模型凭据脱敏。')}
+                description={t('operations.researchBanner', null, '网页读取只访问公开地址。HTTP 请求不会自动重试或跟随重定向；保存 HTTP 证据同时覆盖 http_request、http-framework-test 与网页读取。模型诊断使用 Agent 原生 provider 回调；正文加密保存，模型凭据脱敏。')}
             />
             <div className="settings-vision-grid" style={{ marginTop: 16 }}>
                 <label className="settings-field">
@@ -78,7 +78,7 @@ export default function OperationsSection() {
         </SectionCard>
         <SectionCard
             title={t('operations.sandboxTitle', null, '任务容器')}
-            description={t('operations.sandboxDesc', null, 'Pi 使用原生工具及 operations 接口；命令在独立非 root Docker 容器内执行，关闭后沿用现有进程治理。')}
+            description={t('operations.sandboxDesc', null, 'Agent 使用原生工具及 operations 接口；命令在独立非 root Docker 容器内执行，关闭后沿用现有进程治理。')}
         >
             <Space>
                 <Switch aria-label={t('operations.sandboxEnabled', null, '启用任务容器')} checked={!!form.sandbox?.enabled} disabled={locked} onChange={v => sandbox('enabled', v)} />

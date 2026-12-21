@@ -2,7 +2,7 @@
 import { Button, Space, Typography } from '@douyinfe/semi-ui';
 import { useT } from '../../../lib/i18n';
 import { DataTable } from '../../../components/ui';
-import { TooltipText } from '../../asset-library/components/AssetBits';
+import { TooltipText } from '../../../components/assets/AssetBits';
 import { inferTarget } from './providers';
 
 const { Text } = Typography;

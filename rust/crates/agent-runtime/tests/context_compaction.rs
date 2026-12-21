@@ -1,15 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use agent_core::{
-    ContentPart, Message, ModelSpec, RunEvent, RunRequest, StopReason,
-};
+use agent_core::{ContentPart, Message, ModelSpec, RunEvent, RunRequest, StopReason};
 use agent_provider::testing::RecordingScriptedProvider;
-use agent_provider::{
-    ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError,
-};
-use agent_runtime::{
-    AgentRuntime, ModelSummarizingCompactor, RunHandle, SlidingWindowCompactor,
-};
+use agent_provider::{ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError};
+use agent_runtime::{AgentRuntime, ModelSummarizingCompactor, RunHandle, SlidingWindowCompactor};
 use agent_session::InMemorySessionStore;
 use agent_tools::ToolRegistry;
 use async_trait::async_trait;
@@ -30,20 +24,14 @@ impl ModelProvider for PendingProvider {
         _request: ModelRequest,
         _cancel: CancellationToken,
     ) -> Result<ModelStream, ProviderError> {
-        Ok(Box::pin(stream::pending::<Result<
-            ModelStreamEvent,
-            ProviderError,
-        >>()))
+        Ok(Box::pin(stream::pending::<
+            Result<ModelStreamEvent, ProviderError>,
+        >()))
     }
 }
 
 fn assistant(text: &str) -> Message {
-    Message::assistant(
-        vec![ContentPart::Text {
-            text: text.into(),
-        }],
-        Vec::new(),
-    )
+    Message::assistant(vec![ContentPart::Text { text: text.into() }], Vec::new())
 }
 
 fn response(text: &str) -> Vec<ModelStreamEvent> {
@@ -172,13 +160,8 @@ async fn model_compactor_summarizes_dropped_turns_before_sending_context() {
         Message::user("u3"),
         assistant("a3"),
     ];
-    let request = RunRequest::new(
-        "run-model-compact",
-        "conv-model-compact",
-        model,
-        "u4",
-    )
-    .with_history(history.clone());
+    let request = RunRequest::new("run-model-compact", "conv-model-compact", model, "u4")
+        .with_history(history.clone());
 
     let RunHandle {
         events,
@@ -200,9 +183,7 @@ async fn model_compactor_summarizes_dropped_turns_before_sending_context() {
 
     let compacted = &requests[1].messages;
     assert_eq!(compacted.len(), 4);
-    assert!(compacted[0]
-        .text()
-        .starts_with("<conversation_summary>"));
+    assert!(compacted[0].text().starts_with("<conversation_summary>"));
     assert!(compacted[0].text().contains("summary-ok"));
     assert_eq!(compacted.last().expect("last").text(), "u4");
     assert_eq!(outcome.response, "final");
@@ -262,12 +243,8 @@ async fn empty_model_summary_fails_the_run_explicitly() {
 #[tokio::test]
 async fn cancellation_interrupts_a_pending_summary_provider() {
     let provider = Arc::new(PendingProvider);
-    let compactor = ModelSummarizingCompactor::new(
-        provider,
-        ModelSpec::new("scripted", "summary-model"),
-        1,
-        1,
-    );
+    let compactor =
+        ModelSummarizingCompactor::new(provider, ModelSpec::new("scripted", "summary-model"), 1, 1);
     let runtime = AgentRuntime::new(
         Arc::new(PendingProvider),
         Arc::new(ToolRegistry::new()),

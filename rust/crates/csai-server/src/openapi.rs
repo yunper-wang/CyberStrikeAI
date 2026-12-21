@@ -48,16 +48,44 @@ fn routes() -> Vec<(&'static str, &'static str, &'static str)> {
         ("get", "/api/conversations/{id}", "Get conversation"),
         ("put", "/api/conversations/{id}", "Update conversation"),
         ("delete", "/api/conversations/{id}", "Delete conversation"),
-        ("get", "/api/conversations/{id}/results", "Aggregate conversation results"),
+        (
+            "get",
+            "/api/conversations/{id}/results",
+            "Aggregate conversation results",
+        ),
         ("post", "/api/runtime/chat", "Run agent synchronously"),
         ("post", "/api/runtime/runs", "Start agent run"),
-        ("get", "/api/runtime/runs/{run_id}/events", "Stream run events"),
-        ("post", "/api/runtime/runs/{run_id}/control", "Control agent run"),
+        (
+            "get",
+            "/api/runtime/runs/{run_id}/events",
+            "Stream run events",
+        ),
+        (
+            "post",
+            "/api/runtime/runs/{run_id}/control",
+            "Control agent run",
+        ),
         ("get", "/api/runtime/tools", "List runtime tools"),
-        ("post", "/api/runtime/missions", "Run an acceptance-gated agent mission"),
-        ("get", "/api/runtime/missions", "List persisted agent missions"),
-        ("get", "/api/runtime/missions/{mission_id}", "Get persisted mission checkpoint"),
-        ("get", "/api/runtime/evidence", "List recorded tool evidence"),
+        (
+            "post",
+            "/api/runtime/missions",
+            "Run an acceptance-gated agent mission",
+        ),
+        (
+            "get",
+            "/api/runtime/missions",
+            "List persisted agent missions",
+        ),
+        (
+            "get",
+            "/api/runtime/missions/{mission_id}",
+            "Get persisted mission checkpoint",
+        ),
+        (
+            "get",
+            "/api/runtime/evidence",
+            "List recorded tool evidence",
+        ),
         ("get", "/api/projects", "List projects"),
         ("post", "/api/projects", "Create project"),
         ("get", "/api/assets", "List assets"),
@@ -78,7 +106,11 @@ fn routes() -> Vec<(&'static str, &'static str, &'static str)> {
         ("get", "/api/external-mcp", "List external MCP servers"),
         ("get", "/api/asm/resources", "List ASM resources"),
         ("get", "/api/c2/listeners", "List C2 listeners"),
-        ("get", "/api/webshell/connections", "List WebShell connections"),
+        (
+            "get",
+            "/api/webshell/connections",
+            "List WebShell connections",
+        ),
         ("get", "/api/deep-assessments", "List deep assessments"),
     ]
 }
@@ -88,8 +120,10 @@ pub async fn openapi_spec(
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Json<Value>, ApiError> {
-    if !authenticated.0.has_permission("chat:read") {
-        return Err(ApiError::Forbidden("missing permission: chat:read".into()));
+    if !authenticated.0.has_permission("openapi:read") {
+        return Err(ApiError::Forbidden(
+            "missing permission: openapi:read".into(),
+        ));
     }
     let scheme = headers
         .get("x-forwarded-proto")
@@ -109,10 +143,7 @@ pub async fn openapi_spec(
                 existing.extend(operations);
             }
         } else {
-            paths.insert(
-                route.to_owned(),
-                path_item(method, summary),
-            );
+            paths.insert(route.to_owned(), path_item(method, summary));
         }
     }
 

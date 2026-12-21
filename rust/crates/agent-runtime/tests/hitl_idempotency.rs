@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agent_core::{
@@ -10,8 +10,8 @@ use agent_provider::{ModelStreamEvent, ToolCallDelta};
 use agent_runtime::{AgentRuntime, RunHandle};
 use agent_session::InMemorySessionStore;
 use agent_tools::{
-    BeginExecution, InMemoryToolExecutionStore, RequireAllTools, ToolError,
-    ToolExecutionStore, ToolRegistry,
+    BeginExecution, InMemoryToolExecutionStore, RequireAllTools, ToolError, ToolExecutionStore,
+    ToolRegistry,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -93,7 +93,12 @@ async fn approved_tool_executes_after_approval_event() {
         mut events,
         control,
         join,
-    } = runtime.start(RunRequest::new("run-approved", "conv-approved", model(), "go"));
+    } = runtime.start(RunRequest::new(
+        "run-approved",
+        "conv-approved",
+        model(),
+        "go",
+    ));
 
     let mut saw_request = false;
     let mut saw_resolved = false;
@@ -121,9 +126,7 @@ async fn approved_tool_executes_after_approval_event() {
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(outcome.response, "done");
     assert!(outcome.history.iter().any(|message| {
-        message.role == Role::Tool
-            && message.text() == "ok"
-            && message.is_error == Some(false)
+        message.role == Role::Tool && message.text() == "ok" && message.is_error == Some(false)
     }));
 }
 
@@ -155,12 +158,7 @@ async fn denied_tool_does_not_execute_and_model_can_recover() {
         mut events,
         control,
         join,
-    } = runtime.start(RunRequest::new(
-        "run-denied",
-        "conv-denied",
-        model(),
-        "go",
-    ));
+    } = runtime.start(RunRequest::new("run-denied", "conv-denied", model(), "go"));
 
     let mut saw_denial = false;
     while let Some(event) = events.recv().await {
@@ -216,40 +214,41 @@ async fn completed_execution_is_reused_by_deterministic_execution_id() {
     )
     .with_execution_store(store.clone());
 
-    let mut first = runtime.start(RunRequest::new(
-        "run-shared",
-        "conv-a",
-        model(),
-        "first",
-    ));
+    let mut first = runtime.start(RunRequest::new("run-shared", "conv-a", model(), "first"));
     let _ = collect_until_terminal(&mut first.events).await;
-    let first_outcome = first.join.await.expect("task panicked").expect("run failed");
+    let first_outcome = first
+        .join
+        .await
+        .expect("task panicked")
+        .expect("run failed");
     assert_eq!(first_outcome.response, "first");
 
     let RunHandle {
         mut events,
         control: _,
         join,
-    } = runtime.start(RunRequest::new(
-        "run-shared",
-        "conv-b",
-        model(),
-        "second",
-    ));
+    } = runtime.start(RunRequest::new("run-shared", "conv-b", model(), "second"));
     let emitted = collect_until_terminal(&mut events).await;
     let second_outcome = join.await.expect("task panicked").expect("run failed");
 
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(second_outcome.response, "second");
-    assert!(emitted
-        .iter()
-        .any(|event| matches!(event, RunEvent::ToolExecutionReused { .. })));
-    assert!(!emitted
-        .iter()
-        .any(|event| matches!(event, RunEvent::ToolExecutionFinished { .. })));
-    assert!(second_outcome.history.iter().any(|message| {
-        message.role == Role::Tool && message.text() == "original result"
-    }));
+    assert!(
+        emitted
+            .iter()
+            .any(|event| matches!(event, RunEvent::ToolExecutionReused { .. }))
+    );
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event, RunEvent::ToolExecutionFinished { .. }))
+    );
+    assert!(
+        second_outcome
+            .history
+            .iter()
+            .any(|message| { message.role == Role::Tool && message.text() == "original result" })
+    );
     assert_eq!(store.len(), 1);
 }
 
@@ -287,12 +286,7 @@ async fn in_flight_execution_is_not_replayed_automatically() {
         mut events,
         control: _,
         join,
-    } = runtime.start(RunRequest::new(
-        "run-uncertain",
-        "conv-u",
-        model(),
-        "go",
-    ));
+    } = runtime.start(RunRequest::new("run-uncertain", "conv-u", model(), "go"));
     let _ = collect_until_terminal(&mut events).await;
     let outcome = join.await.expect("task panicked").expect("run failed");
 
@@ -318,11 +312,7 @@ async fn cancellation_while_waiting_for_approval_skips_tool_and_persists_error_r
         }
     });
 
-    let provider = ScriptedProvider::new(vec![tool_call_script(
-        "call-cancel",
-        "echo",
-        "{}",
-    )]);
+    let provider = ScriptedProvider::new(vec![tool_call_script("call-cancel", "echo", "{}")]);
     let runtime = AgentRuntime::new(
         Arc::new(provider),
         Arc::new(tools),
@@ -334,12 +324,7 @@ async fn cancellation_while_waiting_for_approval_skips_tool_and_persists_error_r
         mut events,
         control,
         join,
-    } = runtime.start(RunRequest::new(
-        "run-cancel",
-        "conv-cancel",
-        model(),
-        "go",
-    ));
+    } = runtime.start(RunRequest::new("run-cancel", "conv-cancel", model(), "go"));
 
     while let Some(event) = events.recv().await {
         match event {

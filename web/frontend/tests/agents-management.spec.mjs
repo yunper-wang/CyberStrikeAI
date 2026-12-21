@@ -18,7 +18,7 @@ for (const kind of ['sub', 'orchestrator']) {
         mockApi.respond('GET', path, { json: { agents: [row] } });
         mockApi.respond('GET', file, { json: detail });
         mockApi.respond('PUT', file, { json: {} });
-        const main = await visit(page, 'agents-management');
+        const main = await visit(page, 'agents?tab=catalog');
         const reads = mockApi.calls('GET', path).length;
         await editButton(main).click();
         const drawer = page.getByRole('dialog');
@@ -46,7 +46,7 @@ test('failed reads never open a blank editor and failed saves keep the draft', a
     const file = path + '/' + row.filename;
     mockApi.respond('GET', path, { json: { agents: [row] } });
     mockApi.fail('GET', file, 'Read failed');
-    const main = await visit(page, 'agents-management');
+    const main = await visit(page, 'agents?tab=catalog');
     const drawer = page.getByRole('dialog');
     await editButton(main).click();
     await expect(page.getByText('Read failed')).toBeVisible();
@@ -69,7 +69,7 @@ test('new agents still use POST and can be reopened for editing', async ({ page,
         mockApi.respond('GET', path + '/' + row.filename, { json: { ...body, id: 'draft' } });
         return { json: { filename: row.filename } };
     });
-    const main = await visit(page, 'agents-management');
+    const main = await visit(page, 'agents?tab=catalog');
     await main.getByRole('button', { name: label('agentsPage.catalog.add') }).click();
     const drawer = page.getByRole('dialog');
     await drawer.getByPlaceholder(label('agentsPage.catalog.example')).fill(row.filename);

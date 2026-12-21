@@ -191,7 +191,7 @@ update:
 
 When migrating an older installation, ensure `update.repo` is set to `https://github.com/Sycun/CyberStrikeAI` in `config.yaml` or under **System settings → One-Click Update** (leaving `update.repo` empty still points to the historical upstream URL, which no longer publishes open-source updates). The Rust update path pulls the latest source, builds and atomically installs a release binary, preserves the previous binary for rollback, and keeps existing self-signed TLS certificates and active sessions; see [deployment](docs/en-US/deployment.md) and [`rust/README.md`](rust/README.md) for details.
 
-Historical databases, configuration keys, and compatibility APIs remain readable. The Go/Pi binaries have been removed from the repository; back up configuration and databases and finish active runs before upgrading. See the [Agent Runtime guide](docs/en-US/agent-runtime.md).
+Historical databases, configuration keys, and compatibility APIs remain readable. Legacy runtime binaries have been removed from the repository; back up configuration and databases and finish active runs before upgrading. See the [Agent Runtime guide](docs/en-US/agent-runtime.md).
 
 ## Validation and scope
 

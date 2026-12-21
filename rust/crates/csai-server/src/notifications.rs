@@ -1,6 +1,6 @@
-use chrono::{DateTime, Duration, Utc};
 use axum::Json;
 use axum::extract::{Query, State};
+use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -63,15 +63,19 @@ async fn conversation_access(
     if conversation_id.trim().is_empty() {
         return Ok(false);
     }
-    Ok(state
-        .db
-        .user_can_access(
-            &authenticated.0.user.id,
-            &authenticated.0.scope,
-            "conversation",
-            conversation_id,
-        )
-        .await?)
+    match crate::access::ensure_conversation_access(
+        state,
+        &authenticated.0,
+        conversation_id,
+        None,
+        crate::access::MissingResource::Allow,
+    )
+    .await
+    {
+        Ok(()) => Ok(true),
+        Err(ApiError::Forbidden(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 async fn can_access_vulnerability(
@@ -87,22 +91,28 @@ async fn can_access_vulnerability(
     if owner_user_id == authenticated.0.user.id {
         return Ok(true);
     }
-    if !project_id.is_empty()
-        && state
-            .db
-            .user_can_access_project(
-                &authenticated.0.user.id,
-                &authenticated.0.scope,
-                project_id,
-            )
-            .await?
-    {
-        return Ok(true);
+    if !project_id.is_empty() {
+        match crate::access::ensure_project_access(
+            state,
+            &authenticated.0,
+            project_id,
+            None,
+            crate::access::MissingResource::Allow,
+        )
+        .await
+        {
+            Ok(()) => return Ok(true),
+            Err(ApiError::Forbidden(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
     conversation_access(state, authenticated, conversation_id).await
 }
 
-async fn read_event_ids(state: &AppState, user_id: &str) -> Result<std::collections::HashSet<String>, ApiError> {
+async fn read_event_ids(
+    state: &AppState,
+    user_id: &str,
+) -> Result<std::collections::HashSet<String>, ApiError> {
     let rows = sqlx::query_scalar::<_, String>(
         "SELECT event_id FROM notification_reads_by_user WHERE user_id = ?",
     )
@@ -318,8 +328,7 @@ pub async fn notification_summary(
     }
 
     items.retain(|item| {
-        item["actionable"].as_bool().unwrap_or(false)
-            || !item["read"].as_bool().unwrap_or(false)
+        item["actionable"].as_bool().unwrap_or(false) || !item["read"].as_bool().unwrap_or(false)
     });
     items.sort_by(|left, right| {
         right["ts"]
@@ -328,10 +337,7 @@ pub async fn notification_summary(
             .cmp(left["ts"].as_str().unwrap_or_default())
     });
     items.truncate(limit);
-    let p0_count = items
-        .iter()
-        .filter(|item| item["level"] == "p0")
-        .count();
+    let p0_count = items.iter().filter(|item| item["level"] == "p0").count();
     let unread_count = items.len();
     counts.insert("hitlPending".into(), json!(hitl_count));
     counts.insert("newCriticalVulns".into(), json!(critical));
@@ -355,10 +361,16 @@ pub async fn notification_summary(
 
 fn markable_event_id(value: &str) -> Option<&str> {
     let value = value.trim();
-    ["vuln:", "exec_failed:", "task_long:", "task_completed:", "c2evt:"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
-        .then_some(value)
+    [
+        "vuln:",
+        "exec_failed:",
+        "task_long:",
+        "task_completed:",
+        "c2evt:",
+    ]
+    .iter()
+    .any(|prefix| value.starts_with(prefix))
+    .then_some(value)
 }
 
 pub async fn mark_notifications_read(

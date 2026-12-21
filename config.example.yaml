@@ -104,7 +104,7 @@ storage:
     conversation_artifacts: # 摘要与超长输入台账 data/conversation_artifacts；默认 30 天
       enabled: true
       retention_days: 30
-    plantask: # 多代理计划看板 skills/.pi/plantask；默认 30 天（纯派生数据）
+    plantask: # 多代理计划看板 skills/.agent/plantask；默认 30 天（纯派生数据）
       enabled: true
       retention_days: 30
     c2_artifacts: # C2 回传截图/上传件/下发文件/payload tmp/c2；默认 30 天
@@ -401,7 +401,7 @@ multi_agent:
     codemode_mode: on # 兼容字段；常规模式保留独立工具
     codemode_inline_budget: 0 # 兼容字段；由 Runtime 控制工具目录预算
     plantask_enable: true
-    plantask_rel_dir: .pi/plantask
+    plantask_rel_dir: .agent/plantask
     reduction_enable: true
     reduction_root_dir: tmp/reduction
     reduction_max_length_for_trunc: 12000
@@ -591,7 +591,7 @@ robots:
 # ============================================
 
 # 技能包目录：每个子目录仅标准 SKILL.md（Agent Skills：front matter 仅 name、description）+ 可选附属文件；无 SKILL.yaml
-# 示例：skills/cyberstrike-pi-demo/
+# 示例：skills/cyberstrike-agent-demo/
 skills_dir: skills # Skills配置文件目录（相对于配置文件所在目录）
 # ============================================
 # 多代理子 Agent（Markdown，唯一维护处）

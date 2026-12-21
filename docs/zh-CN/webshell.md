@@ -24,7 +24,6 @@ WebShell 管理用于保存授权目标的 WebShell 连接，并通过 Web 页�
 - `PUT /api/webshell/connections/:id/state`
 - `POST /api/webshell/exec`
 - `POST /api/webshell/file`
-- `GET /api/webshell/connections/:id/ai-history`
 - `GET /api/webshell/connections/:id/ai-conversations`
 
 ## MCP 工具

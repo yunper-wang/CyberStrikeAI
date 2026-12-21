@@ -6,7 +6,7 @@ use agent_provider::testing::ScriptedProvider;
 use agent_runtime::AgentRuntime;
 use agent_session::InMemorySessionStore;
 use agent_tools::ToolRegistry;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 

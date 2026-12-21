@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::server::{ApiError, AppState, Authenticated};
 
 #[derive(Debug, Clone, Default)]
-struct ParsedAgent {
+pub(crate) struct ParsedAgent {
     id: String,
     name: String,
     description: String,
@@ -17,6 +17,16 @@ struct ParsedAgent {
     bind_role: String,
     max_iterations: i64,
     kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedSpecialist {
+    pub id: String,
+    pub description: String,
+    pub instruction: String,
+    pub tools: Vec<String>,
+    pub bind_role: String,
+    pub max_iterations: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,9 +163,7 @@ fn split_front_matter(raw: &str) -> Result<(Option<Value>, String), ApiError> {
             .map_err(|error| ApiError::BadRequest(format!("front matter 无效: {error}")))?
     };
     if !mapping.is_object() {
-        return Err(ApiError::BadRequest(
-            "front matter 必须是 YAML 对象".into(),
-        ));
+        return Err(ApiError::BadRequest("front matter 必须是 YAML 对象".into()));
     }
     Ok((Some(mapping), body.join("\n").trim().to_owned()))
 }
@@ -230,9 +238,7 @@ pub(crate) fn read_agent_instruction(
 fn is_orchestrator(filename: &str, kind: &str) -> bool {
     matches!(
         filename.to_ascii_lowercase().as_str(),
-        "orchestrator.md"
-            | "orchestrator-plan-execute.md"
-            | "orchestrator-supervisor.md"
+        "orchestrator.md" | "orchestrator-plan-execute.md" | "orchestrator-supervisor.md"
     ) || kind.eq_ignore_ascii_case("orchestrator")
 }
 
@@ -290,7 +296,10 @@ fn render_agent(payload: &AgentPayload) -> Result<String, ApiError> {
     }
     let yaml = serde_yaml::to_string(&front)
         .map_err(|error| ApiError::Internal(format!("序列化智能体失败: {error}")))?;
-    Ok(format!("---\n{yaml}---\n\n{}\n", payload.instruction.trim()))
+    Ok(format!(
+        "---\n{yaml}---\n\n{}\n",
+        payload.instruction.trim()
+    ))
 }
 
 fn list_entries(directory: &Path) -> Result<Vec<AgentSummary>, ApiError> {
@@ -298,9 +307,7 @@ fn list_entries(directory: &Path) -> Result<Vec<AgentSummary>, ApiError> {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
-            return Err(ApiError::Internal(format!(
-                "读取 agents 目录失败: {error}"
-            )));
+            return Err(ApiError::Internal(format!("读取 agents 目录失败: {error}")));
         }
     };
     let mut files = entries
@@ -343,6 +350,68 @@ fn list_entries(directory: &Path) -> Result<Vec<AgentSummary>, ApiError> {
         });
     }
     Ok(agents)
+}
+
+pub(crate) fn load_specialists(directory: &Path) -> Result<Vec<LoadedSpecialist>, ApiError> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(ApiError::Internal(format!("读取 agents 目录失败: {error}")));
+        }
+    };
+    let mut files = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut specialists = Vec::new();
+    for path in files {
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let raw = std::fs::read_to_string(&path).map_err(|error| {
+            ApiError::BadRequest(format!("无法读取 Agent 文件 {}: {error}", path.display()))
+        })?;
+        let parsed = parse_agent(&raw)?;
+        if is_orchestrator(&filename, &parsed.kind) {
+            continue;
+        }
+        let id = if parsed.id.trim().is_empty() {
+            let name = parsed.name.trim();
+            if name.is_empty() {
+                filename.trim_end_matches(".md").to_owned()
+            } else {
+                slug_id(name)
+            }
+        } else {
+            parsed.id.trim().to_owned()
+        };
+        let instruction = parsed.instruction.trim();
+        if instruction.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "Agent 文件缺少 instruction 正文: {filename}"
+            )));
+        }
+        specialists.push(LoadedSpecialist {
+            id,
+            description: parsed.description.trim().to_owned(),
+            instruction: instruction.to_owned(),
+            tools: parsed.tools,
+            bind_role: parsed.bind_role.trim().to_owned(),
+            max_iterations: parsed.max_iterations.max(0) as u32,
+        });
+    }
+    Ok(specialists)
 }
 
 pub async fn list_markdown_agents(

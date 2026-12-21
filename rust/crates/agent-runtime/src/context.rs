@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use agent_core::{ContentPart, Message, ModelSpec, Role, RuntimeError};
-use agent_provider::{
-    ModelProvider, ModelRequest, ModelStreamEvent,
-};
+use agent_provider::{ModelProvider, ModelRequest, ModelStreamEvent};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -150,10 +148,7 @@ impl ContextCompactor for ModelSummarizingCompactor {
             });
         };
 
-        let transcript = transcript_for_summary(
-            &messages[..dropped_count],
-            self.max_input_chars,
-        );
+        let transcript = transcript_for_summary(&messages[..dropped_count], self.max_input_chars);
         let mut summary_model = self.model.clone();
         summary_model.max_tokens = Some(self.summary_max_tokens);
         summary_model.temperature = Some(0.0);
@@ -258,8 +253,8 @@ fn compaction_prefix_len(
     let mut has_kept_unit = false;
     for unit in units.iter().rev() {
         let unit_chars: usize = unit.iter().map(|message| message_chars(message)).sum();
-        let would_overflow = kept_messages + unit.len() > max_messages
-            || kept_chars + unit_chars > max_chars;
+        let would_overflow =
+            kept_messages + unit.len() > max_messages || kept_chars + unit_chars > max_chars;
         if has_kept_unit && would_overflow {
             break;
         }
@@ -323,11 +318,7 @@ fn transcript_for_summary(messages: &[Message], max_chars: usize) -> String {
         }
         lines.push(format!("{role}: {}", parts.join(" | ")));
     }
-    limit_middle(
-        &lines.join("\n"),
-        max_chars,
-        "\n...[middle omitted]...\n",
-    )
+    limit_middle(&lines.join("\n"), max_chars, "\n...[middle omitted]...\n")
 }
 
 fn limit_middle(text: &str, max_chars: usize, marker: &str) -> String {
@@ -400,12 +391,14 @@ mod tests {
             .await
             .expect("compact");
         assert!(result.dropped_messages > 0);
-        assert!(result
-            .messages
-            .first()
-            .expect("summary")
-            .text()
-            .starts_with("<conversation_summary>"));
+        assert!(
+            result
+                .messages
+                .first()
+                .expect("summary")
+                .text()
+                .starts_with("<conversation_summary>")
+        );
         assert_eq!(result.messages.last().expect("last").text(), "u4");
         assert!(result.messages.len() <= 4);
     }

@@ -1,5 +1,5 @@
 /** 工具开关：GET /config/tools 分页列表，PUT /config（tools 段）+ POST /config/apply 保存。 */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
     Button, Input, Select, SideSheet, Space, Switch, Tag, Tooltip, Typography
 } from '@douyinfe/semi-ui';
@@ -7,18 +7,12 @@ import { IconRefresh, IconSearch } from '@douyinfe/semi-icons';
 import { api } from '../../../lib/http';
 import { useAuth } from '../../../lib/auth';
 import { useT } from '../../../lib/i18n';
-import { useDebounced, useResource } from '../../../components/hooks';
-import {
-    DataTable, ErrorBanner, JsonViewer, SectionCard, toastError, toastSuccess
-} from '../../../components/ui';
+import { useToolConfigDraft } from '../../../components/use-tool-config';
+import { DataTable, ErrorBanner, JsonViewer, SectionCard } from '../../../components/ui';
 import { truncate } from '../../../lib/format';
 import { LoadingBlock, Mono, PermissionBanner } from './common';
 
 const { Text } = Typography;
-
-export function toolKey(tool) {
-    return tool.is_external && tool.external_mcp ? `${tool.external_mcp}::${tool.name}` : tool.name;
-}
 
 function schemaRows(schema) {
     const props = schema && typeof schema === 'object' ? (schema.properties || {}) : {};
@@ -36,85 +30,33 @@ export default function ToolsPanel() {
     const { hasPermission } = useAuth();
     const canRead = hasPermission('config:read') || hasPermission('mcp:read');
     const canWrite = hasPermission('config:write');
-
-    const [page, setPage] = useState(1);
-    const [pageSize, setPageSize] = useState(20);
-    const [searchInput, setSearchInput] = useState('');
-    const search = useDebounced(searchInput, 350);
-    const [filter, setFilter] = useState('all');
-    const [draft, setDraft] = useState({});
-    const [saving, setSaving] = useState(false);
-    const [saveError, setSaveError] = useState(null);
     const [schemaTool, setSchemaTool] = useState(null);
-
-    const deps = [page, pageSize, search, filter];
-    const loader = useCallback(
-        () => api.get('/config/tools', {
-            page,
-            page_size: pageSize,
-            search: search || undefined,
-            tool_filter: filter === 'on' ? 'on' : filter === 'off' ? 'off' : undefined
-        }),
-        deps // eslint-disable-line react-hooks/exhaustive-deps
-    );
-    const tools = useResource(loader, [...deps, canRead], { skip: !canRead });
-
-    useEffect(() => { setPage(1); }, [search, filter, pageSize]);
-
-    const rows = useMemo(() => {
-        const list = Array.isArray(tools.data?.tools) ? tools.data.tools : [];
-        return list.map(tool => {
-            const key = toolKey(tool);
-            const changed = draft[key];
-            const serverEnabled = Boolean(tool.enabled);
-            return {
-                ...tool,
-                key,
-                serverEnabled,
-                enabled: changed ? changed.enabled : serverEnabled,
-                dirty: Boolean(changed)
-            };
-        });
-    }, [tools.data, draft]);
-
-    const dirtyCount = Object.keys(draft).length;
-
-    const toggle = (tool, next) => {
-        if (!canWrite) return;
-        setDraft(current => {
-            const copy = { ...current };
-            const key = tool.key;
-            if (next === tool.serverEnabled) delete copy[key];
-            else {
-                copy[key] = {
-                    name: tool.name,
-                    enabled: next,
-                    is_external: Boolean(tool.is_external),
-                    external_mcp: tool.external_mcp || undefined
-                };
-            }
-            return copy;
-        });
-    };
-
-    const save = async () => {
-        if (!canWrite || !dirtyCount) return;
-        const payloadTools = Object.values(draft).map(item => ({ ...item }));
-        setSaving(true);
-        setSaveError(null);
-        try {
-            await api.put('/config', { tools: payloadTools });
-            await api.post('/config/apply');
-            toastSuccess(t('settings.apply.applySuccess', null, '配置已成功应用'));
-            setDraft({});
-            await tools.reload();
-        } catch (error) {
-            setSaveError(error);
-            toastError(error, t('settings.apply.applyFailed', null, '保存工具开关失败'));
-        } finally {
-            setSaving(false);
-        }
-    };
+    const {
+        page,
+        pageSize,
+        setPage,
+        setPageSize,
+        searchInput,
+        setSearchInput,
+        filter,
+        setFilter,
+        rows,
+        data,
+        loading,
+        error,
+        reload,
+        dirtyCount,
+        saving,
+        saveError,
+        toggle,
+        reset,
+        save
+    } = useToolConfigDraft({
+        canRead,
+        canWrite,
+        savedMessage: t('settings.apply.applySuccess', null, '配置已成功应用'),
+        failedMessage: t('settings.apply.applyFailed', null, '保存工具开关失败')
+    });
 
     if (!canRead) {
         return <PermissionBanner permission="config:read" label={t('settings.toolsTitle', null, '读取工具列表')} />;
@@ -184,7 +126,7 @@ export default function ToolsPanel() {
                 extra={(
                     <Space>
                         <Button
-                            onClick={() => setDraft({})}
+                            onClick={reset}
                             disabled={!dirtyCount || saving}
                         >
                             {t('toolGuard.reset', null, '撤销修改')}
@@ -202,12 +144,12 @@ export default function ToolsPanel() {
                 )}
             >
                 <ErrorBanner error={saveError} />
-                <ErrorBanner error={tools.error} onRetry={tools.reload} />
+                <ErrorBanner error={error} onRetry={reload} />
                 <DataTable
                     columns={columns}
                     dataSource={rows}
                     rowKey="key"
-                    loading={tools.loading}
+                    loading={loading}
                     emptyText={t('settings.toolsEmpty', null, '没有匹配的工具')}
                     toolbar={(
                         <Space wrap>
@@ -232,11 +174,11 @@ export default function ToolsPanel() {
                             <Tag size="small" color="blue">
                                 {t(
                                     'settings.toolsTotal',
-                                    { total: tools.data?.total ?? 0, enabled: tools.data?.total_enabled ?? 0 },
-                                    `共 ${tools.data?.total ?? 0} 个，已启用 ${tools.data?.total_enabled ?? 0} 个`
+                                    { total: data?.total ?? 0, enabled: data?.total_enabled ?? 0 },
+                                    `共 ${data?.total ?? 0} 个，已启用 ${data?.total_enabled ?? 0} 个`
                                 )}
                             </Tag>
-                            <Button icon={<IconRefresh />} theme="borderless" onClick={tools.reload} loading={tools.loading}>
+                            <Button icon={<IconRefresh />} theme="borderless" onClick={() => reload()} loading={loading}>
                                 {t('common.refresh', null, '刷新')}
                             </Button>
                         </Space>
@@ -244,7 +186,7 @@ export default function ToolsPanel() {
                     pagination={{
                         currentPage: page,
                         pageSize,
-                        total: tools.data?.total || 0,
+                        total: data?.total || 0,
                         showSizeChanger: true,
                         pageSizeOpts: [10, 20, 50, 100],
                         onPageChange: next => setPage(next),

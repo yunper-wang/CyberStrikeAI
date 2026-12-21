@@ -159,12 +159,15 @@ async fn does_not_retry_authentication_failure() {
         Arc::new(ToolRegistry::new()),
         Arc::new(InMemorySessionStore::new()),
     );
-    let request = RunRequest::new("run-auth", "conv-auth", model("primary"), "hello")
-        .with_retry_policy(3, 1);
+    let request =
+        RunRequest::new("run-auth", "conv-auth", model("primary"), "hello").with_retry_policy(3, 1);
     let handle = runtime.start(request);
     let mut events = handle.events;
     while let Some(event) = events.recv().await {
-        if matches!(event, RunEvent::RunFailed { .. } | RunEvent::RunFinished { .. }) {
+        if matches!(
+            event,
+            RunEvent::RunFailed { .. } | RunEvent::RunFinished { .. }
+        ) {
             break;
         }
     }
@@ -218,13 +221,15 @@ async fn preserves_thinking_signature_when_continuing_after_tool_call() {
     assert_eq!(requests.len(), 2);
     assert!(requests[1].messages.iter().any(|message| {
         message.role == Role::Assistant
-            && message.content.iter().any(|part| matches!(
-                part,
-                ContentPart::Thinking {
-                    text,
-                    signature: Some(signature)
-                } if text == "inspect then call" && signature == "signed-thinking"
-            ))
+            && message.content.iter().any(|part| {
+                matches!(
+                    part,
+                    ContentPart::Thinking {
+                        text,
+                        signature: Some(signature)
+                    } if text == "inspect then call" && signature == "signed-thinking"
+                )
+            })
     }));
 }
 
@@ -307,23 +312,18 @@ async fn restores_native_session_repairs_interrupted_call_and_runs_completion_tu
         Arc::new(ToolRegistry::new()),
         Arc::new(InMemorySessionStore::new()),
     );
-    let request = RunRequest::new(
-        "run-resume",
-        "conv-resume",
-        model("primary"),
-        "continue",
-    )
-    .with_session_dir(directory.to_string_lossy())
-    .with_native_workflow(NativeWorkflow {
-        receipts: vec![receipt],
-        resume_required: true,
-        context: "Host state: target is authorized.".into(),
-        completion_tool: String::new(),
-        checkpoint_tool: None,
-        segment_seconds: 0,
-        wrapup_prompt: None,
-        wrapup_turns: 0,
-    });
+    let request = RunRequest::new("run-resume", "conv-resume", model("primary"), "continue")
+        .with_session_dir(directory.to_string_lossy())
+        .with_native_workflow(NativeWorkflow {
+            receipts: vec![receipt],
+            resume_required: true,
+            context: "Host state: target is authorized.".into(),
+            completion_tool: String::new(),
+            checkpoint_tool: None,
+            segment_seconds: 0,
+            wrapup_prompt: None,
+            wrapup_turns: 0,
+        });
 
     let (outcome, _) = run(runtime, request).await;
 
@@ -385,7 +385,11 @@ async fn missing_native_session_is_rejected_when_resume_is_required() {
     }
     let join_error = handle.join.await.unwrap().unwrap_err();
 
-    assert!(join_error.to_string().contains("saved native session is missing"));
+    assert!(
+        join_error
+            .to_string()
+            .contains("saved native session is missing")
+    );
     assert!(error.unwrap().contains("saved native session is missing"));
     assert!(provider.requests().is_empty());
 }
@@ -438,9 +442,9 @@ async fn unresolved_native_call_without_receipt_is_marked_unknown() {
     assert!(provider.requests()[0].messages.iter().any(|message| {
         message.role == Role::Tool
             && message.is_error == Some(true)
-            && message
-                .text()
-                .contains("Its effects are unknown. Inspect host execution records before repeating")
+            && message.text().contains(
+                "Its effects are unknown. Inspect host execution records before repeating",
+            )
     }));
     fs::remove_dir_all(&directory).unwrap();
 }
@@ -457,9 +461,12 @@ async fn native_workflow_enters_wrapup_then_submits_completion() {
     tools.register_fn("probe", |_call: ToolCall, _ctx: ToolContext| async move {
         Ok::<ToolResult, ToolError>(ToolResult::ok("probe result"))
     });
-    tools.register_fn("complete", |_call: ToolCall, _ctx: ToolContext| async move {
-        Ok::<ToolResult, ToolError>(ToolResult::ok("submitted"))
-    });
+    tools.register_fn(
+        "complete",
+        |_call: ToolCall, _ctx: ToolContext| async move {
+            Ok::<ToolResult, ToolError>(ToolResult::ok("submitted"))
+        },
+    );
     let runtime = AgentRuntime::new(
         provider,
         Arc::new(tools),
@@ -489,13 +496,16 @@ async fn native_workflow_enters_wrapup_then_submits_completion() {
 
     assert_eq!(outcome.response, "done");
     assert_eq!(outcome.stop_reason, StopReason::EndTurn);
-    assert!(events.iter().any(|event| matches!(
-        event,
-        RunEvent::SegmentWrapupStart { max_turns: 2 }
-    )));
-    assert!(outcome.history.iter().any(|message| {
-        message.role == Role::User && message.text() == "Call complete now."
-    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, RunEvent::SegmentWrapupStart { max_turns: 2 }))
+    );
+    assert!(
+        outcome.history.iter().any(|message| {
+            message.role == Role::User && message.text() == "Call complete now."
+        })
+    );
 }
 
 #[tokio::test]
@@ -510,18 +520,23 @@ async fn native_workflow_marks_unsubmitted_run_incomplete() {
         Arc::new(ToolRegistry::new()),
         Arc::new(InMemorySessionStore::new()),
     );
-    let request = RunRequest::new("run-incomplete", "conv-incomplete", model("primary"), "work")
-        .with_max_turns(8)
-        .with_native_workflow(NativeWorkflow {
-            receipts: Vec::new(),
-            resume_required: false,
-            context: String::new(),
-            completion_tool: "complete".into(),
-            checkpoint_tool: None,
-            segment_seconds: 0,
-            wrapup_prompt: None,
-            wrapup_turns: 0,
-        });
+    let request = RunRequest::new(
+        "run-incomplete",
+        "conv-incomplete",
+        model("primary"),
+        "work",
+    )
+    .with_max_turns(8)
+    .with_native_workflow(NativeWorkflow {
+        receipts: Vec::new(),
+        resume_required: false,
+        context: String::new(),
+        completion_tool: "complete".into(),
+        checkpoint_tool: None,
+        segment_seconds: 0,
+        wrapup_prompt: None,
+        wrapup_turns: 0,
+    });
 
     let (outcome, _) = run(runtime, request).await;
 

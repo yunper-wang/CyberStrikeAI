@@ -144,7 +144,7 @@ test('asm-scan: task center, detail drawer, asset/vulnerability imports, resourc
         }
     });
 
-    const main = await visit(page, 'asm-scan');
+    const main = await visit(page, 'assets?tab=asm');
     await expect(main.getByText('示例攻击面巡检', { exact: true })).toBeVisible();
     await expect(main.getByText('已汇入 1 资产 / 1 漏洞')).toBeVisible();
 
@@ -217,7 +217,7 @@ test('asm-scan: unified source label in asset-library and one-click push to ASM 
         json: { items: [] }
     });
 
-    const libMain = await visit(page, 'asset-library');
+    const libMain = await visit(page, 'assets?tab=library');
     await expect(libMain.getByText('ASM · ScopeSentry')).toBeVisible();
 
     // Select the asset row and push to ASM scan

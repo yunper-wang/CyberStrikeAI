@@ -92,7 +92,13 @@ async function readError(response) {
     try {
         if (contentType.includes('application/json')) {
             const payload = await response.json();
-            return { message: payload.error || payload.message || translate('common.httpFailure', { status: response.status }, '请求失败（HTTP {{status}}）'), payload };
+            return {
+                message: errorMessage(
+                    { payload },
+                    translate('common.httpFailure', { status: response.status }, '请求失败（HTTP {{status}}）')
+                ),
+                payload
+            };
         }
         const text = await response.text();
         return { message: text?.slice(0, 300) || translate('common.httpFailure', { status: response.status }, '请求失败（HTTP {{status}}）'), payload: text };
@@ -155,6 +161,32 @@ export const api = {
     raw: (path, options = {}) => request(path, { ...options, raw: true })
 };
 
+/** 读取服务端 `data:` 行格式的 SSE 响应；`[DONE]` 结束当前流。 */
+export async function consumeEventStream(response, onEvent) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        buffer += decoder.decode(value, { stream: true });
+        let index;
+        while ((index = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, index).replace(/\r$/, '');
+            buffer = buffer.slice(index + 1);
+            if (!line.startsWith('data:')) continue;
+            const data = line.slice(5).trim();
+            if (!data) continue;
+            if (data === '[DONE]') return;
+            try {
+                onEvent?.(JSON.parse(data));
+            } catch {
+                // Ignore malformed or keepalive payloads.
+            }
+        }
+    }
+}
+
 /** 下载二进制响应并触发浏览器保存。 */
 export async function downloadFile(path, { query, filename, method = 'GET', body } = {}) {
     const response = await request(path, { method, body, query, raw: true, timeout: 120000 });
@@ -201,31 +233,7 @@ export function postStream(path, body, { onEvent, onError, onClose, signal } = {
                 throw new ApiError(message, { status: response.status, path });
             }
             if (!response.body) throw new ApiError(translate('common.noStream'), { path });
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
-            let closing = false;
-            while (!closing) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                buffer += decoder.decode(value, { stream: true });
-                let index;
-                while ((index = buffer.indexOf('\n')) >= 0) {
-                    const line = buffer.slice(0, index).replace(/\r$/, '');
-                    buffer = buffer.slice(index + 1);
-                    if (!line.startsWith('data:')) continue;
-                    const data = line.slice(5).trim();
-                    if (!data) continue;
-                    if (data === '[DONE]') { closing = true; break; }
-                    let parsed;
-                    try {
-                        parsed = JSON.parse(data);
-                    } catch (error) {
-                        continue;
-                    }
-                    onEvent?.(parsed);
-                }
-            }
+            await consumeEventStream(response, onEvent);
             onClose?.();
         } catch (error) {
             if (error.name === 'AbortError') { onClose?.(); return; }
@@ -236,8 +244,34 @@ export function postStream(path, body, { onEvent, onError, onClose, signal } = {
     return () => controller.abort();
 }
 
-export function errorMessage(error, fallback = translate('common.failed', null, '操作失败')) {
+export function errorMessage(
+    error,
+    fallback = translate('common.failed', null, '操作失败'),
+    formatCode = null
+) {
     if (!error) return fallback;
     if (typeof error === 'string') return error;
-    return error.message || fallback;
+    const payload = error.payload;
+    if (payload && typeof payload === 'object') {
+        const body = payload.error;
+        if (typeof body === 'string' && body) return body;
+        if (body && typeof body === 'object') {
+            const message = typeof body.message === 'string' ? body.message : '';
+            const code = typeof body.code === 'string' ? body.code : '';
+            if (message) {
+                if (formatCode) return formatCode(message, code);
+                return code ? `${message}（${code}）` : message;
+            }
+        }
+        if (typeof payload.message === 'string' && payload.message) return payload.message;
+    }
+    if (typeof error.message === 'string' && error.message && error.message !== '[object Object]') {
+        return error.message;
+    }
+    return fallback;
+}
+
+export function errorProp(error, fallback = translate('common.loadFailed', null, '加载失败')) {
+    if (!error) return null;
+    return { message: errorMessage(error, fallback) };
 }

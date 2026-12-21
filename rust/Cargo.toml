@@ -17,6 +17,11 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.dependencies]
 async-trait = "0.1"
 aes = "0.8"
@@ -24,6 +29,7 @@ aes-gcm = "0.10"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+base64 = "0.22"
 bcrypt = "0.17"
 cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -31,6 +37,7 @@ encoding_rs = "0.8"
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 jsonschema = { version = "0.66", default-features = false }
 url = "2"
 regex = "1"
@@ -41,6 +48,7 @@ rcgen = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+psl = "2.1"
 sha2 = "0.10"
 sha1 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }

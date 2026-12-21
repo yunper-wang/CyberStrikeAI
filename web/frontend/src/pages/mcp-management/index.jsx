@@ -14,7 +14,8 @@ import './page.css';
 export default function McpManagementPage() {
     const t = useT();
     const { hasPermission } = useAuth();
-    const canWrite = hasPermission('mcp:write');
+    const canWriteExternalMcp = hasPermission('mcp:write');
+    const canWriteTools = hasPermission('config:write');
     const [refreshKey, setRefreshKey] = useState(0);
     const stats = useResource(() => api.get('/external-mcp/stats'), [refreshKey]);
     const data = stats.data || {};
@@ -73,8 +74,8 @@ export default function McpManagementPage() {
 
             <ErrorBanner error={stats.error} onRetry={reloadStats} />
 
-            <ExternalMcpPanel canWrite={canWrite} onChanged={reloadStats} refreshKey={refreshKey} />
-            <ToolsPanel canWrite={canWrite} refreshKey={refreshKey} />
+            <ExternalMcpPanel canWrite={canWriteExternalMcp} onChanged={reloadStats} refreshKey={refreshKey} />
+            <ToolsPanel canWrite={canWriteTools} refreshKey={refreshKey} />
         </div>
     );
 }

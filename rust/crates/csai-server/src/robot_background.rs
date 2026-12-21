@@ -7,14 +7,12 @@ use chrono::{SecondsFormat, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sqlx::Row;
-use tokio_tungstenite::tungstenite::Message as WebSocketMessage;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WebSocketMessage;
 use uuid::Uuid;
 
 use crate::db::sqlite_time_now;
-use crate::robot::{
-    config_enabled, config_text, robot_config, robot_reply,
-};
+use crate::robot::{config_enabled, config_text, robot_config, robot_reply};
 use crate::server::AppState;
 
 const TELEGRAM_MAX_CHARS: usize = 4096;
@@ -103,7 +101,12 @@ fn config_u64(value: &Value, key: &str) -> u64 {
         .and_then(|value| {
             value
                 .as_u64()
-                .or_else(|| value.as_i64().filter(|value| *value >= 0).map(|value| value as u64))
+                .or_else(|| {
+                    value
+                        .as_i64()
+                        .filter(|value| *value >= 0)
+                        .map(|value| value as u64)
+                })
                 .or_else(|| value.as_str().and_then(|value| value.trim().parse().ok()))
         })
         .unwrap_or_default()
@@ -227,7 +230,10 @@ async fn run_telegram_loop(state: AppState) {
             .into_iter()
             .flatten()
         {
-            let update_id = update.get("update_id").and_then(Value::as_i64).unwrap_or_default();
+            let update_id = update
+                .get("update_id")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
             if update_id >= offset {
                 offset = update_id + 1;
             }
@@ -262,9 +268,10 @@ async fn run_telegram_loop(state: AppState) {
                     continue;
                 }
                 if !bot_username.is_empty()
-                    && !text
-                        .to_ascii_lowercase()
-                        .contains(&format!("@{}", bot_username.trim_start_matches('@').to_ascii_lowercase()))
+                    && !text.to_ascii_lowercase().contains(&format!(
+                        "@{}",
+                        bot_username.trim_start_matches('@').to_ascii_lowercase()
+                    ))
                 {
                     continue;
                 }
@@ -276,8 +283,7 @@ async fn run_telegram_loop(state: AppState) {
             };
             match robot_reply(&state, "telegram", &external_id, text).await {
                 Ok(reply) => {
-                    if let Err(error) =
-                        telegram_send(&client, &base, &token, chat_id, &reply).await
+                    if let Err(error) = telegram_send(&client, &base, &token, chat_id, &reply).await
                     {
                         eprintln!("Telegram reply failed: {error}");
                     }
@@ -524,14 +530,16 @@ async fn run_slack_loop(state: AppState) {
             Err(error) => Err(error),
         };
         let websocket_url = match value {
-            Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => value
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
+                value.get("url").and_then(Value::as_str).map(str::to_owned)
+            }
             Ok(value) => {
                 eprintln!(
                     "Slack apps.connections.open failed: {}",
-                    value.get("error").and_then(Value::as_str).unwrap_or("unknown")
+                    value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
                 );
                 None
             }
@@ -546,14 +554,8 @@ async fn run_slack_loop(state: AppState) {
             }
             continue;
         };
-        if let Err(error) = run_slack_socket(
-            state.clone(),
-            &client,
-            &base,
-            &bot_token,
-            &websocket_url,
-        )
-        .await
+        if let Err(error) =
+            run_slack_socket(state.clone(), &client, &base, &bot_token, &websocket_url).await
         {
             eprintln!("Slack Socket Mode disconnected: {error}");
         }
@@ -580,7 +582,8 @@ async fn run_slack_socket(
         let WebSocketMessage::Text(text) = message else {
             continue;
         };
-        let envelope: Value = serde_json::from_str(text.as_ref()).map_err(|error| error.to_string())?;
+        let envelope: Value =
+            serde_json::from_str(text.as_ref()).map_err(|error| error.to_string())?;
         if let Some(envelope_id) = envelope.get("envelope_id").and_then(Value::as_str) {
             write
                 .send(WebSocketMessage::text(
@@ -603,7 +606,10 @@ async fn run_slack_socket(
         {
             continue;
         }
-        let event_type = event.get("type").and_then(Value::as_str).unwrap_or_default();
+        let event_type = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if !matches!(event_type, "message" | "app_mention") {
             continue;
         }
@@ -617,8 +623,14 @@ async fn run_slack_socket(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim();
-        let channel = event.get("channel").and_then(Value::as_str).unwrap_or_default();
-        let user = event.get("user").and_then(Value::as_str).unwrap_or_default();
+        let channel = event
+            .get("channel")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let user = event
+            .get("user")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if text.is_empty() || channel.is_empty() || user.is_empty() {
             continue;
         }
@@ -636,14 +648,9 @@ async fn run_slack_socket(
         tokio::spawn(async move {
             match robot_reply(&task_state, "slack", &external_id, &task_text).await {
                 Ok(reply) => {
-                    if let Err(error) = slack_send(
-                        &task_client,
-                        &task_base,
-                        &task_token,
-                        &task_channel,
-                        &reply,
-                    )
-                    .await
+                    if let Err(error) =
+                        slack_send(&task_client, &task_base, &task_token, &task_channel, &reply)
+                            .await
                     {
                         eprintln!("Slack reply failed: {error}");
                     }
@@ -670,11 +677,17 @@ async fn slack_send(
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        let value = response.json::<Value>().await.map_err(|error| error.to_string())?;
+        let value = response
+            .json::<Value>()
+            .await
+            .map_err(|error| error.to_string())?;
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(format!(
                 "chat.postMessage failed: {}",
-                value.get("error").and_then(Value::as_str).unwrap_or("unknown")
+                value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
             ));
         }
     }
@@ -860,7 +873,10 @@ async fn discord_send_channel(
             .await
             .map_err(|error| error.to_string())?;
         if !response.status().is_success() {
-            return Err(format!("Discord message API returned {}", response.status()));
+            return Err(format!(
+                "Discord message API returned {}",
+                response.status()
+            ));
         }
     }
     Ok(())
@@ -1013,7 +1029,11 @@ async fn run_lark_session(state: AppState) -> Result<(), String> {
                     Ok(value) => value,
                     Err(_) => return,
                 };
-                let text = content.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+                let text = content
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
                 let open_id = data.sender.sender_id.open_id.trim();
                 if text.is_empty() || open_id.is_empty() {
                     return;
@@ -1026,7 +1046,9 @@ async fn run_lark_session(state: AppState) -> Result<(), String> {
                     }
                 };
                 for chunk in split_text_chunks(&reply, LARK_MAX_CHARS) {
-                    if let Err(error) = lark_sdk_send(&task_client, &data.message.chat_id, &chunk).await {
+                    if let Err(error) =
+                        lark_sdk_send(&task_client, &data.message.chat_id, &chunk).await
+                    {
                         eprintln!("Lark reply failed: {error}");
                         break;
                     }
@@ -1046,7 +1068,8 @@ async fn lark_sdk_send(
     text: &str,
 ) -> Result<(), String> {
     use open_lark::prelude::{CreateMessageRequest, CreateMessageRequestBody};
-    let content = serde_json::to_string(&json!({"text": text})).map_err(|error| error.to_string())?;
+    let content =
+        serde_json::to_string(&json!({"text": text})).map_err(|error| error.to_string())?;
     let request = CreateMessageRequest::builder()
         .receive_id_type("chat_id")
         .request_body(
@@ -1099,9 +1122,8 @@ async fn run_qq_session(state: AppState) -> Result<(), String> {
     if sandbox {
         sdk_config.api_base_url = "https://sandbox.api.sgroup.qq.com".into();
     }
-    let bot = Arc::new(
-        Bot::with_config(app_id, secret, sdk_config).map_err(|error| error.to_string())?,
-    );
+    let bot =
+        Arc::new(Bot::with_config(app_id, secret, sdk_config).map_err(|error| error.to_string())?);
     {
         let task_state = state.clone();
         bot.on("C2C_MESSAGE_CREATE", move |event| {
@@ -1112,7 +1134,11 @@ async fn run_qq_session(state: AppState) -> Result<(), String> {
                 let user_id = data
                     .user_openid
                     .as_deref()
-                    .or_else(|| data.author.as_ref().and_then(|user| user.user_openid.as_deref()))
+                    .or_else(|| {
+                        data.author
+                            .as_ref()
+                            .and_then(|user| user.user_openid.as_deref())
+                    })
                     .or_else(|| data.author.as_ref().and_then(|user| user.id.as_deref()))
                     .unwrap_or_default()
                     .trim();
@@ -1253,8 +1279,7 @@ async fn process_due_vulnerability_alerts(state: &AppState) -> Result<(), String
                 let attempts = attempts + 1;
                 let status = if attempts >= 5 { "failed" } else { "retry" };
                 let exponent = attempts.clamp(1, 6) as u32;
-                let next_attempt = Utc::now()
-                    + chrono::Duration::minutes(1_i64 << exponent.min(6));
+                let next_attempt = Utc::now() + chrono::Duration::minutes(1_i64 << exponent.min(6));
                 let _ = sqlx::query(
                     "UPDATE vulnerability_alert_deliveries SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
                 )
@@ -1373,7 +1398,9 @@ async fn send_proactive(
                 .ok_or_else(|| {
                     format!(
                         "conversations.open failed: {}",
-                        open.get("error").and_then(Value::as_str).unwrap_or("unknown")
+                        open.get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
                     )
                 })?;
             slack_send(&client, &base, token.trim(), channel, message).await
@@ -1403,15 +1430,13 @@ async fn send_proactive(
         }
         "wecom" => send_wecom_proactive(config, &user_id, message).await,
         "lark" => send_lark_proactive(config, external_user_id, message).await,
-        other => Err(format!("platform {other} does not support proactive alerts")),
+        other => Err(format!(
+            "platform {other} does not support proactive alerts"
+        )),
     }
 }
 
-async fn send_wecom_proactive(
-    config: &Value,
-    user_id: &str,
-    message: &str,
-) -> Result<(), String> {
+async fn send_wecom_proactive(config: &Value, user_id: &str, message: &str) -> Result<(), String> {
     if !config_enabled(config) {
         return Err("wecom is not configured".into());
     }
@@ -1442,7 +1467,10 @@ async fn send_wecom_proactive(
         .ok_or_else(|| {
             format!(
                 "wecom token failed: {}",
-                token_value.get("errmsg").and_then(Value::as_str).unwrap_or("unknown")
+                token_value
+                    .get("errmsg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
             )
         })?;
     for chunk in split_text_chunks(message, 2000) {
@@ -1465,7 +1493,10 @@ async fn send_wecom_proactive(
         if result.get("errcode").and_then(Value::as_i64).unwrap_or(1) != 0 {
             return Err(format!(
                 "wecom send failed: {}",
-                result.get("errmsg").and_then(Value::as_str).unwrap_or("unknown")
+                result
+                    .get("errmsg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
             ));
         }
     }
@@ -1499,11 +1530,7 @@ fn lark_recipient(identity: &str) -> (&'static str, String) {
     ("open_id", identity.to_owned())
 }
 
-async fn send_lark_proactive(
-    config: &Value,
-    identity: &str,
-    message: &str,
-) -> Result<(), String> {
+async fn send_lark_proactive(config: &Value, identity: &str, message: &str) -> Result<(), String> {
     if !config_enabled(config) {
         return Err("lark is not configured".into());
     }
@@ -1522,7 +1549,9 @@ async fn send_lark_proactive(
         .build()
         .map_err(|error| error.to_string())?;
     let token_value = client
-        .post(format!("{base}/open-apis/auth/v3/tenant_access_token/internal"))
+        .post(format!(
+            "{base}/open-apis/auth/v3/tenant_access_token/internal"
+        ))
         .json(&json!({"app_id": app_id.trim(), "app_secret": app_secret.trim()}))
         .send()
         .await
@@ -1537,12 +1566,15 @@ async fn send_lark_proactive(
         .ok_or_else(|| {
             format!(
                 "lark token failed: {}",
-                token_value.get("msg").and_then(Value::as_str).unwrap_or("unknown")
+                token_value
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
             )
         })?;
     for chunk in split_text_chunks(message, LARK_MAX_CHARS) {
-        let content = serde_json::to_string(&json!({"text": chunk}))
-            .map_err(|error| error.to_string())?;
+        let content =
+            serde_json::to_string(&json!({"text": chunk})).map_err(|error| error.to_string())?;
         let result = client
             .post(format!("{base}/open-apis/im/v1/messages"))
             .query(&[("receive_id_type", receive_id_type)])
@@ -1561,7 +1593,10 @@ async fn send_lark_proactive(
         if result.get("code").and_then(Value::as_i64).unwrap_or(1) != 0 {
             return Err(format!(
                 "lark send failed: {}",
-                result.get("msg").and_then(Value::as_str).unwrap_or("unknown")
+                result
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
             ));
         }
     }
@@ -1585,20 +1620,17 @@ mod tests {
         assert_eq!(identity_user_part("u:bob"), "bob");
         assert_eq!(lark_recipient("ou_1|o:ou_1"), ("open_id", "ou_1".into()));
         assert_eq!(lark_recipient("u:u_1"), ("user_id", "u_1".into()));
-        assert_eq!(lark_recipient("plain_open_id"), ("open_id", "plain_open_id".into()));
+        assert_eq!(
+            lark_recipient("plain_open_id"),
+            ("open_id", "plain_open_id".into())
+        );
     }
 
     #[test]
     fn alert_format_falls_back_and_truncates_long_fields() {
         let long = "a".repeat(320);
-        let message = format_vulnerability_alert(
-            "v-1",
-            "测试漏洞",
-            "high",
-            Some(&long),
-            None,
-            Some("修复"),
-        );
+        let message =
+            format_vulnerability_alert("v-1", "测试漏洞", "high", Some(&long), None, Some("修复"));
         assert!(message.contains("高危（high）"));
         assert!(message.contains(&format!("{}…", "a".repeat(300))));
         assert!(message.contains("影响：未填写"));

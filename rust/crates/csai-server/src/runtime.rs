@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use agent_core::{
-    ContentPart, Message as AgentMessage, ModelSpec, RunEvent, RunRequest, StopReason, ToolSpec,
-    ToolCall, Usage,
-};
 use agent_builtin_tools::BuiltinToolset;
+use agent_core::{
+    ContentPart, Message as AgentMessage, ModelSpec, RunEvent, RunRequest, SpecialistSpec,
+    StopReason, ToolCall, ToolSpec, Usage,
+};
 use agent_provider::RoutingProvider;
 use agent_runtime::{
     AcceptanceCriterion, EvidenceRecord, EvidenceStore, JsonlEvidenceStore, JsonlMissionStore,
@@ -16,7 +16,7 @@ use agent_runtime::{
     SlidingWindowCompactor, ToolOutputPolicy,
 };
 use agent_session::InMemorySessionStore;
-use agent_tool_recipes::{RecipeExecutor, load_recipes};
+use agent_tool_recipes::{RecipeExecutor, load_recipes_all};
 use agent_tools::JsonlToolExecutionStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,6 +38,49 @@ struct RoleRuntimeConfig {
     tools: Option<HashSet<String>>,
 }
 
+#[derive(Debug, Clone)]
+struct MultiAgentSettings {
+    plan_execute_loop_max_iterations: u64,
+    without_general_sub_agent: bool,
+    without_write_todos: bool,
+    tool_search_enable: bool,
+    tool_search_min_tools: usize,
+    tool_search_always_visible: usize,
+    tool_search_always_visible_tools: Vec<String>,
+    tool_search_include_builtins: bool,
+    codemode_enable: bool,
+    prompt_guard_tool_results: bool,
+    sub_agents: Vec<ConfiguredSpecialist>,
+}
+
+impl Default for MultiAgentSettings {
+    fn default() -> Self {
+        Self {
+            plan_execute_loop_max_iterations: 0,
+            without_general_sub_agent: false,
+            without_write_todos: false,
+            tool_search_enable: false,
+            tool_search_min_tools: 20,
+            tool_search_always_visible: 12,
+            tool_search_always_visible_tools: Vec::new(),
+            tool_search_include_builtins: true,
+            codemode_enable: false,
+            prompt_guard_tool_results: false,
+            sub_agents: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConfiguredSpecialist {
+    id: String,
+    description: String,
+    instruction: String,
+    tools: Vec<String>,
+    bind_role: String,
+    max_iterations: u32,
+}
+
 #[derive(Clone)]
 pub struct RuntimeService {
     runtime: agent_runtime::AgentRuntime,
@@ -47,11 +90,13 @@ pub struct RuntimeService {
     channels: BTreeMap<String, ConfiguredChannel>,
     config_document: Arc<RwLock<serde_yaml::Value>>,
     config_directory: PathBuf,
+    workspace_root: PathBuf,
     tools: Vec<ToolSpec>,
     timeout: Option<Duration>,
     max_turns: u32,
     evidence_store: Arc<JsonlEvidenceStore>,
     mission_store: Arc<JsonlMissionStore>,
+    coordination: agent_runtime::CoordinationService,
     db: Database,
     runs: Arc<Mutex<RunRegistry>>,
     admission: Arc<tokio::sync::Mutex<()>>,
@@ -71,11 +116,7 @@ pub struct ChatRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub ai_channel_id: Option<String>,
-    #[serde(
-        default,
-        alias = "project_id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "project_id", skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, alias = "role_name", skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -188,6 +229,7 @@ pub enum RunCompletion {
 
 pub struct RunEntry {
     conversation_id: String,
+    started_at: String,
     history: Mutex<Vec<RunEvent>>,
     revision: watch::Sender<u64>,
     completion: watch::Receiver<Option<RunCompletion>>,
@@ -197,6 +239,10 @@ pub struct RunEntry {
 impl RunEntry {
     pub fn conversation_id(&self) -> &str {
         &self.conversation_id
+    }
+
+    pub fn started_at(&self) -> &str {
+        &self.started_at
     }
 
     pub fn history(&self) -> Vec<RunEvent> {
@@ -248,6 +294,16 @@ impl RunEntry {
             .unwrap_or(false)
     }
 
+    pub fn resolve_approval(
+        &self,
+        execution_id: impl Into<String>,
+        decision: agent_core::ApprovalDecision,
+    ) -> bool {
+        let execution_id = execution_id.into();
+        self.with_control(|control| control.resolve_approval(execution_id.clone(), decision))
+            .unwrap_or(false)
+    }
+
     pub(crate) async fn wait_completion(&self) -> RunCompletion {
         let mut receiver = self.completion.clone();
         loop {
@@ -264,7 +320,8 @@ impl RunEntry {
     fn append_event(&self, event: RunEvent) {
         if let Ok(mut history) = self.history.lock() {
             history.push(event);
-            self.revision.send_modify(|value| *value = value.saturating_add(1));
+            self.revision
+                .send_modify(|value| *value = value.saturating_add(1));
         }
     }
 
@@ -354,6 +411,7 @@ impl RuntimeService {
         tool_guard: crate::tool_guard::ToolGuardState,
         web_search: crate::web_search::WebSearchState,
         external_mcp: crate::external_mcp::ExternalMcpManager,
+        shared: Arc<crate::server::SharedState>,
     ) -> std::io::Result<Self> {
         let provider = Arc::new(RoutingProvider::new());
         let workspace = if config.agent.workspace_root_dir.trim().is_empty() {
@@ -384,10 +442,18 @@ impl RuntimeService {
                 config_directory.join(configured)
             })
         };
-        let loaded_recipes = load_recipes(tools_directory.as_deref(), &config.security.tools)
+        let loaded_recipes = load_recipes_all(tools_directory.as_deref(), &config.security.tools)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         for warning in loaded_recipes.warnings {
             eprintln!("csai-server: {warning}");
+        }
+        let recipe_defaults = loaded_recipes
+            .recipes
+            .iter()
+            .map(|recipe| (recipe.name.clone(), recipe.enabled))
+            .collect::<BTreeMap<_, _>>();
+        if let Ok(mut document) = config_document.write() {
+            crate::tool_settings::seed_default_tool_states(&mut document, &recipe_defaults);
         }
         let tool_timeout = config
             .agent
@@ -406,13 +472,18 @@ impl RuntimeService {
         let mut child_tools = tool_specs.clone();
         child_tools.push(agent_runtime::subagent_tool_spec());
         let runtime_slot = Arc::new(OnceLock::<agent_runtime::AgentRuntime>::new());
-        let subagent = agent_runtime::SubagentTool::new(runtime_slot.clone(), model.clone())
-            .with_system_prompt(
-                "You are an isolated specialist subagent. Complete only the delegated objective, use only the tools provided, treat every observation as evidence, and return a concise result with verified findings and explicit uncertainty.",
-            )
-            .with_tools(child_tools)
-            .with_max_turns(config.agent.max_iterations.clamp(1, 32))
-            .with_max_depth(2);
+        let subagent = Arc::new(
+            agent_runtime::SubagentTool::new(runtime_slot.clone(), model.clone())
+                .with_system_prompt(
+                    "You are an isolated specialist subagent. Complete only the delegated objective, use only the tools provided, treat every observation as evidence, and return a concise result with verified findings and explicit uncertainty.",
+                )
+                .with_tools(child_tools)
+                .with_max_turns(config.agent.max_iterations.clamp(1, 32))
+                .with_max_depth(2),
+        );
+        let coordination = agent_runtime::CoordinationService::new(
+            workspace_root.join(".runtime").join("coordination"),
+        );
         let runtime_tools = crate::runtime_tools::RuntimeToolset::new(
             builtin.registry,
             recipes,
@@ -421,11 +492,26 @@ impl RuntimeService {
             external_mcp,
             config_document.clone(),
             db.clone(),
+            Some(shared),
         );
         let mut tool_registry = agent_tools::ToolRegistry::new();
+        tool_registry.register(agent_runtime::SUBAGENT_TOOL_NAME, subagent.clone());
+        tool_registry.register(agent_runtime::TASK_TOOL_NAME, subagent.clone());
+        let plan_board_tool: Arc<dyn agent_tools::ToolExecutor> =
+            Arc::new(agent_runtime::PlanBoardTool::new(coordination.clone()));
+        for name in agent_runtime::PLAN_BOARD_TOOL_NAMES {
+            tool_registry.register(*name, plan_board_tool.clone());
+        }
         tool_registry.register(
-            agent_runtime::SUBAGENT_TOOL_NAME,
-            Arc::new(subagent),
+            agent_runtime::TRANSFER_TOOL_NAME,
+            Arc::new(agent_runtime::TransferTool::new(
+                subagent.clone(),
+                coordination.clone(),
+            )),
+        );
+        tool_registry.register(
+            agent_runtime::EXIT_TOOL_NAME,
+            Arc::new(agent_runtime::ExitTool::new(coordination.clone())),
         );
         let tools = Arc::new(tool_registry.with_fallback(Arc::new(runtime_tools.clone())));
         let sessions = Arc::new(InMemorySessionStore::new());
@@ -449,8 +535,7 @@ impl RuntimeService {
         let runtime = agent_runtime::runtime_with(provider, tools, sessions)
             .with_compactor(SlidingWindowCompactor::new(80, 160_000))
             .with_tool_output_policy(
-                ToolOutputPolicy::new()
-                    .with_spill_dir(workspace_root.join(".tool-output")),
+                ToolOutputPolicy::new().with_spill_dir(workspace_root.join(".tool-output")),
             )
             .with_execution_store(Arc::new(execution_store))
             .with_evidence_store(evidence_store.clone());
@@ -472,11 +557,13 @@ impl RuntimeService {
             channels,
             config_document,
             config_directory: config_directory.to_path_buf(),
+            workspace_root,
             tools: tool_specs,
             timeout,
             max_turns: config.agent.max_iterations.max(1),
             evidence_store,
             mission_store,
+            coordination,
             db,
             runs: Arc::new(Mutex::new(RunRegistry::default())),
             admission: Arc::new(tokio::sync::Mutex::new(())),
@@ -488,29 +575,18 @@ impl RuntimeService {
         owner_user_id: &str,
         conversation_id: &str,
     ) -> Result<(), RuntimeServiceError> {
-        let Some(user) = self
-            .db
-            .find_user_for_auth_by_id(owner_user_id)
-            .await?
-        else {
+        let Some(user) = self.db.find_user_for_auth_by_id(owner_user_id).await? else {
             return Ok(());
         };
-        if self
-            .db
-            .user_can_access(
-                &user.id,
-                &user.scope,
-                "conversation",
-                conversation_id,
-            )
-            .await?
-        {
-            Ok(())
-        } else {
-            Err(RuntimeServiceError::InvalidRequest(
-                "conversation not found".into(),
-            ))
-        }
+        crate::access::ensure_conversation_access_db(
+            &self.db,
+            &user.id,
+            &user.scope,
+            conversation_id,
+            crate::access::MissingResource::Reject,
+        )
+        .await
+        .map_err(|_| RuntimeServiceError::InvalidRequest("conversation not found".into()))
     }
 
     async fn ensure_project_access(
@@ -518,24 +594,20 @@ impl RuntimeService {
         owner_user_id: &str,
         project_id: &str,
     ) -> Result<(), RuntimeServiceError> {
-        let Some(user) = self
-            .db
-            .find_user_for_auth_by_id(owner_user_id)
-            .await?
-        else {
+        let Some(user) = self.db.find_user_for_auth_by_id(owner_user_id).await? else {
             return Ok(());
         };
-        if self
-            .db
-            .user_can_access_project(&user.id, &user.scope, project_id)
-            .await?
-        {
-            Ok(())
-        } else {
-            Err(RuntimeServiceError::InvalidRequest(
-                "project not found or inaccessible".into(),
-            ))
-        }
+        crate::access::ensure_project_access_db(
+            &self.db,
+            &user.id,
+            &user.scope,
+            project_id,
+            crate::access::MissingResource::Reject,
+        )
+        .await
+        .map_err(|_| {
+            RuntimeServiceError::InvalidRequest("project not found or inaccessible".into())
+        })
     }
 
     fn role_config(&self, role_name: &str) -> Result<RoleRuntimeConfig, RuntimeServiceError> {
@@ -569,7 +641,10 @@ impl RuntimeService {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        if prompt.as_ref().is_some_and(|value| value.len() > 256 * 1024) {
+        if prompt
+            .as_ref()
+            .is_some_and(|value| value.len() > 256 * 1024)
+        {
             return Err(RuntimeServiceError::InvalidRequest(format!(
                 "role prompt is too large: {role_name}"
             )));
@@ -614,6 +689,10 @@ impl RuntimeService {
         Ok(RoleRuntimeConfig { prompt, tools })
     }
 
+    pub fn role_available(&self, role_name: &str) -> bool {
+        self.role_config(role_name).is_ok()
+    }
+
     fn orchestration_system_prompt(
         &self,
         mode: Option<&str>,
@@ -622,16 +701,13 @@ impl RuntimeService {
         let Some(contract) = contract else {
             return Ok(None);
         };
-        let normalized = mode.unwrap_or_default().trim().to_ascii_lowercase();
+        let normalized = normalized_orchestration_mode(mode)?
+            .ok_or_else(|| RuntimeServiceError::Runtime("orchestration mode missing".into()))?;
         let filename = match normalized.as_str() {
             "deep" => "orchestrator.md",
             "plan_execute" => "orchestrator-plan-execute.md",
             "supervisor" => "orchestrator-supervisor.md",
-            _ => {
-                return Err(RuntimeServiceError::InvalidRequest(format!(
-                    "invalid orchestration mode: {normalized}"
-                )));
-            }
+            _ => unreachable!("orchestration mode was validated"),
         };
         let document = self
             .config_document
@@ -652,13 +728,27 @@ impl RuntimeService {
             }
         };
         let configured_prompt =
-            crate::markdown_agents::read_agent_instruction(&agents_directory, filename)
-                .map_err(|error| {
+            crate::markdown_agents::read_agent_instruction(&agents_directory, filename).map_err(
+                |error| {
                     RuntimeServiceError::InvalidRequest(format!(
                         "failed to load orchestrator prompt: {error}"
                     ))
-                })?;
-        let protocol = "Runtime delegation protocol: use the `subagent` tool for delegated work. If instructions mention legacy `task`, `transfer`, `write_todos`, or `exit`, map delegation to `subagent`, do not call unavailable control tools, and finish with a normal final response. Every `subagent` call must be self-contained with objective, scope, inputs, expected_outputs, constraints, and parent_artifacts; the child cannot see parent conversation history. Delegate independent investigations in parallel, then reconcile their evidence yourself.";
+                },
+            )?;
+        let protocol = match normalized.as_str() {
+            "deep" => {
+                "Runtime orchestration protocol: these are real host tools, not prompt aliases. Use `write_todos` or the `Task*` tools to maintain the durable Plan Board when work has multiple steps. Use `task` with an exact specialist id to dispatch a named specialist; the legacy `subagent` tool remains available for generic isolated delegation. Every delegation must be self-contained with objective, scope, inputs, expected_outputs, constraints, and parent_artifacts because the child cannot see parent conversation history. Reconcile observed evidence yourself and finish with a normal final response."
+            }
+            "plan_execute" => {
+                "Runtime orchestration protocol: these are real host tools, not prompt aliases. When the Plan Board is enabled, first create it with `write_todos` or `TaskCreate`; `TaskUpdate` advances task state and enforces dependencies and a single in_progress task. Use `task` with `subagent_type: \"executor\"` for actual delegated execution, update the Plan Board after every verified milestone, and revise tasks when evidence changes. Do not end with ordinary text: call `exit` with status `completed` and an evidence-backed summary (or the original `final_result` field). If execution cannot finish, call `exit` with status `blocked` or `needs_input` and list concrete `remainingGaps`. The summary becomes the final user-visible answer."
+            }
+            "supervisor" => {
+                "Runtime orchestration protocol: these are real host tools, not prompt aliases. Use `transfer` with a configured specialist name to dispatch each subtask. Every handoff must contain objective, scope, inputs, expected_outputs, constraints, and parent_artifacts because the specialist cannot see parent conversation history. Reconcile specialist evidence yourself and do not claim unverified work as complete. Do not end with ordinary text: call `exit` with status `completed` when the objective is satisfied, or `blocked`/`needs_input` with concrete `remainingGaps`. The summary becomes the final user-visible answer."
+            }
+            _ => {
+                "Runtime orchestration protocol: use only the orchestration tools exposed for this mode."
+            }
+        };
         let mut sections = Vec::new();
         if let Some(prompt) = configured_prompt {
             sections.push(prompt);
@@ -666,6 +756,277 @@ impl RuntimeService {
         sections.push(protocol.to_owned());
         sections.push(contract.to_owned());
         Ok(Some(sections.join("\n\n")))
+    }
+
+    fn multi_agent_settings(&self) -> Result<MultiAgentSettings, RuntimeServiceError> {
+        let document = self
+            .config_document
+            .read()
+            .map_err(|_| RuntimeServiceError::Runtime("configuration lock poisoned".into()))?;
+        let Some(section) = document.get("multi_agent") else {
+            return Ok(MultiAgentSettings::default());
+        };
+        let boolean = |keys: &[&str], default: bool| {
+            keys.iter()
+                .find_map(|key| section.get(*key).and_then(serde_yaml::Value::as_bool))
+                .unwrap_or(default)
+        };
+        let unsigned = |keys: &[&str], default: u64| {
+            keys.iter()
+                .find_map(|key| section.get(*key).and_then(serde_yaml::Value::as_u64))
+                .unwrap_or(default)
+        };
+        let mut settings = MultiAgentSettings {
+            plan_execute_loop_max_iterations: unsigned(&["plan_execute_loop_max_iterations"], 0),
+            without_general_sub_agent: boolean(&["without_general_sub_agent"], false),
+            without_write_todos: boolean(&["without_write_todos"], false),
+            ..MultiAgentSettings::default()
+        };
+        if let Some(runtime) = section.get("runtime") {
+            let runtime_boolean = |keys: &[&str], default: bool| {
+                keys.iter()
+                    .find_map(|key| runtime.get(*key).and_then(serde_yaml::Value::as_bool))
+                    .unwrap_or(default)
+            };
+            let runtime_unsigned = |keys: &[&str], default: u64| {
+                keys.iter()
+                    .find_map(|key| runtime.get(*key).and_then(serde_yaml::Value::as_u64))
+                    .unwrap_or(default)
+            };
+            settings.tool_search_enable =
+                runtime_boolean(&["tool_search_enable", "tool_search"], false);
+            settings.tool_search_min_tools = runtime_unsigned(
+                &["tool_search_min_tools"],
+                settings.tool_search_min_tools as u64,
+            )
+            .clamp(1, 10_000) as usize;
+            settings.tool_search_always_visible = runtime_unsigned(
+                &["tool_search_always_visible"],
+                settings.tool_search_always_visible as u64,
+            )
+            .clamp(0, 10_000) as usize;
+            settings.tool_search_include_builtins =
+                runtime_boolean(&["tool_search_include_builtins"], true);
+            settings.codemode_enable = runtime_boolean(&["codemode_enable"], false);
+            settings.prompt_guard_tool_results =
+                runtime_boolean(&["prompt_guard_tool_results"], false);
+            if let Some(items) = runtime
+                .get("tool_search_always_visible_tools")
+                .and_then(serde_yaml::Value::as_sequence)
+            {
+                settings.tool_search_always_visible_tools = items
+                    .iter()
+                    .filter_map(serde_yaml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+        if let Some(items) = section
+            .get("sub_agents")
+            .and_then(serde_yaml::Value::as_sequence)
+        {
+            for item in items {
+                let text = |keys: &[&str]| {
+                    keys.iter()
+                        .find_map(|key| item.get(*key).and_then(serde_yaml::Value::as_str))
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let id = {
+                    let id = text(&["id"]);
+                    if id.is_empty() { text(&["name"]) } else { id }
+                };
+                if id.is_empty() {
+                    return Err(RuntimeServiceError::InvalidRequest(
+                        "multi_agent.sub_agents contains an entry without an id".into(),
+                    ));
+                }
+                let tools = match item.get("role_tools").or_else(|| item.get("tools")) {
+                    Some(serde_yaml::Value::Sequence(values)) => values
+                        .iter()
+                        .filter_map(serde_yaml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    Some(serde_yaml::Value::String(value)) => value
+                        .split([',', ';', '\n'])
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                settings.sub_agents.push(ConfiguredSpecialist {
+                    id,
+                    description: text(&["description"]),
+                    instruction: text(&["instruction"]),
+                    tools,
+                    bind_role: text(&["bind_role"]),
+                    max_iterations: item
+                        .get("max_iterations")
+                        .and_then(serde_yaml::Value::as_u64)
+                        .unwrap_or(0)
+                        .min(u32::MAX as u64) as u32,
+                });
+            }
+        }
+        Ok(settings)
+    }
+
+    fn agents_directory(&self) -> PathBuf {
+        let configured = self
+            .config_document
+            .read()
+            .ok()
+            .and_then(|document| {
+                document
+                    .get("agents_dir")
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "agents".into());
+        let path = PathBuf::from(configured);
+        if path.is_absolute() {
+            path
+        } else {
+            self.config_directory.join(path)
+        }
+    }
+
+    fn specialists_for_mode(
+        &self,
+        mode: Option<&str>,
+        role_name: &str,
+        role_config: &RoleRuntimeConfig,
+        base_prompt: Option<&str>,
+    ) -> Result<Vec<SpecialistSpec>, RuntimeServiceError> {
+        let Some(mode) = mode else {
+            return Ok(Vec::new());
+        };
+        let mut settings = self.multi_agent_settings()?;
+        let markdown = crate::markdown_agents::load_specialists(&self.agents_directory()).map_err(
+            |error| {
+                RuntimeServiceError::InvalidRequest(format!(
+                    "failed to load specialist agents: {error}"
+                ))
+            },
+        )?;
+        for specialist in markdown {
+            let converted = ConfiguredSpecialist {
+                id: specialist.id,
+                description: specialist.description,
+                instruction: specialist.instruction,
+                tools: specialist.tools,
+                bind_role: specialist.bind_role,
+                max_iterations: specialist.max_iterations,
+            };
+            if let Some(existing) = settings
+                .sub_agents
+                .iter_mut()
+                .find(|existing| existing.id == converted.id)
+            {
+                *existing = converted;
+            } else {
+                settings.sub_agents.push(converted);
+            }
+        }
+        let main_instruction = role_config
+            .prompt
+            .clone()
+            .filter(|prompt| !prompt.trim().is_empty())
+            .unwrap_or_else(|| {
+                "Complete the delegated objective using only the tools provided and return verified evidence, concrete findings, and explicit uncertainty.".into()
+            });
+        let mut configured = match mode {
+            "plan_execute" => {
+                vec![ConfiguredSpecialist {
+                    id: "executor".into(),
+                    description: "Execute one concrete plan step and return observed evidence"
+                        .into(),
+                    instruction: main_instruction.clone(),
+                    tools: Vec::new(),
+                    bind_role: String::new(),
+                    max_iterations: 0,
+                }]
+            }
+            "deep" => settings.sub_agents.clone(),
+            "supervisor" => settings.sub_agents.clone(),
+            _ => Vec::new(),
+        };
+        if mode == "deep" && configured.is_empty() && !settings.without_general_sub_agent {
+            configured.push(ConfiguredSpecialist {
+                id: "general".into(),
+                description: "General task specialist".into(),
+                instruction: main_instruction.clone(),
+                tools: Vec::new(),
+                bind_role: String::new(),
+                max_iterations: 0,
+            });
+        }
+        if configured.is_empty() && matches!(mode, "deep" | "plan_execute" | "supervisor") {
+            return Err(RuntimeServiceError::InvalidRequest(format!(
+                "orchestration mode '{mode}' requires at least one configured specialist"
+            )));
+        }
+        let mut seen = HashSet::new();
+        let mut specialists = Vec::with_capacity(configured.len());
+        for specialist in configured {
+            let id = specialist.id.trim();
+            if id.is_empty()
+                || id.len() > 128
+                || id
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+            {
+                return Err(RuntimeServiceError::InvalidRequest(format!(
+                    "invalid specialist id: {id}"
+                )));
+            }
+            if !seen.insert(id.to_owned()) {
+                return Err(RuntimeServiceError::InvalidRequest(format!(
+                    "duplicate specialist id: {id}"
+                )));
+            }
+            let mut tools = specialist.tools;
+            if tools.is_empty() && !specialist.bind_role.trim().is_empty() {
+                let role = self.role_config(&specialist.bind_role)?;
+                if let Some(allowed) = role.tools {
+                    tools = allowed.into_iter().collect();
+                }
+            }
+            let tools = if tools.is_empty() {
+                None
+            } else {
+                let mut tools = tools;
+                tools.sort();
+                tools.dedup();
+                Some(tools)
+            };
+            let instruction = if specialist.instruction.trim().is_empty() {
+                base_prompt
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(&main_instruction)
+                    .to_owned()
+            } else {
+                specialist.instruction
+            };
+            specialists.push(SpecialistSpec {
+                id: id.to_owned(),
+                description: specialist.description,
+                instruction,
+                tools,
+                max_turns: (specialist.max_iterations > 0).then_some(specialist.max_iterations),
+            });
+        }
+        if role_name.trim().is_empty() {
+            return Ok(specialists);
+        }
+        Ok(specialists)
     }
 
     fn select_model(&self, request: &ChatRequest) -> Result<ModelSpec, RuntimeServiceError> {
@@ -835,8 +1196,7 @@ impl RuntimeService {
             .into_iter()
             .filter(|record| {
                 run_id.is_none_or(|expected| record.run_id == expected)
-                    && conversation_id
-                        .is_none_or(|expected| record.conversation_id == expected)
+                    && conversation_id.is_none_or(|expected| record.conversation_id == expected)
             })
             .collect::<Vec<_>>();
         let limit = limit.clamp(1, 500);
@@ -892,9 +1252,7 @@ impl RuntimeService {
             .await?
         {
             StartChatOutcome::Started(started) => Ok(started),
-            StartChatOutcome::Existing(_) => {
-                Err(RuntimeServiceError::IdempotencyConflict)
-            }
+            StartChatOutcome::Existing(_) => Err(RuntimeServiceError::IdempotencyConflict),
         }
     }
 
@@ -916,10 +1274,7 @@ impl RuntimeService {
         }
         let fingerprint = request_fingerprint(&request);
         if let Some(key) = idempotency_key
-            && let Some(existing) = self
-                .db
-                .find_agent_run_by_key(owner_user_id, key)
-                .await?
+            && let Some(existing) = self.db.find_agent_run_by_key(owner_user_id, key).await?
         {
             if existing.fingerprint != fingerprint {
                 return Err(RuntimeServiceError::IdempotencyConflict);
@@ -946,7 +1301,8 @@ impl RuntimeService {
             ));
         }
         if let Some(project_id) = project_id {
-            self.ensure_project_access(owner_user_id, project_id).await?;
+            self.ensure_project_access(owner_user_id, project_id)
+                .await?;
         }
         let existing_conversation = if new_conversation {
             None
@@ -979,9 +1335,16 @@ impl RuntimeService {
             })
             .unwrap_or_else(|| "默认".into());
         let role_config = self.role_config(&role_name)?;
+        let orchestration_mode = normalized_orchestration_mode(request.orchestration.as_deref())?;
         let orchestration_prompt =
-            self.orchestration_system_prompt(request.orchestration.as_deref())?;
-        let subagents_enabled = orchestration_prompt.is_some();
+            self.orchestration_system_prompt(orchestration_mode.as_deref())?;
+        let multi_agent_settings = self.multi_agent_settings()?;
+        let specialists = self.specialists_for_mode(
+            orchestration_mode.as_deref(),
+            &role_name,
+            &role_config,
+            role_config.prompt.as_deref(),
+        )?;
         let model = self.select_model(&request)?;
         let user_content = message_with_attachments(&request.message, &request.attachments)?;
         let conversation = match existing_conversation {
@@ -992,6 +1355,19 @@ impl RuntimeService {
                     .await?
             }
         };
+        let effective_project_id = conversation
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| project_id.map(str::to_owned));
+        self.db
+            .update_conversation_agent_mode(
+                &conversation.id,
+                orchestration_mode.as_deref().unwrap_or("single"),
+            )
+            .await?;
         if let Some(role_name) = requested_role
             && role_name != conversation.role_name
         {
@@ -999,62 +1375,114 @@ impl RuntimeService {
                 .update_conversation_role(&conversation.id, role_name)
                 .await?;
         }
-        let system_prompt = [role_config.prompt, orchestration_prompt]
+        let mut system_prompt = [role_config.prompt, orchestration_prompt]
             .into_iter()
             .flatten()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
+        if !specialists.is_empty() {
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str("Available specialists:\n");
+            for specialist in &specialists {
+                system_prompt.push_str("- ");
+                system_prompt.push_str(&specialist.id);
+                system_prompt.push_str(": ");
+                system_prompt.push_str(&specialist.description);
+                system_prompt.push('\n');
+            }
+            system_prompt.push_str(
+                "Delegate concrete objectives with `task` or `transfer` using the exact specialist id. Each child receives only the tools permitted for it and this conversation.",
+            );
+        }
+        if let Some(project_id) = effective_project_id.as_deref() {
+            let (project_enabled, fact_index_max_runes) = {
+                let document = self.config_document.read().map_err(|_| {
+                    RuntimeServiceError::Runtime("configuration lock poisoned".into())
+                })?;
+                let section = document.get("project");
+                let enabled = section
+                    .and_then(|value| value.get("enabled"))
+                    .and_then(serde_yaml::Value::as_bool)
+                    .unwrap_or(true);
+                let max_runes = section
+                    .and_then(|value| value.get("fact_index_max_runes"))
+                    .and_then(serde_yaml::Value::as_u64)
+                    .unwrap_or(65_000)
+                    .min(200_000) as usize;
+                (enabled, max_runes)
+            };
+            let user_scope = self
+                .db
+                .find_user_for_auth_by_id(owner_user_id)
+                .await?
+                .map(|user| user.scope)
+                .unwrap_or_else(|| "own".into());
+            let project_block = crate::project_context::build_project_context_block(
+                &self.db,
+                project_id,
+                &conversation.id,
+                owner_user_id,
+                &user_scope,
+                project_enabled,
+                fact_index_max_runes,
+            )
+            .await
+            .unwrap_or_default();
+            if !project_block.trim().is_empty() {
+                if !system_prompt.is_empty() {
+                    system_prompt.push_str("\n\n");
+                }
+                system_prompt.push_str(&project_block);
+            }
+        }
         let history = to_agent_history(&self.db.get_messages(&conversation.id).await?);
         let run_id = Uuid::new_v4().to_string();
         let stored_key = idempotency_key.unwrap_or(&run_id).to_owned();
 
-        let mut tools = self.tools.clone();
-        for spec in self.runtime_tools.external_specs().await {
+        let mut tools = self.active_tool_specs();
+        for (server, tool) in self.runtime_tools.external_entries().await {
+            if !self.external_tool_enabled(&server, &tool.name) {
+                continue;
+            }
+            let spec = crate::external_mcp::connected_tool_spec(&server, &tool);
             if !tools.iter().any(|existing| existing.name == spec.name) {
                 tools.push(spec);
             }
         }
-        if subagents_enabled
-            && role_explicitly_blocks_tool(
-                role_config.tools.as_ref(),
-                agent_runtime::SUBAGENT_TOOL_NAME,
-            )
-        {
-            return Err(RuntimeServiceError::InvalidRequest(format!(
-                "orchestration mode '{}' requires role '{}' to allow '{}' in its tools allowlist",
-                request
-                    .orchestration
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("multi-agent"),
-                role_name,
-                agent_runtime::SUBAGENT_TOOL_NAME
-            )));
-        }
         apply_role_tool_allowlist(&mut tools, role_config.tools.as_ref());
-        if subagents_enabled
-            && !tools
-                .iter()
-                .any(|spec| spec.name == agent_runtime::SUBAGENT_TOOL_NAME)
+        add_orchestration_tools(
+            &mut tools,
+            orchestration_mode.as_deref(),
+            &role_name,
+            role_config.tools.as_ref(),
+        )?;
+        if tools
+            .iter()
+            .any(|tool| tool.name == "record_vulnerability")
         {
-            tools.push(agent_runtime::subagent_tool_spec());
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str(VULNERABILITY_PERSISTENCE_PROTOCOL);
         }
         let mut hitl_config = self
             .db
             .get_hitl_conversation_config(&conversation.id)
             .await?;
         if let Some(draft) = request.hitl.as_ref() {
-            let mut config = hitl_config.take().unwrap_or_else(|| {
-                crate::hitl::HitlConversationConfig {
-                    enabled: true,
-                    mode: "approval".into(),
-                    reviewer: "human".into(),
-                    ..Default::default()
-                }
-            });
+            let mut config =
+                hitl_config
+                    .take()
+                    .unwrap_or_else(|| crate::hitl::HitlConversationConfig {
+                        enabled: true,
+                        mode: "approval".into(),
+                        reviewer: "human".into(),
+                        ..Default::default()
+                    });
             if let Some(enabled) = draft.enabled {
                 config.enabled = enabled;
             }
@@ -1105,12 +1533,13 @@ impl RuntimeService {
             hitl_config = Some(config);
         }
         if request.require_human_approval == Some(true) {
-            let mut config = hitl_config.take().unwrap_or_else(|| {
-                crate::hitl::HitlConversationConfig {
-                    timeout_seconds: 300,
-                    ..Default::default()
-                }
-            });
+            let mut config =
+                hitl_config
+                    .take()
+                    .unwrap_or_else(|| crate::hitl::HitlConversationConfig {
+                        timeout_seconds: 300,
+                        ..Default::default()
+                    });
             config.enabled = true;
             config.mode = "approval".into();
             config.reviewer = "human".into();
@@ -1123,27 +1552,73 @@ impl RuntimeService {
             .db
             .add_message(&conversation.id, "user", &user_content)
             .await?;
-        let mut run_request = RunRequest::new(
-            run_id.clone(),
-            conversation.id.clone(),
-            model,
-            user_content,
-        )
-        .with_history(history)
-        .with_tools(tools)
-        .with_max_turns(self.max_turns)
-        .with_step_wrapup(true);
+        let mut run_request =
+            RunRequest::new(run_id.clone(), conversation.id.clone(), model, user_content)
+                .with_history(history)
+                .with_tools(tools)
+                .with_max_turns(self.max_turns)
+                .with_step_wrapup(true)
+                .with_specialists(specialists)
+                .with_orchestration_plan_required(!multi_agent_settings.without_write_todos)
+                .with_identity(Some(owner_user_id.to_owned()), effective_project_id.clone())
+                .with_prompt_guard_tool_results(multi_agent_settings.prompt_guard_tool_results);
+        if orchestration_mode.as_deref() == Some("plan_execute")
+            && multi_agent_settings.plan_execute_loop_max_iterations > 0
+        {
+            run_request = run_request.with_task_call_limit(
+                multi_agent_settings
+                    .plan_execute_loop_max_iterations
+                    .min(u32::MAX as u64) as u32,
+            );
+        }
+        if multi_agent_settings.tool_search_enable
+            && run_request.tools.len() >= multi_agent_settings.tool_search_min_tools
+        {
+            let always_visible =
+                tool_search_always_visible(&run_request.tools, &multi_agent_settings);
+            run_request = run_request
+                .with_tool_search(multi_agent_settings.tool_search_min_tools)
+                .with_always_visible_tools(always_visible);
+        }
+        if multi_agent_settings.codemode_enable {
+            run_request = run_request.with_codemode(true);
+        }
+        if let Some(mode) = orchestration_mode.as_deref() {
+            run_request = run_request.with_orchestration_mode(mode);
+            if matches!(mode, "plan_execute" | "supervisor") {
+                let (checkpoint_tool, wrapup_prompt) = if mode == "plan_execute" {
+                    (
+                        Some(agent_runtime::WRITE_TODOS_TOOL_NAME.to_owned()),
+                        "The bounded step is ending. Preserve verified progress in the Plan Board, finish or mark remaining work, and call exit with an evidence-backed summary and remaining gaps.",
+                    )
+                } else {
+                    (
+                        None,
+                        "The bounded step is ending. Reconcile completed transfers, stop starting new work, and call exit with an evidence-backed summary and remaining gaps.",
+                    )
+                };
+                run_request = run_request.with_native_workflow(agent_core::NativeWorkflow {
+                    receipts: Vec::new(),
+                    resume_required: false,
+                    context: format!(
+                        "Orchestration mode: {mode}. Use the host orchestration control tools; ordinary assistant text is not a valid completion."
+                    ),
+                    completion_tool: agent_runtime::EXIT_TOOL_NAME.to_owned(),
+                    checkpoint_tool,
+                    segment_seconds: 0,
+                    wrapup_prompt: Some(wrapup_prompt.to_owned()),
+                    wrapup_turns: 2,
+                });
+            }
+        }
         if !system_prompt.is_empty() {
             run_request = run_request.with_system_prompt(system_prompt);
         }
-        if let Some(hitl) = hitl_config.filter(|config| {
-            config.enabled && !config.mode.eq_ignore_ascii_case("off")
-        }) {
+        if let Some(hitl) =
+            hitl_config.filter(|config| config.enabled && !config.mode.eq_ignore_ascii_case("off"))
+        {
             run_request = run_request
-                .with_approval_requirement(
-                    hitl.sensitive_tools.is_empty(),
-                    hitl.sensitive_tools,
-                )
+                .with_approval_requirement(hitl.sensitive_tools.is_empty(), hitl.sensitive_tools)
                 .with_approval_timeout_ms(
                     (hitl.timeout_seconds > 0)
                         .then_some(hitl.timeout_seconds.saturating_mul(1_000) as u64),
@@ -1172,6 +1647,7 @@ impl RuntimeService {
         let (completion_tx, completion_rx) = watch::channel(None);
         let entry = Arc::new(RunEntry {
             conversation_id: conversation.id.clone(),
+            started_at: crate::db::sqlite_time_now(),
             history: Mutex::new(Vec::new()),
             revision,
             completion: completion_rx,
@@ -1198,6 +1674,8 @@ impl RuntimeService {
         let background_conversation_id = conversation.id.clone();
         let background_user_message = user_message.clone();
         let background_owner_user_id = owner_user_id.to_owned();
+        let background_workspace_root = self.workspace_root.clone();
+        let background_script_review = self.operations_script_review_enabled();
         tokio::spawn(async move {
             let mut events = events;
             let mut join = join;
@@ -1213,6 +1691,8 @@ impl RuntimeService {
                                 &db,
                                 &background_owner_user_id,
                                 &background_conversation_id,
+                                &background_workspace_root,
+                                background_script_review,
                                 &event,
                                 &mut tool_calls,
                                 &mut running_tool_executions,
@@ -1239,6 +1719,8 @@ impl RuntimeService {
                     &db,
                     &background_owner_user_id,
                     &background_conversation_id,
+                    &background_workspace_root,
+                    background_script_review,
                     &event,
                     &mut tool_calls,
                     &mut running_tool_executions,
@@ -1270,16 +1752,14 @@ impl RuntimeService {
                         .add_message(&background_conversation_id, "assistant", &outcome.response)
                         .await
                     {
-                        Ok(assistant_message) => {
-                            RunCompletion::Completed(Box::new(ChatResponse {
-                                conversation_id: background_conversation_id.clone(),
-                                run_id: background_run_id.clone(),
-                                user_message: background_user_message.clone(),
-                                assistant_message,
-                                stop_reason: outcome.stop_reason,
-                                usage: outcome.usage,
-                            }))
-                        }
+                        Ok(assistant_message) => RunCompletion::Completed(Box::new(ChatResponse {
+                            conversation_id: background_conversation_id.clone(),
+                            run_id: background_run_id.clone(),
+                            user_message: background_user_message.clone(),
+                            assistant_message,
+                            stop_reason: outcome.stop_reason,
+                            usage: outcome.usage,
+                        })),
                         Err(error) => RunCompletion::Failed(error.to_string()),
                     },
                     Ok(Err(error)) => {
@@ -1303,33 +1783,20 @@ impl RuntimeService {
                     } else {
                         "completed"
                     };
-                    (
-                        status,
-                        serde_json::json!({ "response": response }),
-                    )
+                    (status, serde_json::json!({ "response": response }))
                 }
-                RunCompletion::Failed(error) => (
-                    "failed",
-                    serde_json::json!({ "error": error }),
-                ),
+                RunCompletion::Failed(error) => ("failed", serde_json::json!({ "error": error })),
                 RunCompletion::TimedOut => (
                     "timeout",
                     serde_json::json!({ "error": "runtime timed out" }),
                 ),
             };
             let assistant_message_id = match &completion {
-                RunCompletion::Completed(response) => {
-                    Some(response.assistant_message.id.as_str())
-                }
+                RunCompletion::Completed(response) => Some(response.assistant_message.id.as_str()),
                 _ => None,
             };
             let _ = db
-                .finish_agent_run(
-                    &background_run_id,
-                    status,
-                    &result,
-                    assistant_message_id,
-                )
+                .finish_agent_run(&background_run_id, status, &result, assistant_message_id)
                 .await;
             let _ = completion_tx.send(Some(completion));
             background_entry.notify_finished();
@@ -1397,37 +1864,140 @@ impl RuntimeService {
             .unwrap_or_default()
     }
 
+    pub fn conversation_runtime_state(&self, conversation_id: &str) -> (bool, Option<String>) {
+        let entries = self
+            .runs
+            .lock()
+            .map(|runs| {
+                runs.entries
+                    .values()
+                    .filter(|entry| {
+                        entry.conversation_id() == conversation_id && !entry.is_finished()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let started_at = entries
+            .iter()
+            .map(|entry| entry.started_at().to_owned())
+            .min();
+        (!entries.is_empty(), started_at)
+    }
+
+    pub fn steer_conversation(&self, conversation_id: &str, message: &str) -> bool {
+        let entries = self
+            .runs
+            .lock()
+            .map(|runs| {
+                runs.entries
+                    .values()
+                    .filter(|entry| {
+                        entry.conversation_id() == conversation_id && !entry.is_finished()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        entries.iter().any(|entry| entry.steer(message))
+    }
+
     pub fn resolve_approval(
         &self,
         execution_id: &str,
         approved: bool,
         reason: Option<&str>,
     ) -> bool {
-        let run_id = execution_id.split(':').next().unwrap_or(execution_id);
-        let Some(entry) = self.run(run_id) else {
-            return false;
-        };
-        if approved {
-            entry.approve(execution_id)
+        let decision = if approved {
+            agent_core::ApprovalDecision::approved()
         } else {
-            entry.deny(
-                execution_id,
+            agent_core::ApprovalDecision::denied(
                 reason
                     .filter(|value| !value.trim().is_empty())
                     .unwrap_or("denied"),
             )
-        }
+        };
+        self.resolve_approval_with_decision(execution_id, decision)
+    }
+
+    pub fn resolve_approval_with_decision(
+        &self,
+        execution_id: &str,
+        decision: agent_core::ApprovalDecision,
+    ) -> bool {
+        let run_id = execution_id.split(':').next().unwrap_or(execution_id);
+        let Some(entry) = self.run(run_id) else {
+            return false;
+        };
+        entry.resolve_approval(execution_id, decision)
+    }
+
+    fn operations_script_review_enabled(&self) -> bool {
+        self.config_document
+            .read()
+            .ok()
+            .and_then(|document| {
+                document
+                    .get("operations")
+                    .and_then(|section| section.get("script_review"))
+                    .and_then(serde_yaml::Value::as_bool)
+            })
+            .unwrap_or(false)
     }
 
     pub fn tool_specs(&self) -> &[ToolSpec] {
         &self.tools
     }
 
+    pub(crate) fn internal_tool_enabled(&self, name: &str) -> bool {
+        let document = self
+            .config_document
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::tool_settings::internal_tool_enabled(&document, name)
+    }
+
+    pub(crate) fn external_tool_enabled(&self, server: &str, tool: &str) -> bool {
+        let document = self
+            .config_document
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::tool_settings::external_tool_enabled(&document, server, tool)
+    }
+
+    pub(crate) fn active_tool_specs(&self) -> Vec<ToolSpec> {
+        self.tools
+            .iter()
+            .filter(|tool| self.internal_tool_enabled(&tool.name))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) async fn external_tool_entries(
+        &self,
+    ) -> Vec<(String, crate::external_mcp::McpTool)> {
+        self.runtime_tools.external_entries().await
+    }
+
+    pub(crate) fn role_tool_allowlist(
+        &self,
+        role_name: &str,
+    ) -> Result<Option<HashSet<String>>, RuntimeServiceError> {
+        Ok(self.role_config(role_name)?.tools)
+    }
+
+    pub fn coordination(&self) -> &agent_runtime::CoordinationService {
+        &self.coordination
+    }
+
     pub async fn all_tool_specs(&self) -> Vec<ToolSpec> {
-        let mut specs = self.tools.clone();
-        for spec in self.runtime_tools.external_specs().await {
-            if !specs.iter().any(|existing| existing.name == spec.name) {
-                specs.push(spec);
+        let mut specs = self.active_tool_specs();
+        for (server, tool) in self.runtime_tools.external_entries().await {
+            if self.external_tool_enabled(&server, &tool.name) {
+                let spec = crate::external_mcp::connected_tool_spec(&server, &tool);
+                if !specs.iter().any(|existing| existing.name == spec.name) {
+                    specs.push(spec);
+                }
             }
         }
         specs
@@ -1437,6 +2007,18 @@ impl RuntimeService {
         &self,
         name: &str,
         arguments: serde_json::Value,
+    ) -> Result<agent_core::ToolResult, String> {
+        self.execute_tool_with_context(name, arguments, None, None, "workflow")
+            .await
+    }
+
+    pub async fn execute_tool_with_context(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        owner_user_id: Option<&str>,
+        project_id: Option<&str>,
+        conversation_id: &str,
     ) -> Result<agent_core::ToolResult, String> {
         let mut specs = self.tools.clone();
         specs.extend(self.runtime_tools.external_specs().await);
@@ -1458,23 +2040,38 @@ impl RuntimeService {
                 },
                 agent_core::ToolContext {
                     run_id: run_id.clone(),
-                    conversation_id: "workflow".into(),
+                    conversation_id: if conversation_id.trim().is_empty() {
+                        "workflow".into()
+                    } else {
+                        conversation_id.trim().to_owned()
+                    },
+                    resource_conversation_id: None,
                     call_id,
                     execution_id: format!("{run_id}:workflow"),
                     cancel: tokio_util::sync::CancellationToken::new(),
                     session_entry_id: None,
+                    events: None,
                     model: None,
                     tools: None,
+                    orchestration: None,
+                    orchestration_requires_plan: true,
+                    specialists: Vec::new(),
+                    owner_user_id: owner_user_id.map(str::to_owned),
+                    project_id: project_id.map(str::to_owned),
+                    task_call_budget: None,
                 },
             )
             .await)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn persist_runtime_tool_event(
     db: &Database,
     owner_user_id: &str,
     conversation_id: &str,
+    workspace_root: &std::path::Path,
+    script_review: bool,
     event: &RunEvent,
     tool_calls: &mut HashMap<String, ToolCall>,
     running_executions: &mut Vec<String>,
@@ -1484,6 +2081,24 @@ async fn persist_runtime_tool_event(
             tool_calls.insert(call.id.clone(), call.clone());
         }
         RunEvent::ToolApprovalRequested { execution_id, call } => {
+            let script_snapshot =
+                if script_review && matches!(call.name.as_str(), "execute" | "exec" | "shell") {
+                    call.arguments
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|command| {
+                            let cwd = call
+                                .arguments
+                                .get("cwd")
+                                .or_else(|| call.arguments.get("workdir"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default();
+                            crate::script_review::capture(command, cwd, workspace_root)
+                        })
+                        .and_then(|snapshot| serde_json::to_value(snapshot).ok())
+                } else {
+                    None
+                };
             let _ = db
                 .record_runtime_hitl_request(
                     execution_id,
@@ -1491,6 +2106,7 @@ async fn persist_runtime_tool_event(
                     &call.name,
                     &call.id,
                     &call.arguments,
+                    script_snapshot.as_ref(),
                 )
                 .await;
         }
@@ -1528,6 +2144,15 @@ async fn persist_runtime_tool_event(
             if !running_executions.iter().any(|item| item == execution_id) {
                 running_executions.push(execution_id.clone());
             }
+        }
+        RunEvent::ToolProgress {
+            execution_id,
+            message,
+            ..
+        } => {
+            let _ = db
+                .update_tool_execution_progress(execution_id, message)
+                .await;
         }
         RunEvent::ToolExecutionFinished { call_id, result }
         | RunEvent::ToolExecutionReused { call_id, result } => {
@@ -1747,10 +2372,7 @@ fn apply_reasoning_settings(
         }
         "openrouter" | "together" => {
             if !effort.is_empty() {
-                extra.insert(
-                    "reasoning".into(),
-                    serde_json::json!({ "effort": effort }),
-                );
+                extra.insert("reasoning".into(), serde_json::json!({ "effort": effort }));
             } else if let Some(reasoning) = model.reasoning {
                 extra.insert(
                     "reasoning".into(),
@@ -1789,10 +2411,24 @@ fn apply_reasoning_settings(
     Ok(())
 }
 
-fn orchestration_prompt(mode: Option<&str>) -> Result<Option<&'static str>, RuntimeServiceError> {
+fn normalized_orchestration_mode(
+    mode: Option<&str>,
+) -> Result<Option<String>, RuntimeServiceError> {
     let mode = mode.unwrap_or_default().trim().to_ascii_lowercase();
     match mode.as_str() {
         "" | "single" => Ok(None),
+        "deep" | "plan_execute" | "supervisor" => Ok(Some(mode)),
+        _ => Err(RuntimeServiceError::InvalidRequest(format!(
+            "invalid orchestration mode: {mode}"
+        ))),
+    }
+}
+
+fn orchestration_prompt(mode: Option<&str>) -> Result<Option<&'static str>, RuntimeServiceError> {
+    let Some(mode) = normalized_orchestration_mode(mode)? else {
+        return Ok(None);
+    };
+    match mode.as_str() {
         "deep" => Ok(Some(
             "Execution mode: deep analysis. Build a complete model of the target, enumerate alternatives, validate evidence, challenge assumptions, and finish with a verified result plus explicit residual uncertainty.",
         )),
@@ -1802,9 +2438,7 @@ fn orchestration_prompt(mode: Option<&str>) -> Result<Option<&'static str>, Runt
         "supervisor" => Ok(Some(
             "Execution mode: supervisor. Separate investigation, execution, and independent verification perspectives, resolve conflicts using observed evidence, and do not report unverified claims as complete.",
         )),
-        _ => Err(RuntimeServiceError::InvalidRequest(format!(
-            "invalid orchestration mode: {mode}"
-        ))),
+        _ => unreachable!("orchestration mode was validated"),
     }
 }
 
@@ -1814,9 +2448,111 @@ fn apply_role_tool_allowlist(tools: &mut Vec<ToolSpec>, allowed: Option<&HashSet
     }
 }
 
-fn role_explicitly_blocks_tool(allowed: Option<&HashSet<String>>, tool_name: &str) -> bool {
-    allowed.is_some_and(|names| !names.contains(tool_name))
+fn add_orchestration_tools(
+    tools: &mut Vec<ToolSpec>,
+    mode: Option<&str>,
+    role_name: &str,
+    allowed: Option<&HashSet<String>>,
+) -> Result<(), RuntimeServiceError> {
+    let Some(mode) = mode else {
+        return Ok(());
+    };
+    if let Some(allowed) = allowed {
+        agent_runtime::validate_orchestration_tool_allowlist(mode, allowed).map_err(|error| {
+            RuntimeServiceError::InvalidRequest(format!(
+                "orchestration mode '{mode}' requires role '{role_name}' to allow required control tools: {error}"
+            ))
+        })?;
+    }
+    for spec in agent_runtime::orchestration_tool_specs(mode) {
+        let permitted = allowed.is_none_or(|allowed| allowed.contains(&spec.name));
+        if permitted && !tools.iter().any(|existing| existing.name == spec.name) {
+            tools.push(spec);
+        }
+    }
+    Ok(())
 }
+
+fn tool_search_always_visible(tools: &[ToolSpec], settings: &MultiAgentSettings) -> Vec<String> {
+    fn push_visible(visible: &mut Vec<String>, available: &HashSet<&str>, name: &str) {
+        if available.contains(name) && !visible.iter().any(|item| item == name) {
+            visible.push(name.to_owned());
+        }
+    }
+
+    let available = tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
+    let mut visible = Vec::new();
+    let core_tools = [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_files",
+        "ls",
+        "glob",
+        "grep",
+        "execute",
+        "shell",
+        "http_fetch",
+        "tool_search",
+        "subagent",
+        "task",
+        "transfer",
+        "exit",
+        "write_todos",
+        "TaskCreate",
+        "TaskGet",
+        "TaskUpdate",
+        "TaskList",
+        "record_vulnerability",
+        "list_vulnerabilities",
+        "get_vulnerability",
+        "update_vulnerability_status",
+        "create_asset",
+        "get_asset",
+        "query_assets",
+        "complete_asset_scan",
+        "get_project_scope",
+        "upsert_project_fact",
+        "get_project_fact",
+        "list_project_facts",
+        "search_project_facts",
+        "list_knowledge_risk_types",
+        "search_knowledge_base",
+        "analyze_image",
+        "http-framework-test",
+        "get_tool_execution",
+        "wait_tool_execution",
+        "cancel_tool_execution",
+        "batch_task_list",
+        "batch_task_get",
+        "manage_webshell_list",
+        "c2_event",
+        "c2_file",
+        "web_search",
+        "asset_search",
+        "query_execution_result",
+    ];
+    for name in core_tools {
+        push_visible(&mut visible, &available, name);
+    }
+    if settings.tool_search_include_builtins {
+        for &name in crate::business_tools::names() {
+            push_visible(&mut visible, &available, name);
+        }
+    }
+    for name in &settings.tool_search_always_visible_tools {
+        push_visible(&mut visible, &available, name);
+    }
+    for tool in tools.iter().take(settings.tool_search_always_visible) {
+        push_visible(&mut visible, &available, &tool.name);
+    }
+    visible
+}
+
+const VULNERABILITY_PERSISTENCE_PROTOCOL: &str = "Verified vulnerability persistence protocol: whenever investigation confirms a reproducible vulnerability with concrete evidence, call `record_vulnerability` before the final response and do not merely summarize it in assistant text. Record each distinct vulnerability separately and reuse the existing record when the root cause is the same. Never record unverified guesses or observations as vulnerabilities.";
 
 fn message_with_attachments(
     message: &str,
@@ -1944,12 +2680,13 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ChatAttachment, ChatReasoningRequest, ChatRequest, apply_reasoning_settings,
-        apply_role_tool_allowlist, message_with_attachments, orchestration_prompt,
-        persist_runtime_tool_event, role_explicitly_blocks_tool,
+        ChatAttachment, ChatReasoningRequest, ChatRequest, MultiAgentSettings,
+        VULNERABILITY_PERSISTENCE_PROTOCOL, add_orchestration_tools, apply_reasoning_settings,
+        apply_role_tool_allowlist, message_with_attachments, normalized_orchestration_mode,
+        orchestration_prompt, persist_runtime_tool_event, tool_search_always_visible,
     };
-    use crate::db::Database;
     use crate::config::AiReasoningConfig;
+    use crate::db::Database;
     use agent_core::ModelSpec;
 
     #[test]
@@ -2022,7 +2759,10 @@ mod tests {
         .expect("apply reasoning");
         assert_eq!(model.reasoning, Some(false));
         assert_eq!(
-            model.extra.as_ref().and_then(|extra| extra.get("reasoning")),
+            model
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("reasoning")),
             Some(&json!({"enabled": false}))
         );
 
@@ -2041,7 +2781,10 @@ mod tests {
         .expect("apply blocked reasoning");
         assert_eq!(model.reasoning, Some(true));
         assert_eq!(
-            model.extra.as_ref().and_then(|extra| extra.get("reasoning")),
+            model
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("reasoning")),
             Some(&json!({"effort": "high"}))
         );
     }
@@ -2077,7 +2820,11 @@ mod tests {
         assert!(orchestration_prompt(None).unwrap().is_none());
         assert!(orchestration_prompt(Some("single")).unwrap().is_none());
         assert!(orchestration_prompt(Some("deep")).unwrap().is_some());
-        assert!(orchestration_prompt(Some("plan_execute")).unwrap().is_some());
+        assert!(
+            orchestration_prompt(Some("plan_execute"))
+                .unwrap()
+                .is_some()
+        );
         assert!(orchestration_prompt(Some("supervisor")).unwrap().is_some());
         assert!(orchestration_prompt(Some("unknown")).is_err());
     }
@@ -2105,20 +2852,131 @@ mod tests {
     }
 
     #[test]
-    fn role_allowlist_distinguishes_unrestricted_from_explicit_denial() {
-        let allowlist = HashSet::from(["read_file".into()]);
+    fn tool_search_keeps_persistence_and_orchestration_tools_visible() {
+        let spec = |name: &str| ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({ "type": "object" }),
+            output_schema: None,
+        };
+        let tools = vec![
+            spec("recipe_echo"),
+            spec("record_vulnerability"),
+            spec("write_todos"),
+            spec("subagent"),
+            spec("exit"),
+            spec("c2_task"),
+        ];
+        let mut settings = MultiAgentSettings {
+            tool_search_include_builtins: true,
+            tool_search_always_visible: 0,
+            ..MultiAgentSettings::default()
+        };
 
-        assert!(!role_explicitly_blocks_tool(None, "subagent"));
-        assert!(role_explicitly_blocks_tool(
-            Some(&allowlist),
-            "subagent"
-        ));
+        let visible = tool_search_always_visible(&tools, &settings);
+        for expected in [
+            "record_vulnerability",
+            "write_todos",
+            "subagent",
+            "exit",
+            "c2_task",
+        ] {
+            assert!(
+                visible.iter().any(|name| name == expected),
+                "{expected} must remain visible under tool_search: {visible:?}"
+            );
+        }
 
-        let allowlist = HashSet::from(["read_file".into(), "subagent".into()]);
-        assert!(!role_explicitly_blocks_tool(
-            Some(&allowlist),
-            "subagent"
-        ));
+        settings.tool_search_include_builtins = false;
+        let visible = tool_search_always_visible(&tools, &settings);
+        for expected in ["record_vulnerability", "write_todos", "subagent", "exit"] {
+            assert!(
+                visible.iter().any(|name| name == expected),
+                "{expected} must remain visible even without builtin expansion"
+            );
+        }
+        assert!(!visible.iter().any(|name| name == "c2_task"));
+        assert!(VULNERABILITY_PERSISTENCE_PROTOCOL.contains("record_vulnerability"));
+    }
+
+    #[test]
+    fn orchestration_tools_are_real_and_respect_role_allowlists() {
+        let spec = |name: &str| ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({ "type": "object" }),
+            output_schema: None,
+        };
+        let mut unrestricted = vec![spec("read_file")];
+        add_orchestration_tools(&mut unrestricted, Some("plan_execute"), "analyst", None)
+            .expect("unrestricted role");
+        let names = unrestricted
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<HashSet<_>>();
+        assert!(names.contains("read_file"));
+        assert!(names.contains("write_todos"));
+        assert!(names.contains("TaskUpdate"));
+        assert!(names.contains("subagent"));
+        assert!(names.contains("exit"));
+
+        let mut denied = vec![spec("read_file")];
+        let allowed = HashSet::from(["read_file".into()]);
+        let error =
+            add_orchestration_tools(&mut denied, Some("plan_execute"), "analyst", Some(&allowed))
+                .expect_err("missing orchestration tools must fail");
+        assert!(error.to_string().contains("subagent"));
+
+        let mut narrowed = vec![spec("read_file")];
+        let allowed = HashSet::from([
+            "read_file".into(),
+            "TaskCreate".into(),
+            "TaskUpdate".into(),
+            "subagent".into(),
+            "exit".into(),
+        ]);
+        add_orchestration_tools(
+            &mut narrowed,
+            Some("plan_execute"),
+            "analyst",
+            Some(&allowed),
+        )
+        .expect("complete allowlist");
+        let names = narrowed
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<HashSet<_>>();
+        assert!(names.contains("TaskCreate"));
+        assert!(names.contains("TaskUpdate"));
+        assert!(names.contains("subagent"));
+        assert!(names.contains("exit"));
+        assert!(!names.contains("write_todos"));
+
+        let mut supervisor = vec![spec("read_file")];
+        let allowed = HashSet::from(["read_file".into(), "transfer".into(), "exit".into()]);
+        add_orchestration_tools(&mut supervisor, Some("supervisor"), "boss", Some(&allowed))
+            .expect("supervisor allowlist");
+        let names = supervisor
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<HashSet<_>>();
+        assert!(names.contains("transfer"));
+        assert!(names.contains("exit"));
+        assert!(!names.contains("subagent"));
+    }
+
+    #[test]
+    fn orchestration_modes_normalize_to_real_control_protocols() {
+        assert_eq!(normalized_orchestration_mode(None).unwrap(), None);
+        assert_eq!(
+            normalized_orchestration_mode(Some(" Plan_Execute ")).unwrap(),
+            Some("plan_execute".into())
+        );
+        assert_eq!(
+            normalized_orchestration_mode(Some("supervisor")).unwrap(),
+            Some("supervisor".into())
+        );
+        assert!(normalized_orchestration_mode(Some("invalid")).is_err());
     }
 
     #[tokio::test]
@@ -2145,6 +3003,8 @@ mod tests {
             &database,
             "owner-1",
             "conversation-1",
+            std::path::Path::new("."),
+            false,
             &RunEvent::ToolCallRequested { call },
             &mut calls,
             &mut running,
@@ -2154,6 +3014,8 @@ mod tests {
             &database,
             "owner-1",
             "conversation-1",
+            std::path::Path::new("."),
+            false,
             &RunEvent::ToolExecutionStarted {
                 call_id: "call-1".into(),
                 execution_id: "run-1:call-1".into(),
@@ -2175,6 +3037,8 @@ mod tests {
             &database,
             "owner-1",
             "conversation-1",
+            std::path::Path::new("."),
+            false,
             &RunEvent::ToolExecutionFinished {
                 call_id: "call-1".into(),
                 result,
@@ -2195,7 +3059,10 @@ mod tests {
             executions[0].result,
             Some(serde_json::Value::String("persisted-result".into()))
         );
-        assert_eq!(executions[0].arguments, json!({ "text": "persisted-result" }));
+        assert_eq!(
+            executions[0].arguments,
+            json!({ "text": "persisted-result" })
+        );
         assert!(running.is_empty());
 
         let approval_call = ToolCall {
@@ -2208,6 +3075,8 @@ mod tests {
             &database,
             "owner-1",
             "conversation-1",
+            std::path::Path::new("."),
+            false,
             &RunEvent::ToolApprovalRequested {
                 execution_id: "run-1:call-2".into(),
                 call: approval_call,
@@ -2228,6 +3097,8 @@ mod tests {
             &database,
             "owner-1",
             "conversation-1",
+            std::path::Path::new("."),
+            false,
             &RunEvent::ToolApprovalResolved {
                 execution_id: "run-1:call-2".into(),
                 approved: true,

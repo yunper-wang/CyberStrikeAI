@@ -228,15 +228,15 @@ function UsageSummaryBlock({ data }) {
     const { t, lang } = useI18n();
     const number = value => formatNumber(Math.max(0, Math.trunc(Number(value) || 0)), lang);
     const rows = [
-        ['chat.piUsageModelCalls', data.modelCalls],
-        ['chat.piUsagePromptTokens', data.promptTokens],
-        ['chat.piUsageCompletionTokens', data.completionTokens],
-        ['chat.piUsageTotalTokens', data.totalTokens]
+        ['chat.agentUsageModelCalls', data.modelCalls],
+        ['chat.agentUsagePromptTokens', data.promptTokens],
+        ['chat.agentUsageCompletionTokens', data.completionTokens],
+        ['chat.agentUsageTotalTokens', data.totalTokens]
     ];
     const optionalRows = [
-        ['chat.piUsageCachedTokens', data.cachedTokens],
-        ['chat.piUsageCacheWriteTokens', data.cacheWriteTokens],
-        ['chat.piUsageReasoningTokens', data.reasoningTokens]
+        ['chat.agentUsageCachedTokens', data.cachedTokens],
+        ['chat.agentUsageCacheWriteTokens', data.cacheWriteTokens],
+        ['chat.agentUsageReasoningTokens', data.reasoningTokens]
     ];
     const message = [...rows, ...optionalRows.filter(([, count]) => Number(count) > 0)]
         .map(([label, count]) => `${t(label)}: ${number(count)}`)
@@ -244,7 +244,7 @@ function UsageSummaryBlock({ data }) {
     const total = Number(data.totalTokens);
     const title = [
         data.agentName,
-        t('chat.piUsageSummaryTitle'),
+        t('chat.agentUsageSummaryTitle'),
         Number.isFinite(total) && total > 0 ? number(total) : ''
     ].filter(Boolean).join(' · ');
     return <NoteBlock block={{ title, message, data }} />;

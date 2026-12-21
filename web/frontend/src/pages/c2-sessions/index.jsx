@@ -9,8 +9,8 @@ import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
 import { useDebounced, useInterval, useResource } from '../../components/hooks';
 import { PageHeader, ErrorBanner, confirmAction, toastError, toastSuccess } from '../../components/ui';
-import * as c2 from './components/c2-api';
-import { SESSION_STATUS_COLOR, TimeText, sessionStatusOptions } from './components/c2-shared';
+import * as c2 from '../../components/c2/c2-api';
+import { SESSION_STATUS_COLOR, TimeText, sessionStatusOptions } from '../../components/c2/c2-shared';
 import SessionDetail from './SessionDetail';
 import './page.css';
 

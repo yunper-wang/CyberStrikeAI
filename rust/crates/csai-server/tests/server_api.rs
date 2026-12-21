@@ -1,8 +1,8 @@
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use csai_server::db::{AgentRunRecord, Database};
 use csai_server::{AppConfig, AppState, router};
@@ -58,8 +58,8 @@ parameters:
 "#,
     )
     .expect("write recipe");
-    let quoted_tools = serde_json::to_string(&tools_path.display().to_string())
-        .expect("quoted tools path");
+    let quoted_tools =
+        serde_json::to_string(&tools_path.display().to_string()).expect("quoted tools path");
     let plugin_path = temp.path().join("plugins").display().to_string();
     let static_path = temp.path().join("static");
     std::fs::create_dir_all(static_path.join("app")).expect("static app dir");
@@ -69,8 +69,8 @@ parameters:
     )
     .expect("static index");
     std::fs::write(static_path.join("favicon.ico"), b"icon").expect("static favicon");
-    let quoted_static = serde_json::to_string(&static_path.display().to_string())
-        .expect("quoted static path");
+    let quoted_static =
+        serde_json::to_string(&static_path.display().to_string()).expect("quoted static path");
     let config_path = temp.path().join("config.yaml");
     let quoted_database = serde_json::to_string(&database_path).expect("quoted path");
     let quoted_knowledge = serde_json::to_string(&knowledge_path).expect("quoted knowledge path");
@@ -223,12 +223,7 @@ async fn call_bytes(
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
-    let response = app
-        .router
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("response");
+    let response = app.router.clone().oneshot(request).await.expect("response");
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 1024 * 1024)
         .await
@@ -305,10 +300,12 @@ async fn boots_complete_schema_and_serves_health_and_auth() {
 
     let (status, headers, metrics) = call_text(&app, Method::GET, "/metrics", None, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/plain")));
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/plain"))
+    );
     assert!(metrics.contains("csai_up 1"));
     assert!(metrics.contains("csai_db_up 1"));
     assert!(metrics.contains("csai_http_requests_total "));
@@ -320,7 +317,10 @@ async fn boots_complete_schema_and_serves_health_and_auth() {
     .fetch_one(app.state.db.pool())
     .await
     .expect("table count");
-    assert!(table_count >= 100, "expected full product schema, got {table_count}");
+    assert!(
+        table_count >= 100,
+        "expected full product schema, got {table_count}"
+    );
 
     let (status, _) = call(
         &app,
@@ -353,10 +353,12 @@ async fn serves_static_frontend_and_requests_graceful_restart() {
     let app = test_app().await;
     let (status, headers, body) = call_text(&app, Method::GET, "/", None, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/html")));
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/html"))
+    );
     assert!(body.contains("CyberStrikeAI test shell"));
 
     let (status, headers, _) = call_text(&app, Method::GET, "/api-docs", None, None).await;
@@ -367,8 +369,7 @@ async fn serves_static_frontend_and_requests_graceful_restart() {
             .and_then(|value| value.to_str().ok()),
         Some("/#/api-docs")
     );
-    let (status, _, body) =
-        call_text(&app, Method::GET, "/api/not-a-real-route", None, None).await;
+    let (status, _, body) = call_text(&app, Method::GET, "/api/not-a-real-route", None, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("API route not found"));
     let (status, _, body) = call_text(&app, Method::GET, "/static/favicon.ico", None, None).await;
@@ -419,9 +420,23 @@ async fn authenticates_session_and_changes_password() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let new_token = login(&app, "admin", "new-admin-password").await;
-    let (status, _) = call(&app, Method::POST, "/api/auth/logout", Some(&new_token), None).await;
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/auth/logout",
+        Some(&new_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(&app, Method::GET, "/api/auth/validate", Some(&new_token), None).await;
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/auth/validate",
+        Some(&new_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
@@ -505,7 +520,14 @@ async fn crud_conversation_respects_resource_scope() {
         .expect("project owner");
 
     let user_token = login(&app, "user", "user-password").await;
-    let (status, listed) = call(&app, Method::GET, "/api/conversations", Some(&user_token), None).await;
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        "/api/conversations",
+        Some(&user_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed["total"], 0);
     let (status, _) = call(
@@ -558,6 +580,225 @@ async fn crud_conversation_respects_resource_scope() {
 }
 
 #[tokio::test]
+async fn conversation_list_returns_project_groups_and_inherits_project_access() {
+    let app = test_app().await;
+    let admin_token = login(&app, "admin", "admin-password").await;
+
+    let (status, first_project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&admin_token),
+        Some(json!({ "name": "Conversation group A" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first_project}");
+    let first_project_id = first_project["id"].as_str().expect("first project id");
+
+    let (status, second_project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&admin_token),
+        Some(json!({ "name": "Conversation group B" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_project}");
+    let second_project_id = second_project["id"].as_str().expect("second project id");
+
+    let (status, unbound) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&admin_token),
+        Some(json!({ "title": "Unbound conversation" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unbound}");
+    let unbound_id = unbound["id"].as_str().expect("unbound conversation id");
+
+    for (title, project_id) in [
+        ("First project conversation", first_project_id),
+        ("First project follow-up", first_project_id),
+        ("Second project conversation", second_project_id),
+    ] {
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/conversations",
+            Some(&admin_token),
+            Some(json!({ "title": title, "projectId": project_id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+    }
+
+    let (status, grouped) = call(
+        &app,
+        Method::GET,
+        "/api/conversations?group_by_project=1&limit=100",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grouped}");
+    let groups = grouped["projectGroups"]
+        .as_array()
+        .expect("projectGroups array");
+    let totals = groups
+        .iter()
+        .map(|group| {
+            (
+                group["projectId"].as_str().unwrap_or_default().to_owned(),
+                group["total"].as_i64().expect("group total"),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(totals.get("").copied(), Some(1), "{grouped}");
+    assert_eq!(totals.get(first_project_id).copied(), Some(2), "{grouped}");
+    assert_eq!(totals.get(second_project_id).copied(), Some(1), "{grouped}");
+
+    let (status, filtered) = call(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/conversations?group_by_project=1&project_id={first_project_id}&limit=100"
+        ),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total"], 2);
+    assert_eq!(filtered["conversations"].as_array().unwrap().len(), 2);
+    assert!(filtered["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|conversation| conversation["projectId"] == first_project_id));
+    let (status, unassigned) = call(
+        &app,
+        Method::GET,
+        "/api/conversations?group_by_project=1&project_unassigned=true&limit=100",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unassigned}");
+    assert_eq!(unassigned["total"], 1, "{unassigned}");
+    assert_eq!(unassigned["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(unassigned["conversations"][0]["id"], unbound_id);
+    assert_eq!(
+        unassigned["projectGroups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["projectId"] == "")
+            .and_then(|group| group["total"].as_i64()),
+        Some(1)
+    );
+    let first_conversation_id = filtered["conversations"][0]["id"]
+        .as_str()
+        .expect("first project conversation id")
+        .to_owned();
+
+    let (status, plain) = call(
+        &app,
+        Method::GET,
+        "/api/conversations",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    assert!(plain.get("projectGroups").is_none());
+
+    let (status, role_response) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/roles",
+        Some(&admin_token),
+        Some(json!({
+            "name": "Conversation project reader",
+            "description": "Read conversations through project assignment",
+            "scope": "assigned",
+            "permissions": ["chat:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{role_response}");
+    let role_id = role_response["role"]["id"].as_str().unwrap();
+
+    let (status, user_response) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "conversation-project-reader",
+            "display_name": "Conversation project reader",
+            "password": "reader-password",
+            "roles": [role_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{user_response}");
+    let user_id = user_response["user"]["id"].as_str().unwrap();
+
+    let (status, assigned) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/resource-assignments",
+        Some(&admin_token),
+        Some(json!({
+            "user_id": user_id,
+            "resource_type": "project",
+            "resource_ids": [first_project_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assigned}");
+
+    let reader_token = login(
+        &app,
+        "conversation-project-reader",
+        "reader-password",
+    )
+    .await;
+    let (status, reader_groups) = call(
+        &app,
+        Method::GET,
+        "/api/conversations?group_by_project=1&limit=100",
+        Some(&reader_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reader_groups}");
+    assert_eq!(reader_groups["total"], 2);
+    assert_eq!(reader_groups["projectGroups"][0]["projectId"], first_project_id);
+    assert_eq!(reader_groups["projectGroups"][0]["total"], 2);
+
+    let (status, fetched) = call(
+        &app,
+        Method::GET,
+        &format!("/api/conversations/{first_conversation_id}"),
+        Some(&reader_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/conversations/{unbound_id}"),
+        Some(&reader_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn rust_runtime_chat_persists_transcript_across_runs() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
@@ -605,14 +846,7 @@ async fn async_run_streams_events_and_lists_real_tools() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
 
-    let (status, tools) = call(
-        &app,
-        Method::GET,
-        "/api/runtime/tools",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, tools) = call(&app, Method::GET, "/api/runtime/tools", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     let names = tools["tools"]
         .as_array()
@@ -661,14 +895,7 @@ async fn async_run_streams_events_and_lists_real_tools() {
 async fn rust_runtime_executes_yaml_tool_recipes() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
-    let (status, tools) = call(
-        &app,
-        Method::GET,
-        "/api/runtime/tools",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, tools) = call(&app, Method::GET, "/api/runtime/tools", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         tools["tools"]
@@ -872,10 +1099,7 @@ async fn rbac_admin_manages_users_roles_and_resource_assignments() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{user_response}");
-    let user_id = user_response["user"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let user_id = user_response["user"]["id"].as_str().unwrap().to_owned();
     let mut alice_token = login(&app, "alice", "alice-password").await;
     let (status, _) = call(
         &app,
@@ -954,7 +1178,14 @@ async fn rbac_admin_manages_users_roles_and_resource_assignments() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{updated_role}");
-    let (status, _) = call(&app, Method::GET, "/api/auth/validate", Some(&alice_token), None).await;
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/auth/validate",
+        Some(&alice_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     alice_token = login(&app, "alice", "alice-password").await;
     let (status, created) = call(
@@ -1062,15 +1293,13 @@ async fn insert_robot_test_user(
     .execute(app.state.db.pool())
     .await
     .expect("insert robot role");
-    sqlx::query(
-        "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)",
-    )
-    .bind(user_id)
-    .bind(role_id)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("assign robot role");
+    sqlx::query("INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES (?, ?, ?)")
+        .bind(user_id)
+        .bind(role_id)
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("assign robot role");
 }
 
 #[tokio::test]
@@ -1081,14 +1310,7 @@ async fn robot_service_account_and_user_binding_enforce_fresh_rbac() {
         .fetch_one(app.state.db.pool())
         .await
         .expect("admin id");
-    insert_robot_test_user(
-        &app,
-        "robot-user",
-        "robot-user",
-        "robot-role",
-        "机器人用户",
-    )
-    .await;
+    insert_robot_test_user(&app, "robot-user", "robot-user", "robot-role", "机器人用户").await;
     let now = csai_server::db::sqlite_time_now();
     sqlx::query(
         r#"
@@ -1104,11 +1326,7 @@ async fn robot_service_account_and_user_binding_enforce_fresh_rbac() {
     .expect("insert binding");
 
     {
-        let mut document = app
-            .state
-            .config_document
-            .write()
-            .expect("config lock");
+        let mut document = app.state.config_document.write().expect("config lock");
         let root = document.as_mapping_mut().expect("config mapping");
         root.insert(
             serde_yaml::Value::String("robots".into()),
@@ -1177,9 +1395,11 @@ async fn robot_service_account_and_user_binding_enforce_fresh_rbac() {
         })),
     )
     .await;
-    assert!(bind_rejected["reply"]
-        .as_str()
-        .is_some_and(|reply| reply.contains("不接受绑定命令")));
+    assert!(
+        bind_rejected["reply"]
+            .as_str()
+            .is_some_and(|reply| reply.contains("不接受绑定命令"))
+    );
 
     let (_, identity) = call(
         &app,
@@ -1263,11 +1483,7 @@ async fn robot_binding_code_is_single_use() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
     {
-        let mut document = app
-            .state
-            .config_document
-            .write()
-            .expect("config lock");
+        let mut document = app.state.config_document.write().expect("config lock");
         let root = document.as_mapping_mut().expect("config mapping");
         root.insert(
             serde_yaml::Value::String("robots".into()),
@@ -1303,9 +1519,11 @@ async fn robot_binding_code_is_single_use() {
         })),
     )
     .await;
-    assert!(first["reply"]
-        .as_str()
-        .is_some_and(|reply| reply.contains("绑定成功")));
+    assert!(
+        first["reply"]
+            .as_str()
+            .is_some_and(|reply| reply.contains("绑定成功"))
+    );
     let (_, second) = call(
         &app,
         Method::POST,
@@ -1318,9 +1536,11 @@ async fn robot_binding_code_is_single_use() {
         })),
     )
     .await;
-    assert!(second["reply"]
-        .as_str()
-        .is_some_and(|reply| reply.contains("已使用或已过期")));
+    assert!(
+        second["reply"]
+            .as_str()
+            .is_some_and(|reply| reply.contains("已使用或已过期"))
+    );
     let (_, identity) = call(
         &app,
         Method::POST,
@@ -1333,9 +1553,11 @@ async fn robot_binding_code_is_single_use() {
         })),
     )
     .await;
-    assert!(identity["reply"]
-        .as_str()
-        .is_some_and(|reply| reply.contains("鉴权状态：已授权")));
+    assert!(
+        identity["reply"]
+            .as_str()
+            .is_some_and(|reply| reply.contains("鉴权状态：已授权"))
+    );
 }
 
 #[tokio::test]
@@ -1403,7 +1625,10 @@ async fn runtime_mission_api_verifies_with_real_evidence_and_persists_checkpoint
     assert_eq!(body["mission"]["missionId"], "api-mission");
     assert_eq!(body["mission"]["status"], "verified");
     assert_eq!(body["mission"]["response"], "worker completed");
-    assert_eq!(body["mission"]["iterations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        body["mission"]["iterations"].as_array().map(Vec::len),
+        Some(1)
+    );
     assert_eq!(body["mission"]["verdicts"][0]["status"], "met");
     let evidence_id = body["mission"]["evidenceIds"][0]
         .as_str()
@@ -1420,7 +1645,10 @@ async fn runtime_mission_api_verifies_with_real_evidence_and_persists_checkpoint
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{checkpoint}");
-    assert_eq!(checkpoint["mission"]["contract"]["missionId"], "api-mission");
+    assert_eq!(
+        checkpoint["mission"]["contract"]["missionId"],
+        "api-mission"
+    );
     assert_eq!(checkpoint["mission"]["status"], "verified");
     assert_eq!(
         checkpoint["mission"]["finalReview"]["verdicts"][0]["evidenceIds"][0],
@@ -1437,7 +1665,10 @@ async fn runtime_mission_api_verifies_with_real_evidence_and_persists_checkpoint
     .await;
     assert_eq!(status, StatusCode::OK, "{missions}");
     assert_eq!(missions["count"], 1);
-    assert_eq!(missions["missions"][0]["contract"]["missionId"], "api-mission");
+    assert_eq!(
+        missions["missions"][0]["contract"]["missionId"],
+        "api-mission"
+    );
     assert_eq!(missions["missions"][0]["status"], "verified");
     assert!(missions["missions"][0]["updatedAtMs"].as_u64().is_some());
 
@@ -1479,9 +1710,11 @@ async fn runtime_mission_api_verifies_with_real_evidence_and_persists_checkpoint
 
     let recorded = recorded.lock().expect("mission mock lock");
     assert_eq!(recorded.len(), 3);
-    assert!(recorded[0]["tools"]
-        .as_array()
-        .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "recipe_echo")));
+    assert!(recorded[0]["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "recipe_echo")
+    }));
 }
 
 async fn mock_mission_llm_handler(
@@ -1875,14 +2108,7 @@ async fn config_api_masks_secrets_preserves_unknown_sections_and_writes_atomical
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
 
-    let (status, config) = call(
-        &app,
-        Method::GET,
-        "/api/config",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, config) = call(&app, Method::GET, "/api/config", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{config}");
     assert_eq!(config["ai"]["channels"]["primary"]["api_key"], "***");
     assert_eq!(config["unknown_legacy_module"]["enabled"], true);
@@ -1913,11 +2139,11 @@ async fn config_api_masks_secrets_preserves_unknown_sections_and_writes_atomical
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["success"], true);
     assert_eq!(updated["restart_required"], true);
-    assert_eq!(updated["config"]["ai"]["channels"]["primary"]["api_key"], "***");
     assert_eq!(
-        updated["config"]["unknown_legacy_module"]["enabled"],
-        true
+        updated["config"]["ai"]["channels"]["primary"]["api_key"],
+        "***"
     );
+    assert_eq!(updated["config"]["unknown_legacy_module"]["enabled"], true);
 
     let config_path = app.state.config_path.as_ref().expect("config path");
     let stored = std::fs::read_to_string(config_path).expect("stored config");
@@ -1925,6 +2151,322 @@ async fn config_api_masks_secrets_preserves_unknown_sections_and_writes_atomical
     assert!(stored.contains("http_proxy: http://127.0.0.1:8080"));
     assert!(stored.contains("unknown_legacy_module"));
     assert!(std::path::PathBuf::from(format!("{}.backup", config_path.display())).exists());
+}
+
+#[tokio::test]
+async fn rbac_middleware_blocks_unmapped_permissions_and_allows_tool_read() {
+    let app = test_app().await;
+    let admin_token = login(&app, "admin", "admin-password").await;
+
+    let (status, role) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/roles",
+        Some(&admin_token),
+        Some(json!({
+            "name": "低权限聊天用户",
+            "description": "",
+            "scope": "all",
+            "permissions": ["chat:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    let role_id = role["role"]["id"].as_str().expect("role id").to_owned();
+    let limited_secret = "LimitedChatPass-2026!";
+
+    let (status, user) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "limited-chat",
+            "display_name": "Limited Chat",
+            "password": limited_secret,
+            "roles": [role_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    let token = login(&app, "limited-chat", limited_secret).await;
+
+    for (method, path, body) in [
+        (Method::GET, "/api/roles", None),
+        (Method::GET, "/api/skills", None),
+        (Method::GET, "/api/multi-agent/markdown-agents", None),
+        (Method::GET, "/api/workflows", None),
+        (Method::POST, "/api/fofa/search", Some(json!({}))),
+        (Method::GET, "/api/external-mcp", None),
+        (Method::GET, "/api/tool-guard", None),
+        (Method::GET, "/api/openapi/spec", None),
+    ] {
+        let (status, response) = call(&app, method, path, Some(&token), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {response}");
+    }
+
+    let (status, mcp_role) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/roles",
+        Some(&admin_token),
+        Some(json!({
+            "name": "MCP 工具读者",
+            "description": "",
+            "scope": "all",
+            "permissions": ["mcp:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mcp_role}");
+    let mcp_role_id = mcp_role["role"]["id"]
+        .as_str()
+        .expect("mcp role id")
+        .to_owned();
+    let mcp_reader_secret = "McpToolReaderPass-2026!";
+    let (status, mcp_user) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "mcp-tool-reader",
+            "display_name": "MCP Tool Reader",
+            "password": mcp_reader_secret,
+            "roles": [mcp_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mcp_user}");
+    let mcp_token = login(&app, "mcp-tool-reader", mcp_reader_secret).await;
+    let (status, tools) = call(
+        &app,
+        Method::GET,
+        "/api/config/tools?include_external=0",
+        Some(&mcp_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tools}");
+
+    let (status, denied) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&mcp_token),
+        Some(json!({ "tools": [{ "name": "recipe_echo", "enabled": false }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+}
+
+#[tokio::test]
+async fn config_tools_switches_persist_runtime_visibility_and_filters() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, initial) = call(
+        &app,
+        Method::GET,
+        "/api/config/tools?page=1&page_size=1&search=recipe_echo&include_external=0",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["total"], 1);
+    assert_eq!(initial["total_enabled"], 1);
+    assert_eq!(initial["page"], 1);
+    assert_eq!(initial["page_size"], 1);
+    assert_eq!(initial["total_pages"], 1);
+    assert_eq!(initial["tools"][0]["name"], "recipe_echo");
+    assert_eq!(initial["tools"][0]["enabled"], true);
+    assert_eq!(initial["tools"][0]["is_external"], false);
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "tools": [{
+                "name": "recipe_echo",
+                "enabled": false,
+                "is_external": false
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["updated_sections"], json!(["tools"]));
+
+    let (status, disabled) = call(
+        &app,
+        Method::GET,
+        "/api/config/tools?search=recipe_echo&include_external=0&tool_filter=off",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["total"], 1);
+    assert_eq!(disabled["total_enabled"], 0);
+    assert_eq!(disabled["tools"][0]["enabled"], false);
+
+    let (status, enabled_only) = call(
+        &app,
+        Method::GET,
+        "/api/config/tools?search=recipe_echo&include_external=0&tool_filter=on",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled_only}");
+    assert_eq!(enabled_only["total"], 0);
+
+    let (status, runtime_tools) =
+        call(&app, Method::GET, "/api/runtime/tools", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{runtime_tools}");
+    assert!(
+        !runtime_tools["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .any(|tool| tool["name"] == "recipe_echo")
+    );
+    let blocked = app
+        .state
+        .runtime
+        .execute_tool("recipe_echo", json!({ "text": "blocked" }))
+        .await
+        .expect("disabled tool returns a structured tool error");
+    assert!(blocked.is_error);
+    assert!(blocked.content.contains("disabled"), "{}", blocked.content);
+
+    let config_path = app.state.config_path.as_ref().expect("config path");
+    let stored: serde_yaml::Value = serde_yaml::from_str(
+        &std::fs::read_to_string(config_path).expect("stored config"),
+    )
+    .expect("valid stored yaml");
+    assert_eq!(
+        stored
+            .get("security")
+            .and_then(|value| value.get("tool_enabled"))
+            .and_then(|value| value.get("recipe_echo"))
+            .and_then(serde_yaml::Value::as_bool),
+        Some(false)
+    );
+
+    let (status, invalid) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({ "tools": [{ "name": "recipe_echo" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({ "tools": [{ "name": "recipe_echo", "enabled": true }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, runtime_tools) =
+        call(&app, Method::GET, "/api/runtime/tools", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        runtime_tools["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .any(|tool| tool["name"] == "recipe_echo")
+    );
+}
+
+#[tokio::test]
+async fn config_hitl_audit_model_validates_masks_and_preserves_secrets() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, invalid) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "hitl_audit_model": {
+                "audit_backend": "typesafe",
+                "provider": "openai",
+                "base_url": "https://api.example.com/v1",
+                "api_key": "",
+                "model": "audit-model"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "hitl_audit_model": {
+                "audit_backend": "openai",
+                "provider": "anthropic",
+                "base_url": "https://api.example.com/v1",
+                "api_key": "audit-secret-key",
+                "model": "audit-model-v1"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["config"]["hitl"]["audit_backend"], "openai");
+    assert_eq!(updated["config"]["hitl"]["audit_model"]["provider"], "claude");
+    assert_eq!(updated["config"]["hitl"]["audit_model"]["api_key"], "***");
+
+    let config_path = app.state.config_path.as_ref().expect("config path");
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("audit-secret-key"));
+    assert!(stored.contains("audit-model-v1"));
+
+    let (status, masked_update) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "hitl_audit_model": {
+                "api_key": "***",
+                "model": "audit-model-v2"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{masked_update}");
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("audit-secret-key"));
+    assert!(stored.contains("audit-model-v2"));
+
+    let (status, conflict) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "hitl": { "enabled": true },
+            "hitl_audit_model": { "model": "audit-model-v3" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{conflict}");
 }
 
 #[tokio::test]
@@ -1962,19 +2504,9 @@ async fn config_ai_channel_create_edit_delete_persists_without_dropping_secrets(
         "***"
     );
 
-    let (status, config) = call(
-        &app,
-        Method::GET,
-        "/api/config",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, config) = call(&app, Method::GET, "/api/config", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{config}");
-    assert_eq!(
-        config["ai"]["channels"]["backup"]["context_window"],
-        32768
-    );
+    assert_eq!(config["ai"]["channels"]["backup"]["context_window"], 32768);
     let config_path = app.state.config_path.as_ref().expect("config path");
     let stored = std::fs::read_to_string(config_path).expect("stored config");
     assert!(stored.contains("backup-model"));
@@ -2034,10 +2566,7 @@ async fn config_ai_channel_create_edit_delete_persists_without_dropping_secrets(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{promoted}");
-    assert_eq!(
-        promoted["config"]["ai"]["default_channel"],
-        "backup"
-    );
+    assert_eq!(promoted["config"]["ai"]["default_channel"], "backup");
 
     let (status, rejected) = call(
         &app,
@@ -2471,14 +3000,8 @@ async fn operations_api_scopes_monitor_usage_and_audit_data() {
         .expect("grant scoped permission");
     }
     let scoped_token = login(&app, "opsuser", "ops-password").await;
-    let (status, scoped_monitor) = call(
-        &app,
-        Method::GET,
-        "/api/monitor",
-        Some(&scoped_token),
-        None,
-    )
-    .await;
+    let (status, scoped_monitor) =
+        call(&app, Method::GET, "/api/monitor", Some(&scoped_token), None).await;
     assert_eq!(status, StatusCode::OK, "{scoped_monitor}");
     assert_eq!(scoped_monitor["total"], 0);
 
@@ -2512,9 +3035,19 @@ async fn delete_turn_removes_only_the_selected_conversation_turn() {
     let conversation_id = created["id"].as_str().expect("conversation id");
     for (id, role, content, created_at) in [
         ("turn-1-user", "user", "first", "2026-01-01 10:00:00"),
-        ("turn-1-assistant", "assistant", "answer", "2026-01-01 10:01:00"),
+        (
+            "turn-1-assistant",
+            "assistant",
+            "answer",
+            "2026-01-01 10:01:00",
+        ),
         ("turn-2-user", "user", "second", "2026-01-01 10:02:00"),
-        ("turn-2-assistant", "assistant", "again", "2026-01-01 10:03:00"),
+        (
+            "turn-2-assistant",
+            "assistant",
+            "again",
+            "2026-01-01 10:03:00",
+        ),
     ] {
         sqlx::query(
             r#"
@@ -2547,13 +3080,12 @@ async fn delete_turn_removes_only_the_selected_conversation_turn() {
         deleted["deletedMessageIds"],
         json!(["turn-1-user", "turn-1-assistant"])
     );
-    let remaining: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM messages WHERE conversation_id = ? ORDER BY created_at",
-    )
-    .bind(conversation_id)
-    .fetch_all(app.state.db.pool())
-    .await
-    .expect("remaining messages");
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM messages WHERE conversation_id = ? ORDER BY created_at")
+            .bind(conversation_id)
+            .fetch_all(app.state.db.pool())
+            .await
+            .expect("remaining messages");
     assert_eq!(remaining, vec!["turn-2-user", "turn-2-assistant"]);
 }
 
@@ -2602,7 +3134,10 @@ async fn hitl_api_manages_config_approvals_logs_and_global_policy() {
     assert_eq!(configured["hitl"]["mode"], "review_edit");
     assert_eq!(configured["hitl"]["reviewer"], "audit_agent");
     assert_eq!(configured["hitl"]["timeoutSeconds"], 45);
-    assert_eq!(configured["hitl"]["sensitiveTools"], json!(["shell", "http_fetch"]));
+    assert_eq!(
+        configured["hitl"]["sensitiveTools"],
+        json!(["shell", "http_fetch"])
+    );
 
     let (status, required) = call(
         &app,
@@ -2741,6 +3276,117 @@ async fn hitl_api_manages_config_approvals_logs_and_global_policy() {
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     assert_eq!(deleted["deleted"], 2);
+}
+
+#[tokio::test]
+async fn hitl_script_review_pins_reviewed_bytes_and_rejects_tampering() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "脚本审批" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id");
+    let workspace = std::path::PathBuf::from(&app.state.config.agent.workspace_root_dir);
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let script = workspace.join("probe.sh");
+    std::fs::write(&script, "printf reviewed\n").expect("script");
+
+    let snapshot = csai_server::script_review::capture("sh probe.sh", "", &workspace);
+    assert!(snapshot.complete);
+    let now = csai_server::db::sqlite_time_now();
+    let payload = json!({
+        "arguments": { "command": "sh probe.sh" },
+        "scriptSnapshot": snapshot
+    });
+    sqlx::query(
+        r#"
+        INSERT INTO hitl_interrupts
+            (id, conversation_id, message_id, mode, tool_name, tool_call_id,
+             payload, status, reviewer, created_at, decided_by)
+        VALUES ('script-approval', ?, NULL, 'approval', 'execute', 'call-script',
+                ?, 'pending', 'human', ?, 'human')
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(payload.to_string())
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert script interrupt");
+
+    let (status, decided) = call(
+        &app,
+        Method::POST,
+        "/api/hitl/decision",
+        Some(&token),
+        Some(json!({
+            "interruptId": "script-approval",
+            "decision": "approve",
+            "comment": "reviewed"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    let (_, stored) = call(
+        &app,
+        Method::GET,
+        "/api/hitl/logs/script-approval",
+        Some(&token),
+        None,
+    )
+    .await;
+    let pinned_command = stored["payload"]["effectiveArguments"]["command"]
+        .as_str()
+        .expect("pinned command");
+    assert!(pinned_command.contains(".csai-approved-"));
+    let pinned_path = pinned_command
+        .strip_prefix("sh '")
+        .and_then(|value| value.strip_suffix('\''))
+        .expect("quoted script path");
+    assert_eq!(
+        std::fs::read_to_string(pinned_path).expect("pinned file"),
+        "printf reviewed\n"
+    );
+
+    let snapshot = csai_server::script_review::capture("sh probe.sh", "", &workspace);
+    let payload = json!({
+        "arguments": { "command": "sh probe.sh" },
+        "scriptSnapshot": snapshot
+    });
+    sqlx::query(
+        r#"
+        INSERT INTO hitl_interrupts
+            (id, conversation_id, message_id, mode, tool_name, tool_call_id,
+             payload, status, reviewer, created_at, decided_by)
+        VALUES ('script-tamper', ?, NULL, 'approval', 'execute', 'call-script-2',
+                ?, 'pending', 'human', ?, 'human')
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(payload.to_string())
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert tamper interrupt");
+    std::fs::write(&script, "printf changed\n").expect("modify script");
+    let (status, rejected) = call(
+        &app,
+        Method::POST,
+        "/api/hitl/decision",
+        Some(&token),
+        Some(json!({
+            "interruptId": "script-tamper",
+            "decision": "approve"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
 }
 
 #[tokio::test]
@@ -2900,6 +3546,355 @@ async fn batch_task_api_persists_queues_tasks_and_executes_runtime_jobs() {
 }
 
 #[tokio::test]
+async fn batch_task_cron_scheduler_runs_due_queue_and_reschedules() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, invalid) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&token),
+        Some(json!({
+            "title": "invalid cron",
+            "tasks": ["task"],
+            "scheduleMode": "cron",
+            "cronExpr": "61 * * * *"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+
+    let (status, invalid_hitl) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&token),
+        Some(json!({
+            "title": "invalid hitl",
+            "tasks": ["task"],
+            "hitlPolicy": "bogus"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_hitl}");
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&token),
+        Some(json!({
+            "title": "cron queue",
+            "tasks": ["scheduled task"],
+            "scheduleMode": "cron",
+            "cronExpr": "*/5 * * * *"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let queue_id = created["queueId"].as_str().expect("queue id").to_owned();
+    let next_run = created["queue"]["nextRunAt"].as_str().expect("next run at");
+    let parsed = chrono::DateTime::parse_from_rfc3339(next_run).expect("rfc3339 next run");
+    assert!(parsed.with_timezone(&chrono::Utc) > chrono::Utc::now());
+
+    let past = (chrono::Utc::now() - chrono::Duration::minutes(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    sqlx::query("UPDATE batch_task_queues SET next_run_at = ? WHERE id = ?")
+        .bind(&past)
+        .bind(&queue_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("force due queue");
+    csai_server::server::run_batch_scheduler_tick(&app.state).await;
+
+    let mut completed = json!({});
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (status, current) = call(
+            &app,
+            Method::GET,
+            &format!("/api/batch-tasks/{queue_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        completed = current;
+        if completed["queue"]["status"] == "completed" {
+            break;
+        }
+    }
+    assert_eq!(completed["queue"]["status"], "completed", "{completed}");
+    assert_eq!(
+        completed["queue"]["tasks"][0]["status"], "completed",
+        "{completed}"
+    );
+    assert!(
+        completed["queue"]["lastScheduleTriggerAt"].is_string(),
+        "{completed}"
+    );
+    let rescheduled = completed["queue"]["nextRunAt"]
+        .as_str()
+        .expect("rescheduled next run")
+        .to_owned();
+    let rescheduled_at =
+        chrono::DateTime::parse_from_rfc3339(&rescheduled).expect("rfc3339 rescheduled");
+    assert!(rescheduled_at.with_timezone(&chrono::Utc) > chrono::Utc::now());
+
+    let trigger_before = completed["queue"]["lastScheduleTriggerAt"].clone();
+    csai_server::server::run_batch_scheduler_tick(&app.state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (_, after_tick) = call(
+        &app,
+        Method::GET,
+        &format!("/api/batch-tasks/{queue_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_tick["queue"]["lastScheduleTriggerAt"], trigger_before,
+        "queue must not run again before the next scheduled time"
+    );
+
+    let (status, disabled_queue) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&token),
+        Some(json!({
+            "title": "disabled cron queue",
+            "tasks": ["should not run"],
+            "scheduleMode": "cron",
+            "cronExpr": "* * * * *"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled_queue}");
+    let disabled_id = disabled_queue["queueId"]
+        .as_str()
+        .expect("disabled queue id")
+        .to_owned();
+    let (status, disabled) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/batch-tasks/{disabled_id}/schedule-enabled"),
+        Some(&token),
+        Some(json!({"scheduleEnabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    sqlx::query("UPDATE batch_task_queues SET next_run_at = ? WHERE id = ?")
+        .bind(&past)
+        .bind(&disabled_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("force due disabled queue");
+    csai_server::server::run_batch_scheduler_tick(&app.state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (_, after_disabled_tick) = call(
+        &app,
+        Method::GET,
+        &format!("/api/batch-tasks/{disabled_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_disabled_tick["queue"]["status"], "pending",
+        "{after_disabled_tick}"
+    );
+    assert!(
+        after_disabled_tick["queue"]
+            .get("lastScheduleTriggerAt")
+            .is_none(),
+        "{after_disabled_tick}"
+    );
+}
+
+#[tokio::test]
+async fn batch_task_worker_applies_role_project_orchestration_and_hitl() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("batch context mock listener");
+    let address = listener.local_addr().expect("batch context mock address");
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(mock_single_reply_llm_handler),
+        )
+        .with_state((recorded.clone(), "batch context observed"));
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("batch context mock server");
+    });
+
+    let app = test_app_with_channel("openai", "mock-model", &format!("http://{address}/v1")).await;
+    let token = login(&app, "admin", "admin-password").await;
+    {
+        let mut document = app
+            .state
+            .config_document
+            .write()
+            .expect("config document lock");
+        let mapping = document.as_mapping_mut().expect("config mapping");
+        mapping.insert(
+            serde_yaml::Value::String("multi_agent".into()),
+            serde_yaml::from_str("enabled: true\nbatch_use_multi_agent: false").expect("yaml"),
+        );
+    }
+    let roles_dir = app._temp.path().join("roles");
+    std::fs::create_dir_all(&roles_dir).expect("roles dir");
+    std::fs::write(
+        roles_dir.join("reviewer.yaml"),
+        "name: reviewer\nenabled: true\nuser_prompt: \"Role prompt marker for batch.\"\n",
+    )
+    .expect("write role");
+    let (status, project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({
+            "name": "Batch scoped project",
+            "scope_json": "{\"targets\":[\"allowed.example.com\"],\"strict_targets\":true}"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    let project_id = project["id"].as_str().expect("project id");
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&token),
+        Some(json!({
+            "title": "batch context queue",
+            "tasks": ["execute with full batch context"],
+            "projectId": project_id,
+            "role": "reviewer",
+            "agentMode": "deep",
+            "hitlPolicy": "human",
+            "executeNow": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let queue_id = created["queueId"].as_str().expect("queue id").to_owned();
+
+    let mut completed = json!({});
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (status, current) = call(
+            &app,
+            Method::GET,
+            &format!("/api/batch-tasks/{queue_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        completed = current;
+        if completed["queue"]["status"] == "completed" {
+            break;
+        }
+    }
+    assert_eq!(completed["queue"]["status"], "completed", "{completed}");
+    assert_eq!(
+        completed["queue"]["tasks"][0]["status"], "completed",
+        "{completed}"
+    );
+    assert_eq!(
+        completed["queue"]["tasks"][0]["result"], "batch context observed",
+        "{completed}"
+    );
+    let conversation_id = completed["queue"]["tasks"][0]["conversationId"]
+        .as_str()
+        .expect("task conversation id")
+        .to_owned();
+
+    let requests = recorded.lock().expect("batch context mock lock").clone();
+    assert_eq!(requests.len(), 1, "single model call expected");
+    let body = requests[0].to_string();
+    assert!(body.contains("Role prompt marker for batch."), "{body}");
+    assert!(body.contains("项目测试范围"), "{body}");
+    assert!(body.contains("allowed.example.com"), "{body}");
+
+    let conversation = app
+        .state
+        .db
+        .get_conversation(&conversation_id, false)
+        .await
+        .expect("conversation query")
+        .expect("conversation exists");
+    assert_eq!(conversation.role_name, "reviewer");
+    assert_eq!(conversation.agent_mode, "deep");
+    assert_eq!(conversation.project_id.as_deref(), Some(project_id));
+    let hitl = app
+        .state
+        .db
+        .get_hitl_conversation_config(&conversation_id)
+        .await
+        .expect("hitl query")
+        .expect("hitl config");
+    assert!(hitl.enabled);
+    assert_eq!(hitl.reviewer, "human");
+}
+
+async fn mock_single_reply_llm_handler(
+    axum::extract::State((recorded, reply)): axum::extract::State<(
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        &'static str,
+    )>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    recorded.lock().expect("single reply mock lock").push(body);
+    axum::response::Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(sse_text_response(reply)))
+        .expect("single reply sse response")
+}
+
+#[tokio::test]
+async fn knowledge_disabled_blocks_management_routes_but_keeps_status_readable() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    {
+        let mut document = app.state.config_document.write().expect("config lock");
+        let mut value = serde_json::to_value(&*document).expect("config JSON");
+        value["knowledge"]["enabled"] = json!(false);
+        *document = serde_yaml::to_value(value).expect("disabled knowledge config");
+    }
+    for (method, path, body) in [
+        (Method::GET, "/api/knowledge/categories", None),
+        (Method::GET, "/api/knowledge/items", None),
+        (Method::GET, "/api/knowledge/stats", None),
+        (
+            Method::POST,
+            "/api/knowledge/search",
+            Some(json!({"query": "disabled"})),
+        ),
+    ] {
+        let (status, payload) = call(&app, method, path, Some(&token), body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {payload}");
+    }
+    let (status, payload) = call(
+        &app,
+        Method::GET,
+        "/api/knowledge/index-status",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["enabled"], false);
+}
+
+#[tokio::test]
 async fn knowledge_items_scan_search_update_and_delete() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
@@ -2963,7 +3958,10 @@ async fn knowledge_items_scan_search_update_and_delete() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{conversation}");
-    let conversation_id = conversation["id"].as_str().expect("conversation id").to_owned();
+    let conversation_id = conversation["id"]
+        .as_str()
+        .expect("conversation id")
+        .to_owned();
 
     let (status, search) = call(
         &app,
@@ -2978,7 +3976,10 @@ async fn knowledge_items_scan_search_update_and_delete() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{search}");
-    assert!(!search["results"].as_array().unwrap().is_empty(), "{search}");
+    assert!(
+        !search["results"].as_array().unwrap().is_empty(),
+        "{search}"
+    );
 
     let (status, logs) = call(
         &app,
@@ -3062,8 +4063,11 @@ async fn knowledge_items_scan_search_update_and_delete() {
     let base_path = csai_server::knowledge::knowledge_base_path(&config);
     let external = base_path.join("misc").join("Triage Checklist.md");
     std::fs::create_dir_all(external.parent().unwrap()).expect("knowledge category directory");
-    std::fs::write(&external, "Triage checklist for suspicious authentication alerts.")
-        .expect("external markdown");
+    std::fs::write(
+        &external,
+        "Triage checklist for suspicious authentication alerts.",
+    )
+    .expect("external markdown");
 
     let (status, scanned) = call(
         &app,
@@ -3150,14 +4154,7 @@ async fn roles_markdown_agents_and_skills_manage_filesystem_catalogs() {
     assert_eq!(status, StatusCode::OK, "{renamed}");
     assert_eq!(renamed["role"]["name"], "senior-auditor");
 
-    let (status, roles) = call(
-        &app,
-        Method::GET,
-        "/api/roles",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, roles) = call(&app, Method::GET, "/api/roles", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{roles}");
     assert!(
         roles["roles"]
@@ -3231,7 +4228,12 @@ async fn roles_markdown_agents_and_skills_manage_filesystem_catalogs() {
     .await;
     assert_eq!(status, StatusCode::OK, "{agent}");
     assert_eq!(agent["max_iterations"], 12);
-    assert!(agent["raw"].as_str().unwrap().contains("verify every finding"));
+    assert!(
+        agent["raw"]
+            .as_str()
+            .unwrap()
+            .contains("verify every finding")
+    );
 
     let (status, created_skill) = call(
         &app,
@@ -3335,14 +4337,7 @@ async fn roles_markdown_agents_and_skills_manage_filesystem_catalogs() {
     assert_eq!(status, StatusCode::OK, "{bound}");
     assert_eq!(bound["bound_count"], 0);
 
-    let (status, stats) = call(
-        &app,
-        Method::GET,
-        "/api/skills/stats",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, stats) = call(&app, Method::GET, "/api/skills/stats", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{stats}");
     assert_eq!(stats["total_skills"], 1);
 
@@ -3405,12 +4400,9 @@ async fn chat_uploads_manage_content_rename_export_and_delete() {
         .await
         .expect("upload response");
     let status = response.status();
-    let uploaded: Value = serde_json::from_slice(
-        &to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let uploaded: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
     assert_eq!(status, StatusCode::OK, "{uploaded}");
     let relative = uploaded["relativePath"].as_str().unwrap().to_owned();
     assert!(uploaded["absolutePath"].as_str().unwrap().ends_with(".txt"));
@@ -3736,14 +4728,8 @@ async fn workflows_validate_dry_run_crud_and_resume_runs() {
     assert_eq!(updated["workflow"]["version"], 2);
     assert_eq!(updated["workflow"]["enabled"], false);
 
-    let (status, enabled_only) = call(
-        &app,
-        Method::GET,
-        "/api/workflows",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, enabled_only) =
+        call(&app, Method::GET, "/api/workflows", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{enabled_only}");
     assert!(enabled_only["workflows"].as_array().unwrap().is_empty());
 
@@ -3941,14 +4927,7 @@ async fn openapi_exposes_core_contract_and_conversation_results_are_scoped() {
     let (status, unauthorized) = call(&app, Method::GET, "/api/openapi/spec", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauthorized}");
 
-    let (status, spec) = call(
-        &app,
-        Method::GET,
-        "/api/openapi/spec",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, spec) = call(&app, Method::GET, "/api/openapi/spec", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{spec}");
     assert_eq!(spec["openapi"], "3.0.0");
     assert_eq!(spec["info"]["title"], "CyberStrikeAI API");
@@ -3999,9 +4978,7 @@ async fn openapi_exposes_core_contract_and_conversation_results_are_scoped() {
     assert_eq!(results["executionResults"], json!([]));
 }
 
-async fn mock_mcp_endpoint(
-    axum::Json(payload): axum::Json<Value>,
-) -> axum::response::Response {
+async fn mock_mcp_endpoint(axum::Json(payload): axum::Json<Value>) -> axum::response::Response {
     use axum::response::IntoResponse;
 
     if payload.get("id").is_none() {
@@ -4047,10 +5024,7 @@ async fn mock_mcp_endpoint(
 async fn external_mcp_manages_lifecycle_and_trust_baseline() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
-    for path in [
-        "/api/external-mcp/stats",
-        "/api/external-mcp/mock/trust",
-    ] {
+    for path in ["/api/external-mcp/stats", "/api/external-mcp/mock/trust"] {
         let (status, body) = call(&app, Method::GET, path, None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
     }
@@ -4080,17 +5054,29 @@ async fn external_mcp_manages_lifecycle_and_trust_baseline() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = call(
-        &app,
-        Method::GET,
-        "/api/external-mcp/mock",
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["status"], "disconnected");
-    assert_eq!(body["config"]["description"], "Mock MCP");
+    let mut connected = false;
+    for _ in 0..100 {
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            "/api/external-mcp/mock",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["config"]["description"], "Mock MCP");
+        if body["status"] == "connected" {
+            assert_eq!(body["tool_count"], 2);
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        connected,
+        "external MCP did not auto-connect after configuration"
+    );
 
     let (status, body) = call(
         &app,
@@ -4296,7 +5282,11 @@ async fn tool_guard_requires_version_and_matches_encoded_arguments() {
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{missing_version}");
+    assert_eq!(
+        status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{missing_version}"
+    );
 
     let (status, headers, updated) = call_with_headers(
         &app,
@@ -4359,8 +5349,14 @@ async fn web_search_settings_preserve_secrets_mask_views_and_clear_keys() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
 
-    let (status, initial) =
-        call(&app, Method::GET, "/api/config/web-search", Some(&token), None).await;
+    let (status, initial) = call(
+        &app,
+        Method::GET,
+        "/api/config/web-search",
+        Some(&token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{initial}");
     assert_eq!(initial["enabled"], false);
     assert_eq!(initial["provider"], "duckduckgo");
@@ -4424,9 +5420,7 @@ async fn web_search_settings_preserve_secrets_mask_views_and_clear_keys() {
 }
 
 async fn mock_fofa_search(
-    axum::extract::Query(query): axum::extract::Query<
-        std::collections::HashMap<String, String>,
-    >,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> axum::Json<Value> {
     axum::Json(json!({
         "error": false,
@@ -4499,7 +5493,10 @@ async fn fofa_parse_and_proxy_search_use_configured_provider() {
     assert_eq!(status, StatusCode::OK, "{searched}");
     assert_eq!(searched["provider"], "fofa");
     assert_eq!(searched["results_count"], 1);
-    assert_eq!(searched["results"][0]["host"], "https://service.example.test");
+    assert_eq!(
+        searched["results"][0]["host"],
+        "https://service.example.test"
+    );
     assert_eq!(searched["results"][0]["ip"], "203.0.113.10");
     assert_eq!(searched["results"][0]["port"], "443");
     server.abort();
@@ -4586,11 +5583,13 @@ async fn workflow_package_exports_inspects_and_imports_idempotently() {
         .unwrap();
     let response = app.router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
-    let inspected: Value = serde_json::from_slice(
-        &to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
-    )
-    .unwrap();
-    assert_eq!(inspected["inspection"]["workflow"]["source_id"], "package-roundtrip");
+    let inspected: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        inspected["inspection"]["workflow"]["source_id"],
+        "package-roundtrip"
+    );
     assert_eq!(inspected["inspection"]["conflict"]["state"], "none");
     let inspection_id = inspected["inspection"]["id"]
         .as_str()
@@ -4611,7 +5610,10 @@ async fn workflow_package_exports_inspects_and_imports_idempotently() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{imported}");
     assert_eq!(imported["import"]["result"], "created");
-    assert_eq!(imported["import"]["target_workflow_id"], "package-roundtrip");
+    assert_eq!(
+        imported["import"]["target_workflow_id"],
+        "package-roundtrip"
+    );
 
     let (status, _, replayed) = call_with_headers(
         &app,
@@ -4638,6 +5640,60 @@ async fn workflow_package_exports_inspects_and_imports_idempotently() {
     .await;
     assert_eq!(status, StatusCode::OK, "{restored}");
     assert_eq!(restored["workflow"]["name"], "Package roundtrip");
+}
+
+#[tokio::test]
+async fn workflow_package_rename_uses_the_canonical_workflow_id_rule() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let admin_id: String = sqlx::query_scalar("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin id");
+    let now = csai_server::db::sqlite_time_now();
+    let workflow_document = json!({
+        "id": "rename-source",
+        "name": "Rename source",
+        "description": "",
+        "version": 1,
+        "graph_json": "{\"nodes\":[],\"edges\":[]}",
+        "enabled": true
+    });
+    sqlx::query(
+        r#"
+        INSERT INTO workflow_package_inspections
+            (id, package_hash, manifest_json, workflow_payload_json, inspection_json,
+             source_workflow_id, source_revision, source_content_hash, source_graph_hash,
+             local_conflict_state, created_by, status, created_at, expires_at)
+        VALUES (?, 'sha256:test', '{}', ?, '{}', 'rename-source', 1,
+                'sha256:test', 'sha256:test', 'none', ?, 'ready', ?, '2099-01-01T00:00:00Z')
+        "#,
+    )
+    .bind("wpi_rename_validation")
+    .bind(workflow_document.to_string())
+    .bind(&admin_id)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert package inspection");
+    let idempotency_key = uuid::Uuid::new_v4().to_string();
+    let (status, _, rejected) = call_with_headers(
+        &app,
+        Method::POST,
+        "/api/workflow-package-imports",
+        &token,
+        Some(json!({
+            "inspection_id": "wpi_rename_validation",
+            "resolution": {
+                "action": "rename",
+                "new_workflow_id": "rename source.v2"
+            }
+        })),
+        &[("Idempotency-Key", idempotency_key.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "WFPKG_INVALID_RENAME_ID");
 }
 
 #[tokio::test]
@@ -4742,27 +5798,134 @@ async fn workflow_executes_real_nodes_and_resumes_after_hitl_approval() {
     assert!(steps.iter().any(|step| {
         step["node_id"] == "probe"
             && step["status"] == "completed"
-            && step["output_json"].as_str().unwrap_or_default().contains("entries")
+            && step["output_json"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("entries")
     }));
-    let output: Value = serde_json::from_str(
-        run["run"]["output_json"].as_str().expect("output JSON"),
-    )
-    .expect("decode output");
+    let output: Value =
+        serde_json::from_str(run["run"]["output_json"].as_str().expect("output JSON"))
+            .expect("decode output");
     assert_eq!(output["status"], "completed");
-    assert!(output["executedNodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|node| node == "List workspace"));
-    assert!(output["executedNodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|node| node == "Answer"));
+    assert!(
+        output["executedNodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node == "List workspace")
+    );
+    assert!(
+        output["executedNodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node == "Answer")
+    );
 }
 
 #[tokio::test]
 async fn asm_manages_resources_tasks_results_and_imports() {
+    use axum::Json;
+    use axum::extract::Query;
+    use axum::routing::{get, post};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let login_count = Arc::new(AtomicUsize::new(0));
+    let login_counter = login_count.clone();
+    let mock = Router::new()
+        .route(
+            "/api/user/login",
+            post(move || {
+                let counter = login_counter.clone();
+                async move {
+                    let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(json!({
+                        "code": 200,
+                        "data": { "token": format!("token-{count}") }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/console/info",
+            get(|| async {
+                Json(json!({
+                    "code": 200,
+                    "data": { "version": "2.6.3" }
+                }))
+            }),
+        )
+        .route(
+            "/api/task/",
+            get(|Query(_query): Query<Vec<(String, String)>>| async {
+                Json(json!({
+                    "code": 200,
+                    "data": {
+                        "items": [{
+                            "_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                            "name": "External benchmark",
+                            "target": "example.test",
+                            "status": "done",
+                            "progress": 100,
+                            "service": [{ "name": "http" }]
+                        }]
+                    }
+                }))
+            })
+            .post(|Json(_payload): Json<Value>| async {
+                Json(json!({
+                    "code": 200,
+                    "data": { "task_id": "aaaaaaaaaaaaaaaaaaaaaaaa" }
+                }))
+            }),
+        )
+        .route(
+            "/api/site/",
+            get(|| async {
+                Json(json!({
+                    "code": 200,
+                    "data": {
+                        "items": [{
+                            "_id": "site-1",
+                            "site": "https://example.test",
+                            "host": "example.test",
+                            "port": 443,
+                            "protocol": "https",
+                            "title": "Example"
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/vuln/",
+            get(|| async {
+                Json(json!({
+                    "code": 200,
+                    "data": {
+                        "items": [{
+                            "_id": "vuln-1",
+                            "title": "Weak TLS policy",
+                            "severity": "medium",
+                            "target": "example.test:443"
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/task/stop/{id}",
+            get(|| async { Json(json!({ "code": 200, "message": "stopped" })) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ARL mock");
+    let address = listener.local_addr().expect("ARL mock address");
+    tokio::spawn(async move {
+        axum::serve(listener, mock).await.expect("serve ARL mock");
+    });
+
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
     let (status, body) = call(
@@ -4780,9 +5943,11 @@ async fn asm_manages_resources_tasks_results_and_imports() {
         "/api/asm/resources",
         Some(&token),
         Some(json!({
-            "name": "Primary FOFA",
-            "provider": "fofa",
-            "base_url": "http://127.0.0.1:9",
+            "name": "Primary ARL",
+            "provider": "arl",
+            "base_url": format!("http://{address}"),
+            "username": "admin",
+            "auth_type": "password",
             "credential": "secret-value"
         })),
     )
@@ -4810,13 +5975,17 @@ async fn asm_manages_resources_tasks_results_and_imports() {
         Some(&token),
         Some(json!({
             "name": "External benchmark",
-            "target": "example.com",
-            "options": { "ports": "80,443" }
+            "target": "example.test",
+            "options": { "site_identify": true, "port_scan": true }
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let task_id = created["task"]["id"].as_str().expect("task id");
+    assert_eq!(
+        created["task"]["remote_task_id"],
+        "aaaaaaaaaaaaaaaaaaaaaaaa"
+    );
 
     let (status, synced) = call(
         &app,
@@ -4824,30 +5993,21 @@ async fn asm_manages_resources_tasks_results_and_imports() {
         &format!("/api/asm/tasks/{task_id}/sync"),
         Some(&token),
         Some(json!({
-            "status": "completed",
-            "items": [
-                {
-                    "asset_type": "asset",
-                    "item_key": "example.com:443",
-                    "payload": { "host": "example.com", "port": 443, "protocol": "https", "title": "Example" }
-                },
-                {
-                    "asset_type": "vulnerability",
-                    "item_key": "tls-1",
-                    "payload": { "title": "Weak TLS policy", "severity": "medium", "target": "example.com:443" }
-                }
-            ]
+            "asset_types": ["site", "vulnerability"]
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{synced}");
+    assert_eq!(synced["result_counts"]["site"], 1);
+    assert_eq!(synced["result_counts"]["vulnerability"], 1);
+    assert_eq!(login_count.load(Ordering::SeqCst), 1);
 
     let (status, assets) = call(
         &app,
         Method::POST,
         &format!("/api/asm/tasks/{task_id}/import-assets"),
         Some(&token),
-        Some(json!({ "asset_types": ["asset"] })),
+        Some(json!({ "asset_types": ["site"] })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{assets}");
@@ -4863,11 +6023,38 @@ async fn asm_manages_resources_tasks_results_and_imports() {
     .await;
     assert_eq!(status, StatusCode::OK, "{vulns}");
     assert_eq!(vulns["imported"], 1);
+    assert_eq!(vulns["created"], 1);
+    assert_eq!(vulns["skipped_duplicate"], 0);
+    assert_eq!(vulns["created_ids"].as_array().unwrap().len(), 1);
+
+    let (status, duplicate) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/tasks/{task_id}/import-vulnerabilities"),
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{duplicate}");
+    assert_eq!(duplicate["created"], 0);
+    assert_eq!(duplicate["skipped_duplicate"], 1);
+
+    let (status, filtered) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/tasks/{task_id}/import-vulnerabilities"),
+        Some(&token),
+        Some(json!({ "min_severity": "high" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["created"], 0);
+    assert_eq!(filtered["skipped_severity"], 1);
 
     let (status, results) = call(
         &app,
         Method::GET,
-        &format!("/api/asm/tasks/{task_id}/results?asset_type=asset"),
+        &format!("/api/asm/tasks/{task_id}/results?asset_type=site"),
         Some(&token),
         None,
     )
@@ -4875,6 +6062,223 @@ async fn asm_manages_resources_tasks_results_and_imports() {
     assert_eq!(status, StatusCode::OK, "{results}");
     assert_eq!(results["items"].as_array().unwrap().len(), 1);
     assert_eq!(results["items"][0]["payload"]["port"], 443);
+
+    let (status, stopped) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/tasks/{task_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["status"], "completed");
+    assert_eq!(login_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn asm_screenshot_content_enforces_cache_headers_and_path_scope() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let user_id: String = sqlx::query_scalar("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin user");
+    let db_dir = std::path::Path::new(&app.state.config.database.path)
+        .parent()
+        .expect("database directory")
+        .to_path_buf();
+    let allowed_dir = db_dir.join("asm_screenshots").join("asmtask_shot");
+    std::fs::create_dir_all(&allowed_dir).expect("screenshot directory");
+    let allowed_file = allowed_dir.join("shot.png");
+    std::fs::write(&allowed_file, b"PNGDATA").expect("write allowed screenshot");
+    let outside_file = db_dir.join("outside.txt");
+    std::fs::write(&outside_file, b"SECRET").expect("write outside file");
+    let now = "2026-01-01T00:00:00Z";
+    sqlx::query(
+        "INSERT INTO asm_tasks (id, resource_id, resource_name, provider, owner_user_id, remote_task_id, created_at, updated_at) VALUES ('asmtask_shot', 'asmres_shot', 'Shot', 'arl', ?, 'remote-shot', ?, ?)",
+    )
+    .bind(&user_id)
+    .bind(now)
+    .bind(now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert asm task");
+    for (id, source, path, content_type) in [
+        (
+            "asmshot_ok",
+            "https://example.test/shot",
+            allowed_file.to_string_lossy().to_string(),
+            "image/png",
+        ),
+        (
+            "asmshot_escape",
+            "https://example.test/escape",
+            outside_file.to_string_lossy().to_string(),
+            "text/plain",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO asm_screenshots (id, task_id, source_url, label, file_path, content_type, size_bytes, sha256, created_at) VALUES (?, 'asmtask_shot', ?, 'Shot', ?, ?, 6, '', ?)",
+        )
+        .bind(id)
+        .bind(source)
+        .bind(path)
+        .bind(content_type)
+        .bind(now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("insert screenshot");
+    }
+    let (status, headers, body) = call_text(
+        &app,
+        Method::GET,
+        "/api/asm/screenshots/asmshot_ok/content",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
+    assert_eq!(headers.get(header::CONTENT_DISPOSITION).unwrap(), "inline");
+    assert_eq!(
+        headers.get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=3600"
+    );
+    assert_eq!(
+        headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(body, "PNGDATA");
+
+    let (status, _, _) = call_text(
+        &app,
+        Method::GET,
+        "/api/asm/screenshots/asmshot_escape/content",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = call_text(
+        &app,
+        Method::GET,
+        "/api/asm/screenshots/asmshot_ok/content",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn asm_imports_enforce_project_access_for_scoped_users() {
+    let app = test_app().await;
+    let now = "2026-01-01T00:00:00Z";
+    let admin_id: String = sqlx::query_scalar("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin user");
+    let password_hash = bcrypt::hash("ops-password", 4).expect("hash");
+    sqlx::query(
+        "INSERT INTO rbac_users (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at) VALUES ('asm-ops-user', 'asmops', 'ASM Ops', ?, 1, 0, ?, ?)",
+    )
+    .bind(password_hash)
+    .bind(now)
+    .bind(now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert scoped user");
+    sqlx::query(
+        "INSERT INTO rbac_roles (id, name, description, scope, is_system, created_at, updated_at) VALUES ('asm-ops-role', 'ASM Ops', '', 'assigned', 0, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert scoped role");
+    sqlx::query(
+        "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('asm-ops-user', 'asm-ops-role', ?)",
+    )
+    .bind(now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("assign scoped role");
+    for permission in ["asset:write", "vulnerability:write", "mcp:read"] {
+        sqlx::query(
+            "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('asm-ops-role', ?, ?)",
+        )
+        .bind(permission)
+        .bind(now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("grant scoped permission");
+    }
+    for (id, name, owner) in [
+        ("project-denied", "Denied", admin_id.as_str()),
+        ("project-allowed", "Allowed", "asm-ops-user"),
+    ] {
+        sqlx::query(
+            "INSERT INTO projects (id, name, description, scope_json, lessons_mode, status, pinned, created_at, updated_at, owner_user_id) VALUES (?, ?, '', '{}', 'off', 'active', 0, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(now)
+        .bind(now)
+        .bind(owner)
+        .execute(app.state.db.pool())
+        .await
+        .expect("insert project");
+    }
+    sqlx::query(
+        "INSERT INTO asm_tasks (id, resource_id, resource_name, provider, owner_user_id, remote_task_id, created_at, updated_at) VALUES ('asmtask_scope', 'asmres_scope', 'Scope', 'arl', 'asm-ops-user', 'remote-scope', ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert asm task");
+    let token = login(&app, "asmops", "ops-password").await;
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/asm/tasks/asmtask_scope/import-assets",
+        Some(&token),
+        Some(json!({ "project_id": "project-denied" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, allowed) = call(
+        &app,
+        Method::POST,
+        "/api/asm/tasks/asmtask_scope/import-assets",
+        Some(&token),
+        Some(json!({ "project_id": "project-allowed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{allowed}");
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/asm/tasks/asmtask_scope/import-vulnerabilities",
+        Some(&token),
+        Some(json!({ "project_id": "project-denied", "skip_sync_trigger": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, allowed) = call(
+        &app,
+        Method::POST,
+        "/api/asm/tasks/asmtask_scope/import-vulnerabilities",
+        Some(&token),
+        Some(json!({ "project_id": "project-allowed", "skip_sync_trigger": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{allowed}");
+    assert_eq!(allowed["created"], 0);
 }
 
 #[tokio::test]
@@ -4980,7 +6384,10 @@ async fn deep_assessment_persists_workbench_state_and_controls() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{report}");
-    assert_eq!(report["summary"]["objective"], "Evaluate the authorized API");
+    assert_eq!(
+        report["summary"]["objective"],
+        "Evaluate the authorized API"
+    );
     assert_eq!(report["summary"]["status"], "paused");
 
     let (status, deleted) = call(
@@ -5027,9 +6434,32 @@ async fn agent_stream_returns_real_sse_with_response_and_done() {
     assert!(events.iter().any(|event| {
         event["type"] == "response"
             && event["data"]["finalized"] == true
-            && event["message"].as_str().is_some_and(|message| !message.is_empty())
+            && event["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
     }));
     assert!(events.iter().any(|event| event["type"] == "done"));
+}
+
+#[tokio::test]
+async fn c2_disabled_configuration_blocks_the_rest_surface() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    {
+        let mut document = app.state.config_document.write().expect("config lock");
+        *document = serde_yaml::from_str("c2:\n  enabled: false\n").expect("disabled c2 config");
+    }
+    let (status, payload) = call(
+        &app,
+        Method::GET,
+        "/api/c2/listeners",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(payload["error"], "c2_disabled");
+    assert_eq!(payload["enabled"], false);
 }
 
 #[tokio::test]
@@ -5070,13 +6500,12 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
     let credential_id = created_credential["credential"]["id"]
         .as_str()
         .expect("credential id");
-    let encrypted = sqlx::query_scalar::<_, String>(
-        "SELECT secret_enc FROM project_credentials WHERE id = ?",
-    )
-    .bind(credential_id)
-    .fetch_one(app.state.db.pool())
-    .await
-    .expect("encrypted secret");
+    let encrypted =
+        sqlx::query_scalar::<_, String>("SELECT secret_enc FROM project_credentials WHERE id = ?")
+            .bind(credential_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("encrypted secret");
     assert!(encrypted.starts_with("v1:"));
     assert!(!encrypted.contains(secret));
     assert_eq!(
@@ -5094,13 +6523,12 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated_credential}");
     assert_eq!(updated_credential["credential"]["revision"], 2);
-    let encrypted_after = sqlx::query_scalar::<_, String>(
-        "SELECT secret_enc FROM project_credentials WHERE id = ?",
-    )
-    .bind(credential_id)
-    .fetch_one(app.state.db.pool())
-    .await
-    .expect("encrypted secret after update");
+    let encrypted_after =
+        sqlx::query_scalar::<_, String>("SELECT secret_enc FROM project_credentials WHERE id = ?")
+            .bind(credential_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("encrypted secret after update");
     assert_eq!(encrypted_after, encrypted);
 
     let (status, profile) = call(
@@ -5142,13 +6570,12 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
     let raw_token = listener["implant_token"].as_str().expect("implant token");
     assert!(!raw_token.is_empty());
     assert_eq!(listener["listener"]["secret_set"], true);
-    let stored_token = sqlx::query_scalar::<_, String>(
-        "SELECT implant_token FROM c2_listeners WHERE id = ?",
-    )
-    .bind(listener_id)
-    .fetch_one(app.state.db.pool())
-    .await
-    .expect("stored implant token");
+    let stored_token =
+        sqlx::query_scalar::<_, String>("SELECT implant_token FROM c2_listeners WHERE id = ?")
+            .bind(listener_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("stored implant token");
     assert_ne!(stored_token, raw_token);
 
     let (status, started) = call(
@@ -5217,7 +6644,11 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
         None,
     )
     .await;
-    assert!(events["events"].as_array().is_some_and(|items| !items.is_empty()));
+    assert!(
+        events["events"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
 
     let (status, connection) = call(
         &app,
@@ -5277,13 +6708,12 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{updated_connection}");
-    let stored_password = sqlx::query_scalar::<_, String>(
-        "SELECT password FROM webshell_connections WHERE id = ?",
-    )
-    .bind(connection_id)
-    .fetch_one(app.state.db.pool())
-    .await
-    .expect("stored webshell password");
+    let stored_password =
+        sqlx::query_scalar::<_, String>("SELECT password FROM webshell_connections WHERE id = ?")
+            .bind(connection_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("stored webshell password");
     assert_eq!(stored_password, "webshell-secret");
 
     let (status, binding_code) = call(
@@ -5309,7 +6739,12 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{bound}");
-    assert!(bound["reply"].as_str().unwrap_or_default().contains("绑定成功"));
+    assert!(
+        bound["reply"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("绑定成功")
+    );
     let (status, bindings) = call(
         &app,
         Method::GET,
@@ -5361,7 +6796,11 @@ async fn migration_helpers_cover_mcp_vulnerability_cases_alerts_and_terminal() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{tools}");
-    assert!(tools["result"]["tools"].as_array().is_some_and(|items| !items.is_empty()));
+    assert!(
+        tools["result"]["tools"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
     let (status, unknown) = call(
         &app,
         Method::POST,
@@ -5445,7 +6884,10 @@ async fn migration_helpers_cover_mcp_vulnerability_cases_alerts_and_terminal() {
         None,
     )
     .await;
-    assert_eq!(after_split["error"].as_str(), Some("vulnerability not found"));
+    assert_eq!(
+        after_split["error"].as_str(),
+        Some("vulnerability not found")
+    );
 
     let (status, default_subscription) = call(
         &app,
@@ -5556,7 +6998,7 @@ async fn storage_cleanup_uses_product_paths_deduplicates_and_requires_confirmati
         .as_deref()
         .and_then(std::path::Path::parent)
         .unwrap()
-        .join("skills/.pi/plantask/conversation/board.json");
+        .join("skills/.agent/plantask/conversation/board.json");
     std::fs::create_dir_all(plantask_file.parent().unwrap()).expect("plantask directory");
     std::fs::write(&plantask_file, b"{}").expect("plantask file");
     let file = std::fs::File::options()
@@ -5619,7 +7061,7 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
         Some(&token),
         Some(json!({
             "listener_id": listener_id,
-            "kind": "bash",
+            "kind": "curl_beacon",
             "host": "127.0.0.1"
         })),
     )
@@ -5627,8 +7069,9 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     assert_eq!(status, StatusCode::OK, "{oneliner}");
     let oneliner_text = oneliner["oneliner"].as_str().expect("oneliner");
     assert!(oneliner_text.contains(implant_token));
-    assert!(oneliner_text.contains("Authorization: Bearer"));
+    assert!(oneliner_text.contains("X-Implant-Token"));
     assert!(oneliner_text.contains("X-Session-Token"));
+    assert!(oneliner_text.ends_with(" &"));
     let (status, artifact) = call(
         &app,
         Method::POST,
@@ -5742,9 +7185,11 @@ async fn http_beacon_listener_binds_authenticates_and_completes_tasks() {
     )
     .await;
     assert_eq!(completed["task"]["status"], "success");
-    assert!(completed["task"]["result_text"]
-        .as_str()
-        .is_some_and(|value| value.contains("uid=0")));
+    assert!(
+        completed["task"]["result_text"]
+            .as_str()
+            .is_some_and(|value| value.contains("uid=0"))
+    );
 
     let (status, stopped) = call(
         &app,
@@ -5911,13 +7356,12 @@ async fn http_beacon_encrypted_protocol_identity_files_and_profile_headers_work(
     assert_eq!(status, StatusCode::OK, "{listener}");
     let listener_id = listener["listener"]["id"].as_str().expect("listener id");
     let implant_token = listener["implant_token"].as_str().expect("implant token");
-    let encryption_key = sqlx::query_scalar::<_, String>(
-        "SELECT encryption_key FROM c2_listeners WHERE id = ?",
-    )
-    .bind(listener_id)
-    .fetch_one(app.state.db.pool())
-    .await
-    .expect("listener encryption key");
+    let encryption_key =
+        sqlx::query_scalar::<_, String>("SELECT encryption_key FROM c2_listeners WHERE id = ?")
+            .bind(listener_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("listener encryption key");
     let (status, started) = call(
         &app,
         Method::POST,
@@ -5966,10 +7410,7 @@ async fn http_beacon_encrypted_protocol_identity_files_and_profile_headers_work(
     assert_eq!(checkin_status, reqwest::StatusCode::OK, "{checkin_body}");
     assert_eq!(profile_header.as_deref(), Some("stealth"));
     assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
-    let checkin = decrypt_beacon_frame(
-        &encryption_key,
-        &checkin_body,
-    );
+    let checkin = decrypt_beacon_frame(&encryption_key, &checkin_body);
     let session_id = checkin["session_id"].as_str().expect("session id");
     assert_eq!(checkin["next_sleep"], 7);
     assert_eq!(checkin["has_tasks"], false);
@@ -5990,6 +7431,69 @@ async fn http_beacon_encrypted_protocol_identity_files_and_profile_headers_work(
     let download_task_id = download_task["task"]["id"]
         .as_str()
         .expect("download task id");
+    let boundary = "----csai-c2-upload";
+    let mut upload_body = Vec::new();
+    upload_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"session_id\"\r\n\r\n{session_id}\r\n"
+        )
+        .as_bytes(),
+    );
+    upload_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"remote_path\"\r\n\r\n/tmp/from-server.bin\r\n"
+        )
+        .as_bytes(),
+    );
+    upload_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"from-server.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    upload_body.extend_from_slice(b"server-to-implant");
+    upload_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let upload_response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/c2/files/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(upload_body))
+                .unwrap(),
+        )
+        .await
+        .expect("operator upload response");
+    assert_eq!(upload_response.status(), StatusCode::OK);
+    let uploaded: Value = serde_json::from_slice(
+        &to_bytes(upload_response.into_body(), 1024 * 1024)
+            .await
+            .expect("operator upload body"),
+    )
+    .expect("operator upload JSON");
+    let staged_file_id = uploaded["file_id"].as_str().expect("uploaded file id");
+    assert_eq!(uploaded["filename"], "from-server.bin");
+    assert_eq!(uploaded["size"], 17);
+    let (status, listed_files) = call(
+        &app,
+        Method::GET,
+        &format!("/api/c2/files?session_id={session_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed_files}");
+    assert!(listed_files["files"].as_array().is_some_and(|files| {
+        files
+            .iter()
+            .any(|file| file["id"].as_str() == Some(staged_file_id))
+    }));
     let (status, upload_task) = call(
         &app,
         Method::POST,
@@ -5999,7 +7503,7 @@ async fn http_beacon_encrypted_protocol_identity_files_and_profile_headers_work(
             "task_type": "upload",
             "payload": {
                 "remote_path": "/tmp/from-server.bin",
-                "file_id": "downstream-file"
+                "file_id": staged_file_id
             }
         })),
     )
@@ -6096,7 +7600,10 @@ async fn http_beacon_encrypted_protocol_identity_files_and_profile_headers_work(
     let blob_path = completed["task"]["result_blob_path"]
         .as_str()
         .expect("result blob path");
-    assert_eq!(std::fs::read(blob_path).expect("result blob"), b"result-bytes");
+    assert_eq!(
+        std::fs::read(blob_path).expect("result blob"),
+        b"result-bytes"
+    );
 
     let upload = client
         .post(format!("{base}/upload?task_id={upload_task_id}"))
@@ -6121,13 +7628,8 @@ async fn http_beacon_encrypted_protocol_identity_files_and_profile_headers_work(
         b"uploaded-bytes"
     );
 
-    let downstream = std::path::PathBuf::from(&app.state.config.agent.workspace_root_dir)
-        .join("c2-payloads/downstream/downstream-file.bin");
-    std::fs::create_dir_all(downstream.parent().expect("downstream dir"))
-        .expect("create downstream dir");
-    std::fs::write(&downstream, b"server-to-implant").expect("write downstream file");
     let file = client
-        .get(format!("{base}/file/downstream-file"))
+        .get(format!("{base}/file/{staged_file_id}"))
         .header("x-implant-token", implant_token)
         .header("x-session-token", &session_token)
         .send()
@@ -6142,6 +7644,29 @@ async fn http_beacon_encrypted_protocol_identity_files_and_profile_headers_work(
         .decode(file["file_data"].as_str().expect("file data"))
         .expect("decode file data");
     assert_eq!(decoded, b"server-to-implant");
+
+    let event_stream = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/c2/events/stream")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("event stream response");
+    assert_eq!(event_stream.status(), StatusCode::OK);
+    assert_eq!(
+        event_stream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    drop(event_stream);
 
     let (status, _) = call(
         &app,
@@ -6162,9 +7687,7 @@ fn yaml_child<'a>(value: &'a mut serde_yaml::Value, key: &str) -> &'a mut serde_
             serde_yaml::Value::Mapping(Default::default()),
         );
     }
-    mapping
-        .get_mut(key)
-        .expect("yaml child")
+    mapping.get_mut(key).expect("yaml child")
 }
 
 async fn mock_plugin_hello() -> &'static str {
@@ -6214,9 +7737,11 @@ async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{catalog}");
-    assert!(catalog["items"]
-        .as_array()
-        .is_some_and(|items| items.iter().any(|item| item["id"] == "artex")));
+    assert!(
+        catalog["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "artex"))
+    );
 
     let (status, saved) = call(
         &app,
@@ -6281,10 +7806,12 @@ async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() 
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/schema+json")));
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/schema+json"))
+    );
     assert!(schema.contains("plugins.csai.io/v1"));
 
     let plugin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -6319,7 +7846,10 @@ async fn plugin_hub_manages_catalog_logs_embed_proxy_gateway_and_llm_bindings() 
     });
     {
         let mut document = app.state.config_document.write().expect("config lock");
-        let channel = yaml_child(yaml_child(yaml_child(&mut document, "ai"), "channels"), "primary");
+        let channel = yaml_child(
+            yaml_child(yaml_child(&mut document, "ai"), "channels"),
+            "primary",
+        );
         let mapping = channel.as_mapping_mut().expect("channel mapping");
         mapping.insert(
             serde_yaml::Value::String("base_url".into()),
@@ -6906,13 +8436,11 @@ async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{started}");
-    let ws_key: String = sqlx::query_scalar(
-        "SELECT encryption_key FROM c2_listeners WHERE id = ?",
-    )
-    .bind(&ws_id)
-    .fetch_one(app.state.db.pool())
-    .await
-    .expect("ws key");
+    let ws_key: String = sqlx::query_scalar("SELECT encryption_key FROM c2_listeners WHERE id = ?")
+        .bind(&ws_id)
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("ws key");
     let mut ws_request = format!("ws://127.0.0.1:{ws_port}/ws")
         .into_client_request()
         .expect("ws request");
@@ -6972,14 +8500,11 @@ async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
         .as_str()
         .expect("ws task id")
         .to_owned();
-    let message = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        ws.next(),
-    )
-    .await
-    .expect("ws task timeout")
-    .expect("ws stream ended")
-    .expect("ws message");
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .expect("ws task timeout")
+        .expect("ws stream ended")
+        .expect("ws message");
     let encoded = match message {
         tokio_tungstenite::tungstenite::Message::Text(value) => value.to_string(),
         other => panic!("unexpected ws message: {other:?}"),
@@ -7013,7 +8538,10 @@ async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
             None,
         )
         .await;
-        ws_status = task["task"]["status"].as_str().unwrap_or_default().to_owned();
+        ws_status = task["task"]["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         if ws_status == "success" {
             break;
         }
@@ -7043,13 +8571,12 @@ async fn https_websocket_and_tcp_c2_transports_encrypt_and_exchange_tasks() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{started}");
-    let tcp_key: String = sqlx::query_scalar(
-        "SELECT encryption_key FROM c2_listeners WHERE id = ?",
-    )
-    .bind(&tcp_id)
-    .fetch_one(app.state.db.pool())
-    .await
-    .expect("tcp key");
+    let tcp_key: String =
+        sqlx::query_scalar("SELECT encryption_key FROM c2_listeners WHERE id = ?")
+            .bind(&tcp_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("tcp key");
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", tcp_port))
         .await
         .expect("tcp connect");
@@ -7204,7 +8731,9 @@ async fn operations_and_evidence_api_records_redacted_http_requests_and_round_tr
                 )
             }),
         );
-        axum::serve(listener, app).await.expect("local evidence server");
+        axum::serve(listener, app)
+            .await
+            .expect("local evidence server");
     });
 
     let (status, conversation) = call(
@@ -7326,9 +8855,7 @@ async fn operations_and_evidence_api_records_redacted_http_requests_and_round_tr
     let (status, listed) = call(
         &app,
         Method::GET,
-        &format!(
-            "/api/evidence?kind=http&vulnerability_id={vulnerability_id}&limit=30"
-        ),
+        &format!("/api/evidence?kind=http&vulnerability_id={vulnerability_id}&limit=30"),
         Some(&token),
         None,
     )
@@ -7459,7 +8986,12 @@ async fn evidence_pagination_filters_visibility_before_slicing_pages() {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{imported}");
-        admin_ids.push(imported["evidence_id"].as_str().expect("admin evidence id").to_owned());
+        admin_ids.push(
+            imported["evidence_id"]
+                .as_str()
+                .expect("admin evidence id")
+                .to_owned(),
+        );
     }
     let mut user_ids = Vec::new();
     for index in 0..2 {
@@ -7476,7 +9008,12 @@ async fn evidence_pagination_filters_visibility_before_slicing_pages() {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{imported}");
-        user_ids.push(imported["evidence_id"].as_str().expect("user evidence id").to_owned());
+        user_ids.push(
+            imported["evidence_id"]
+                .as_str()
+                .expect("user evidence id")
+                .to_owned(),
+        );
     }
     for (id, timestamp) in [
         (&admin_ids[0], "2026-12-19T00:00:05Z"),
@@ -7527,19 +9064,15 @@ async fn backup_api_exports_and_inspects_encrypted_archives_without_secret_keys(
     let token = login(&app, "admin", "admin-password").await;
     let workspace = std::path::PathBuf::from(&app.state.config.agent.workspace_root_dir);
     std::fs::create_dir_all(&workspace).expect("workspace");
-    std::fs::write(workspace.join("backup-note.txt"), "preserved workspace data")
-        .expect("workspace note");
-    std::fs::write(workspace.join("secrets.key"), "must-not-be-archived")
-        .expect("test secret key");
-
-    let (status, configuration) = call(
-        &app,
-        Method::GET,
-        "/api/config/backup",
-        Some(&token),
-        None,
+    std::fs::write(
+        workspace.join("backup-note.txt"),
+        "preserved workspace data",
     )
-    .await;
+    .expect("workspace note");
+    std::fs::write(workspace.join("secrets.key"), "must-not-be-archived").expect("test secret key");
+
+    let (status, configuration) =
+        call(&app, Method::GET, "/api/config/backup", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{configuration}");
     assert_eq!(configuration["encrypted"], true);
     assert_eq!(configuration["secret_key_excluded"], true);
@@ -7556,10 +9089,12 @@ async fn backup_api_exports_and_inspects_encrypted_archives_without_secret_keys(
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&backup[..8], b"CSAIBKP1");
-    assert!(headers
-        .get(header::CONTENT_DISPOSITION)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains(".csai-backup")));
+    assert!(
+        headers
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains(".csai-backup"))
+    );
 
     let inspect = |backup: Vec<u8>, supplied: &'static str| {
         let boundary = "----csai-backup-qa";
@@ -7646,12 +9181,8 @@ async fn backup_api_exports_and_inspects_encrypted_archives_without_secret_keys(
     let backup_path = app._temp.path().join("offline-restore.csai-backup");
     std::fs::write(&backup_path, &backup).expect("write backup for restore");
     let restore_dir = app._temp.path().join("offline-restore");
-    let restored = csai_server::backup::restore_backup_file(
-        &backup_path,
-        passphrase,
-        &restore_dir,
-    )
-    .expect("offline restore");
+    let restored = csai_server::backup::restore_backup_file(&backup_path, passphrase, &restore_dir)
+        .expect("offline restore");
     assert_eq!(restored.manifest.format, 1);
     assert!(restored.restored_entries >= 2);
     assert!(restore_dir.join("data/conversations.db").is_file());
@@ -7663,17 +9194,130 @@ async fn backup_api_exports_and_inspects_encrypted_archives_without_secret_keys(
         .expect("backup note entry");
     assert!(restore_dir.join(&restored_note.name).is_file());
     assert!(restore_dir.join("manifest.json").is_file());
-    assert!(restored
-        .manifest
-        .entries
-        .iter()
-        .all(|entry| !entry.name.ends_with("secrets.key")));
-    let second_restore = csai_server::backup::restore_backup_file(
-        &backup_path,
-        passphrase,
-        &restore_dir,
+    assert!(
+        restored
+            .manifest
+            .entries
+            .iter()
+            .all(|entry| !entry.name.ends_with("secrets.key"))
     );
-    assert!(second_restore.is_err(), "restore must refuse a non-empty destination");
+    let second_restore =
+        csai_server::backup::restore_backup_file(&backup_path, passphrase, &restore_dir);
+    assert!(
+        second_restore.is_err(),
+        "restore must refuse a non-empty destination"
+    );
+}
+
+#[tokio::test]
+async fn runtime_tool_scope_guard_blocks_out_of_scope_project_targets() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("scope guard mock listener");
+    let address = listener.local_addr().expect("scope guard mock address");
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(mock_scope_guard_llm_handler),
+        )
+        .with_state(recorded.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("scope guard mock server");
+    });
+
+    let app = test_app_with_channel("openai", "mock-model", &format!("http://{address}/v1")).await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({
+            "name": "Scoped project",
+            "scope_json": "{\"targets\":[\"allowed.example.com\"],\"strict_targets\":true}"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    let project_id = project["id"].as_str().expect("project id");
+
+    let (status, response) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(json!({
+            "message": "probe the target",
+            "projectId": project_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["assistantMessage"]["content"],
+        "scope block observed"
+    );
+
+    let requests = recorded.lock().expect("scope guard mock lock");
+    assert_eq!(requests.len(), 2, "expected tool call plus follow-up");
+    let second = requests[1].to_string();
+    assert!(
+        second.contains("目标范围硬门禁拦截"),
+        "blocked tool result should be fed back to the model: {second}"
+    );
+    assert!(
+        second.contains("blocked.example.net"),
+        "blocked host should be named: {second}"
+    );
+}
+
+async fn mock_scope_guard_llm_handler(
+    axum::extract::State(recorded): axum::extract::State<
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    >,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    let call_index = {
+        let mut requests = recorded.lock().expect("scope guard mock lock");
+        requests.push(body);
+        requests.len() - 1
+    };
+    if call_index == 0 {
+        let tool_chunk = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-http",
+                        "type": "function",
+                        "function": {
+                            "name": "http_request",
+                            "arguments": "{\"url\":\"https://blocked.example.net/\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let finish_chunk = json!({
+            "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+        });
+        axum::response::Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&tool_chunk).expect("tool chunk"),
+                serde_json::to_string(&finish_chunk).expect("tool finish")
+            )))
+            .expect("sse response")
+    } else {
+        axum::response::Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(sse_text_response("scope block observed")))
+            .expect("scope guard follow-up response")
+    }
 }
 
 #[tokio::test]
@@ -7721,22 +9365,33 @@ async fn runtime_chat_honors_frontend_camel_case_fields() {
             "timeoutSeconds": 120
         },
         "requireHumanApproval": true,
-        "orchestration": "plan_execute",
+        "orchestration": "deep",
         "attachments": [{
             "fileName": "evidence.txt",
             "mimeType": "text/plain",
             "serverPath": upload_path.display().to_string()
         }]
     });
-    let (status, response) = call(&app, Method::POST, "/api/agent", Some(&token), Some(payload)).await;
+    let (status, response) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(payload),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let conversation_id = response["conversationId"]
         .as_str()
         .expect("conversation id")
         .to_owned();
-    assert!(response["assistantMessage"]["content"]
-        .as_str()
-        .is_some_and(|content| content.contains("evidence.txt") && content.contains("serverPath")));
+    assert!(
+        response["assistantMessage"]["content"]
+            .as_str()
+            .is_some_and(
+                |content| content.contains("evidence.txt") && content.contains("serverPath")
+            )
+    );
 
     let conversation = app
         .state
@@ -7808,4 +9463,2613 @@ async fn runtime_chat_honors_frontend_camel_case_fields() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn runtime_chat_keeps_record_vulnerability_visible_and_persists_it() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("vulnerability recording mock listener");
+    let address = listener
+        .local_addr()
+        .expect("vulnerability recording mock address");
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(mock_vulnerability_recording_llm_handler),
+        )
+        .with_state(recorded.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("vulnerability recording mock server");
+    });
+
+    let app = test_app_with_channel("openai", "mock-model", &format!("http://{address}/v1")).await;
+    let token = login(&app, "admin", "admin-password").await;
+    {
+        let mut document = app
+            .state
+            .config_document
+            .write()
+            .expect("config document lock");
+        let mapping = document.as_mapping_mut().expect("config mapping");
+        mapping.insert(
+            serde_yaml::Value::String("multi_agent".into()),
+            serde_yaml::from_str(
+                "enabled: true\nruntime:\n  tool_search_enable: true\n  tool_search_min_tools: 1\n  tool_search_always_visible: 0\n  tool_search_include_builtins: true\n",
+            )
+            .expect("multi-agent tool search yaml"),
+        );
+    }
+
+    let (status, response) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(json!({
+            "message": "verify the target and record confirmed vulnerabilities",
+            "orchestration": "deep"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["assistantMessage"]["content"],
+        "漏洞已写入漏洞库"
+    );
+    let conversation_id = response["conversationId"]
+        .as_str()
+        .expect("conversation id");
+
+    {
+        let recorded = recorded.lock().expect("vulnerability recording mock lock");
+        assert_eq!(recorded.len(), 2, "expected tool call plus final reply");
+        let tool_names = recorded[0]["tools"]
+            .as_array()
+            .expect("tool catalog")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect::<Vec<_>>();
+        for expected in [
+            "record_vulnerability",
+            "write_todos",
+            "subagent",
+            "tool_search",
+        ] {
+            assert!(
+                tool_names.contains(&expected),
+                "{expected} must be sent to the model under tool_search: {tool_names:?}"
+            );
+        }
+        assert!(
+            recorded[0]
+                .to_string()
+                .contains("Verified vulnerability persistence protocol"),
+            "the model must receive the mandatory persistence instruction"
+        );
+    }
+
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities?conversation_id={conversation_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["total"], 1, "{listed}");
+    assert_eq!(listed["vulnerabilities"][0]["title"], "命令注入导致远程代码执行");
+    assert_eq!(listed["vulnerabilities"][0]["conversation_id"], conversation_id);
+    assert_eq!(listed["vulnerabilities"][0]["severity"], "critical");
+}
+
+async fn mock_vulnerability_recording_llm_handler(
+    axum::extract::State(recorded): axum::extract::State<
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    >,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    let call_index = {
+        let mut requests = recorded.lock().expect("vulnerability recording mock lock");
+        requests.push(body);
+        requests.len() - 1
+    };
+    let sse = if call_index == 0 {
+        sse_tool_response(
+            "call-record-vulnerability",
+            "record_vulnerability",
+            json!({
+                "title": "命令注入导致远程代码执行",
+                "description": "目标参数直接进入系统命令执行。",
+                "severity": "critical",
+                "vulnerability_type": "command_injection",
+                "target": "https://dvwa.example.test/vulnerabilities/exec/",
+                "reproduction_steps": "提交 ip=127.0.0.1;id 并观察命令输出。",
+                "evidence": "响应中出现 uid=33(www-data) 的命令执行输出。",
+                "impact": "攻击者可在目标服务器执行任意系统命令。",
+                "recommendation": "使用参数化接口执行命令并严格校验输入。"
+            }),
+        )
+    } else {
+        sse_text_response("漏洞已写入漏洞库")
+    };
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(sse))
+        .expect("vulnerability recording SSE response")
+}
+
+#[tokio::test]
+async fn plan_execute_persists_plan_board_and_finishes_only_through_exit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("orchestration mock listener");
+    let address = listener.local_addr().expect("orchestration mock address");
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(mock_orchestration_llm_handler),
+        )
+        .with_state(recorded.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("orchestration mock server");
+    });
+
+    let app = test_app_with_channel("openai", "mock-model", &format!("http://{address}/v1")).await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, response) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(json!({
+            "message": "run a persisted plan",
+            "orchestration": "plan_execute"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["assistantMessage"]["content"],
+        "orchestrated result"
+    );
+    assert_eq!(response["stopReason"], "end_turn");
+    let conversation_id = response["conversationId"]
+        .as_str()
+        .expect("conversation id");
+
+    let (status, plan) = call(
+        &app,
+        Method::GET,
+        &format!("/api/conversations/{conversation_id}/plan-tasks"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["runId"], response["runId"]);
+    assert_eq!(plan["total"], 1);
+    assert_eq!(plan["completed"], 1);
+    assert_eq!(plan["allCompleted"], true);
+    assert_eq!(plan["tasks"][0]["subject"], "Inspect");
+    assert_eq!(plan["tasks"][0]["status"], "completed");
+    assert_eq!(plan["revision"], 1);
+
+    let recorded = recorded.lock().expect("orchestration mock lock");
+    assert_eq!(recorded.len(), 2);
+    let tool_names = recorded[0]["tools"]
+        .as_array()
+        .expect("tool catalog")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(tool_names.contains(&"write_todos"));
+    assert!(tool_names.contains(&"TaskUpdate"));
+    assert!(tool_names.contains(&"subagent"));
+    assert!(tool_names.contains(&"exit"));
+}
+
+async fn mock_orchestration_llm_handler(
+    axum::extract::State(recorded): axum::extract::State<
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    >,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    let call_index = {
+        let mut requests = recorded.lock().expect("orchestration mock lock");
+        requests.push(body);
+        requests.len() - 1
+    };
+    let sse = match call_index {
+        0 => sse_tool_response(
+            "call-write-todos",
+            "write_todos",
+            json!({
+                "todos": [{
+                    "id": "1",
+                    "subject": "Inspect",
+                    "status": "completed"
+                }]
+            }),
+        ),
+        _ => sse_tool_response(
+            "call-exit",
+            "exit",
+            json!({
+                "status": "completed",
+                "summary": "orchestrated result",
+                "planRevision": 1
+            }),
+        ),
+    };
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(sse))
+        .expect("orchestration SSE response")
+}
+
+fn sse_tool_response(id: &str, name: &str, arguments: Value) -> String {
+    let tool_chunk = json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments.to_string()
+                    }
+                }]
+            }
+        }]
+    });
+    let finish_chunk = json!({
+        "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+    });
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::to_string(&tool_chunk).expect("tool chunk"),
+        serde_json::to_string(&finish_chunk).expect("tool finish")
+    )
+}
+
+#[tokio::test]
+async fn supervisor_transfer_runs_isolated_child_and_persists_terminal_state() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("supervisor mock listener");
+    let address = listener.local_addr().expect("supervisor mock address");
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(mock_supervisor_llm_handler),
+        )
+        .with_state(recorded.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("supervisor mock server");
+    });
+
+    let app = test_app_with_channel("openai", "mock-model", &format!("http://{address}/v1")).await;
+    let agents_directory = app._temp.path().join("agents");
+    std::fs::create_dir_all(&agents_directory).expect("agents directory");
+    std::fs::write(
+        agents_directory.join("recon.md"),
+        "---\nid: recon\ndescription: Inspect the supplied target\n---\nInspect the supplied target and return verified evidence.\n",
+    )
+    .expect("recon specialist");
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, response) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(json!({
+            "message": "supervise a specialist investigation",
+            "orchestration": "supervisor"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["assistantMessage"]["content"],
+        "supervisor completed"
+    );
+    assert_eq!(response["stopReason"], "end_turn");
+    let conversation_id = response["conversationId"]
+        .as_str()
+        .expect("conversation id");
+    let run_id = response["runId"].as_str().expect("run id");
+
+    let state_path = app
+        ._temp
+        .path()
+        .join("workspace")
+        .join(".runtime")
+        .join("coordination")
+        .join(conversation_id)
+        .join("coordination-runs.json");
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(&state_path).expect("coordination state file"))
+            .expect("coordination state json");
+    let run_state = &state["runs"][run_id];
+    assert_eq!(run_state["transfers"][0]["status"], "completed");
+    assert_eq!(run_state["transfers"][0]["specialist"], "recon");
+    assert_eq!(run_state["transfers"][0]["objective"], "Inspect target");
+    assert_eq!(
+        run_state["transfers"][0]["childRunId"],
+        format!("{run_id}:sub:call-transfer")
+    );
+    assert_eq!(
+        run_state["transfers"][0]["responseExcerpt"],
+        "specialist finding"
+    );
+    assert_eq!(run_state["exit"]["status"], "completed");
+    assert_eq!(run_state["exit"]["transferCount"], 1);
+    let vulnerability_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM vulnerabilities WHERE conversation_id = ?",
+    )
+    .bind(conversation_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("subagent vulnerability count");
+    assert_eq!(
+        vulnerability_count, 1,
+        "subagent business tools must bind to the parent conversation"
+    );
+    let partial_output = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT partial_output FROM tool_executions WHERE conversation_id = ? AND tool_name = 'transfer' ORDER BY start_time DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("transfer execution row")
+    .unwrap_or_default();
+    assert!(
+        partial_output.contains("subagent"),
+        "parent tool execution must retain child progress: {partial_output}"
+    );
+
+    let recorded = recorded.lock().expect("supervisor mock lock");
+    assert_eq!(recorded.len(), 4);
+    let child_request = recorded
+        .iter()
+        .find(|request| {
+            request["tools"].as_array().is_some_and(|tools| {
+                !tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "transfer")
+            })
+        })
+        .expect("child request");
+    let child_tools = child_request["tools"]
+        .as_array()
+        .expect("child tool catalog")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(!child_tools.contains(&"transfer"));
+    assert!(!child_tools.contains(&"exit"));
+    assert!(!child_tools.contains(&"write_todos"));
+}
+
+async fn mock_supervisor_llm_handler(
+    axum::extract::State(recorded): axum::extract::State<
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    >,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    let supervisor_call = body["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "transfer")
+    });
+    let (supervisor_index, child_index) = {
+        let mut requests = recorded.lock().expect("supervisor mock lock");
+        let supervisor_index = requests
+            .iter()
+            .filter(|request| {
+                request["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == "transfer")
+                })
+            })
+            .count();
+        let child_index = requests.len() - supervisor_index;
+        requests.push(body);
+        (supervisor_index, child_index)
+    };
+    let sse = if supervisor_call {
+        match supervisor_index {
+            0 => sse_tool_response(
+                "call-transfer",
+                "transfer",
+                json!({
+                    "specialist": "recon",
+                    "objective": "Inspect target",
+                    "scope": ["target"],
+                    "expected_outputs": ["findings"]
+                }),
+            ),
+            _ => sse_tool_response(
+                "call-supervisor-exit",
+                "exit",
+                json!({
+                    "status": "completed",
+                    "summary": "supervisor completed"
+                }),
+            ),
+        }
+    } else {
+        match child_index {
+            0 => sse_tool_response(
+                "call-record-vulnerability",
+                "record_vulnerability",
+                json!({
+                    "title": "Subagent confirmed finding",
+                    "description": "A verified vulnerability was recorded by the child agent.",
+                    "severity": "high",
+                    "vulnerability_type": "command_injection",
+                    "target": "target.example",
+                    "reproduction_steps": "Run the recorded verification command.",
+                    "evidence": "Verified HTTP response from the target.",
+                    "impact": "Remote command execution.",
+                    "recommendation": "Stop passing untrusted input to the shell."
+                }),
+            ),
+            _ => sse_text_response("specialist finding"),
+        }
+    };
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(sse))
+        .expect("supervisor SSE response")
+}
+
+#[tokio::test]
+async fn database_upgrade_recreates_new_tables_and_keeps_existing_indexes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("legacy.db");
+    let legacy = Database::connect(&path).await.expect("legacy database");
+    for table in [
+        "vulnerability_assets",
+        "vulnerability_evidence_receipts",
+        "asm_templates",
+        "asm_screenshot_sync_states",
+    ] {
+        sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
+            .execute(legacy.pool())
+            .await
+            .expect("drop table");
+    }
+    drop(legacy);
+    let upgraded = Database::connect(&path).await.expect("upgraded database");
+    for table in [
+        "vulnerability_assets",
+        "vulnerability_evidence_receipts",
+        "asm_templates",
+        "asm_screenshot_sync_states",
+    ] {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(upgraded.pool())
+        .await
+        .expect("table check");
+        assert_eq!(count, 1, "missing table after upgrade: {table}");
+    }
+    let _again = Database::connect(&path)
+        .await
+        .expect("second upgrade must be idempotent");
+}
+
+#[tokio::test]
+async fn asm_task_center_agent_trigger_creates_conversation_and_continuation() {
+    use axum::Json;
+    use axum::extract::Query;
+    use axum::routing::{get, post};
+    use sqlx::Row;
+
+    let mock = Router::new()
+        .route(
+            "/api/user/login",
+            post(|| async { Json(json!({ "code": 200, "data": { "token": "mock-token" } })) }),
+        )
+        .route(
+            "/api/console/info",
+            get(|| async { Json(json!({ "code": 200, "data": { "version": "2.6.3" } })) }),
+        )
+        .route(
+            "/api/task/",
+            get(|Query(_query): Query<Vec<(String, String)>>| async {
+                Json(json!({
+                    "code": 200,
+                    "data": {
+                        "items": [{
+                            "_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                            "name": "Agent audit",
+                            "target": "example.test",
+                            "status": "running",
+                            "progress": 40
+                        }]
+                    }
+                }))
+            })
+            .post(|Json(_payload): Json<Value>| async {
+                Json(json!({
+                    "code": 200,
+                    "data": { "task_id": "aaaaaaaaaaaaaaaaaaaaaaaa" }
+                }))
+            }),
+        )
+        .fallback(|| async { Json(json!({ "code": 200, "data": { "items": [] } })) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ASM mock");
+    let address = listener.local_addr().expect("ASM mock address");
+    tokio::spawn(async move {
+        axum::serve(listener, mock).await.expect("serve ASM mock");
+    });
+
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, resource) = call(
+        &app,
+        Method::POST,
+        "/api/asm/resources",
+        Some(&token),
+        Some(json!({
+            "name": "Task center ARL",
+            "provider": "arl",
+            "base_url": format!("http://{address}"),
+            "username": "admin",
+            "auth_type": "password",
+            "credential": "paassword"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{resource}");
+    let resource_id = resource["id"].as_str().expect("resource id");
+
+    let (status, plain) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/resources/{resource_id}/tasks"),
+        Some(&token),
+        Some(json!({
+            "name": "Plain scan",
+            "target": "example.test",
+            "options": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{plain}");
+    assert_eq!(plain["agent_continuation"]["status"], "not_linked");
+    assert_eq!(plain["agent_continuation"]["behavior"], "auto");
+    assert_eq!(
+        plain["agent_continuation"]["wait_strategy"],
+        "manual_follow_up"
+    );
+    assert_eq!(plain["local_task_id"], plain["task"]["id"]);
+    assert_eq!(plain["local_task_ids"].as_array().unwrap().len(), 1);
+
+    let (status, triggered) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/resources/{resource_id}/tasks"),
+        Some(&token),
+        Some(json!({
+            "name": "Agent audit",
+            "target": "example.test",
+            "options": {},
+            "agent_trigger": {
+                "enabled": true,
+                "project_id": "",
+                "role_name": "默认",
+                "agent_mode": "single",
+                "review_mode": "approval",
+                "reviewer": "human",
+                "timeout_seconds": 120,
+                "prompt": "audit the localized results"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{triggered}");
+    assert_eq!(triggered["agent_continuation"]["status"], "waiting");
+    assert_eq!(
+        triggered["agent_continuation"]["trigger_source"],
+        "task_center"
+    );
+    assert_eq!(triggered["agent_continuation"]["behavior"], "auto");
+    assert_eq!(
+        triggered["agent_continuation"]["delivery_mode"],
+        "after_turn"
+    );
+    assert_eq!(
+        triggered["task"]["creation_source"],
+        "task_center_auto_agent"
+    );
+    let continuation_id = triggered["agent_continuation"]["id"]
+        .as_str()
+        .expect("continuation id")
+        .to_owned();
+    let conversation_id = triggered["agent_continuation"]["conversation_id"]
+        .as_str()
+        .expect("conversation id")
+        .to_owned();
+    let task_id = triggered["task"]["id"].as_str().expect("task id");
+
+    let admin_row = sqlx::query("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin row");
+    let admin_id: String = admin_row.get("id");
+    let conversation = app
+        .state
+        .db
+        .get_conversation(&conversation_id, false)
+        .await
+        .expect("conversation lookup")
+        .expect("conversation exists");
+    assert_eq!(conversation.title, "ASM 自动分析 · Agent audit");
+    assert_eq!(conversation.role_name, "默认");
+
+    let owner: String = sqlx::query_scalar("SELECT owner_user_id FROM conversations WHERE id = ?")
+        .bind(&conversation_id)
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("conversation owner");
+    assert_eq!(owner, admin_id);
+
+    let hitl_mode: String =
+        sqlx::query_scalar("SELECT mode FROM hitl_conversation_configs WHERE conversation_id = ?")
+            .bind(&conversation_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("hitl config");
+    assert_eq!(hitl_mode, "approval");
+
+    let stored = sqlx::query(
+        "SELECT trigger_source, behavior, delivery_mode, status, task_ids_json FROM asm_agent_continuations WHERE id = ?",
+    )
+    .bind(&continuation_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("continuation row");
+    assert_eq!(stored.get::<String, _>("trigger_source"), "task_center");
+    assert_eq!(stored.get::<String, _>("behavior"), "auto");
+    assert_eq!(stored.get::<String, _>("delivery_mode"), "after_turn");
+    assert_eq!(stored.get::<String, _>("status"), "waiting");
+    let task_ids: Vec<String> =
+        serde_json::from_str(&stored.get::<String, _>("task_ids_json")).expect("task ids");
+    assert_eq!(task_ids, vec![task_id.to_owned()]);
+
+    let (status, history) = call(
+        &app,
+        Method::GET,
+        "/api/asm/agent-continuations?status=waiting",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["page"], 1);
+    assert_eq!(history["page_size"], 50);
+    assert_eq!(history["status_counts"]["waiting"], 1);
+    let item = &history["items"][0];
+    assert_eq!(item["id"], continuation_id);
+    assert_eq!(item["conversation_title"], "ASM 自动分析 · Agent audit");
+    assert_eq!(item["trigger_source"], "task_center");
+    assert_eq!(item["interaction_mode"], "system_push");
+    assert_eq!(item["phase"], "scanning");
+    assert_eq!(item["tasks"][0]["id"], task_id);
+    assert_eq!(item["tasks"][0]["status"], "submitted");
+
+    let (status, profile) = call(
+        &app,
+        Method::GET,
+        &format!("/api/asm/resources/{resource_id}/task-profile"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(profile["template_presets"].as_array().unwrap().len(), 4);
+    assert!(
+        profile["dynamic_option_kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|kind| kind == "template_presets")
+    );
+    assert_eq!(profile["task_option_query_modes"], json!(["single", "all"]));
+
+    let (status, presets) = call(
+        &app,
+        Method::GET,
+        &format!("/api/asm/resources/{resource_id}/task-options?kind=template_presets"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{presets}");
+    assert_eq!(presets["kind"], "template_presets");
+    assert_eq!(presets["options"]["total"], 4);
+    assert_eq!(presets["options"]["items"][0]["id"], "quick_discovery");
+    assert!(
+        presets["options"]["items"][0]
+            .get("provider_config")
+            .is_some()
+    );
+
+    let (status, all) = call(
+        &app,
+        Method::GET,
+        &format!("/api/asm/resources/{resource_id}/task-options?kind=all"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["kind"], "all");
+    assert_eq!(all["options"]["template_presets"]["total"], 4);
+    assert!(
+        all["skipped_kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "policy_detail")
+    );
+}
+
+#[tokio::test]
+async fn asm_continuation_worker_resumes_and_protects_terminal_states() {
+    use axum::Json;
+    use axum::extract::Query;
+    use axum::routing::{get, post};
+    use sqlx::Row;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_counter = llm_calls.clone();
+    let llm = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let counter = llm_counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse_text_response("continuation handled")))
+                    .expect("LLM SSE")
+            }
+        }),
+    );
+    let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind LLM mock");
+    let llm_address = llm_listener.local_addr().expect("LLM mock address");
+    tokio::spawn(async move {
+        axum::serve(llm_listener, llm)
+            .await
+            .expect("serve LLM mock");
+    });
+
+    let asm = Router::new()
+        .route(
+            "/api/user/login",
+            post(|| async { Json(json!({ "code": 200, "data": { "token": "mock-token" } })) }),
+        )
+        .route(
+            "/api/console/info",
+            get(|| async { Json(json!({ "code": 200, "data": { "version": "2.6.3" } })) }),
+        )
+        .route(
+            "/api/task/",
+            get(|Query(_query): Query<Vec<(String, String)>>| async {
+                Json(json!({
+                    "code": 200,
+                    "data": {
+                        "items": [{
+                            "_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                            "name": "Continuation scan",
+                            "target": "example.test",
+                            "status": "done",
+                            "progress": 100
+                        }]
+                    }
+                }))
+            })
+            .post(|Json(_payload): Json<Value>| async {
+                Json(json!({
+                    "code": 200,
+                    "data": { "task_id": "aaaaaaaaaaaaaaaaaaaaaaaa" }
+                }))
+            }),
+        )
+        .fallback(|| async { Json(json!({ "code": 200, "data": { "items": [] } })) });
+    let asm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ASM mock");
+    let asm_address = asm_listener.local_addr().expect("ASM mock address");
+    tokio::spawn(async move {
+        axum::serve(asm_listener, asm)
+            .await
+            .expect("serve ASM mock");
+    });
+
+    let app =
+        test_app_with_channel("openai", "mock-model", &format!("http://{llm_address}/v1")).await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, resource) = call(
+        &app,
+        Method::POST,
+        "/api/asm/resources",
+        Some(&token),
+        Some(json!({
+            "name": "Continuation ARL",
+            "provider": "arl",
+            "base_url": format!("http://{asm_address}"),
+            "username": "admin",
+            "auth_type": "password",
+            "credential": "password",
+            "agent_continuation": {
+                "behavior": "auto",
+                "delivery_mode": "after_turn"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{resource}");
+    let resource_id = resource["id"].as_str().expect("resource id");
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        &format!("/api/asm/resources/{resource_id}/tasks"),
+        Some(&token),
+        Some(json!({
+            "name": "Continuation scan",
+            "target": "example.test",
+            "options": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let task_id = created["task"]["id"].as_str().expect("task id").to_owned();
+    let admin_id: String = sqlx::query_scalar("SELECT id FROM rbac_users WHERE username = 'admin'")
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("admin id");
+    let conversation = app
+        .state
+        .db
+        .create_conversation(&admin_id, "Continuation source", "")
+        .await
+        .expect("conversation");
+
+    let timestamp = csai_server::db::sqlite_time_now();
+    sqlx::query(
+        r#"
+        INSERT INTO asm_agent_continuations
+            (id, task_ids_json, conversation_id, owner_user_id, trigger_source, behavior,
+             delivery_mode, running_prompt, idle_prompt, status, consumed_task_ids_json,
+             created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'agent_mcp', 'auto', 'after_turn',
+                'scan finished while running', 'scan finished while idle', 'waiting', '[]', ?, ?)
+        "#,
+    )
+    .bind("asmcont_auto_resume")
+    .bind(json!([task_id]).to_string())
+    .bind(&conversation.id)
+    .bind(&admin_id)
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert continuation");
+
+    csai_server::asm::reconcile_asm_once(&app.state).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut status_value = String::new();
+    while Instant::now() < deadline {
+        status_value =
+            sqlx::query_scalar("SELECT status FROM asm_agent_continuations WHERE id = ?")
+                .bind("asmcont_auto_resume")
+                .fetch_one(app.state.db.pool())
+                .await
+                .expect("continuation status");
+        if status_value == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status_value, "completed", "continuation should auto-resume");
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+    let messages = app
+        .state
+        .db
+        .get_messages(&conversation.id)
+        .await
+        .expect("messages");
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == "user" && message.content.contains("scan finished"))
+    );
+    assert!(
+        messages.iter().any(|message| message.role == "assistant"
+            && message.content.contains("continuation handled"))
+    );
+    let sync_state: String =
+        sqlx::query_scalar("SELECT status FROM asm_screenshot_sync_states WHERE task_id = ?")
+            .bind(&task_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("screenshot sync state");
+    assert_eq!(sync_state, "completed");
+
+    let notify_conversation = app
+        .state
+        .db
+        .create_conversation(&admin_id, "Notify only", "")
+        .await
+        .expect("notify conversation");
+    sqlx::query(
+        r#"
+        INSERT INTO asm_agent_continuations
+            (id, task_ids_json, conversation_id, owner_user_id, trigger_source, behavior,
+             delivery_mode, running_prompt, idle_prompt, status, consumed_task_ids_json,
+             created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'agent_mcp', 'notify_only', 'after_turn', 'p', 'p', 'waiting', '[]', ?, ?)
+        "#,
+    )
+    .bind("asmcont_notify_only")
+    .bind(json!([task_id]).to_string())
+    .bind(&notify_conversation.id)
+    .bind(&admin_id)
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert notify continuation");
+    csai_server::asm::reconcile_asm_once(&app.state).await;
+    let notify_status: String =
+        sqlx::query_scalar("SELECT status FROM asm_agent_continuations WHERE id = ?")
+            .bind("asmcont_notify_only")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("notify status");
+    assert_eq!(notify_status, "completed");
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+
+    let second_task_id = "asmtask_second_manual".to_owned();
+    sqlx::query(
+        r#"
+        INSERT INTO asm_tasks
+            (id, resource_id, resource_name, provider, project_id, owner_user_id,
+             auto_ingest, remote_task_id, name, target, options_json, status,
+             created_at, updated_at)
+        VALUES (?, ?, 'Continuation ARL', 'arl', '', ?, 0, 'bbbbbbbbbbbbbbbbbbbbbbbb',
+                'Second scan', 'example.test', '{}', 'completed', ?, ?)
+        "#,
+    )
+    .bind(&second_task_id)
+    .bind(resource_id)
+    .bind(&admin_id)
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert second task");
+    sqlx::query(
+        r#"
+        INSERT INTO asm_agent_continuations
+            (id, task_ids_json, conversation_id, owner_user_id, trigger_source, behavior,
+             delivery_mode, running_prompt, idle_prompt, status, consumed_task_ids_json,
+             created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'agent_mcp', 'auto', 'after_turn', 'p', 'p', 'waiting', '[]', ?, ?)
+        "#,
+    )
+    .bind("asmcont_consumption")
+    .bind(json!([task_id, second_task_id]).to_string())
+    .bind(&conversation.id)
+    .bind(&admin_id)
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert consumption continuation");
+    let partial = csai_server::asm::consume_continuation_task(
+        &app.state,
+        &conversation.id,
+        &task_id,
+        "asm_list_assets",
+    )
+    .await
+    .expect("partial consume");
+    assert!(partial.consumed);
+    assert!(partial.suppressed_continuation_ids.is_empty());
+    let partial_row = sqlx::query(
+        "SELECT status, consumed_task_ids_json FROM asm_agent_continuations WHERE id = ?",
+    )
+    .bind("asmcont_consumption")
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("partial row");
+    assert_eq!(partial_row.get::<String, _>("status"), "waiting");
+    let consumed: Vec<String> =
+        serde_json::from_str(&partial_row.get::<String, _>("consumed_task_ids_json"))
+            .expect("consumed ids");
+    assert_eq!(consumed, vec![task_id.clone()]);
+    let final_consume = csai_server::asm::consume_continuation_task(
+        &app.state,
+        &conversation.id,
+        &second_task_id,
+        "asm_list_assets",
+    )
+    .await
+    .expect("final consume");
+    assert!(final_consume.consumed);
+    assert_eq!(
+        final_consume.suppressed_continuation_ids,
+        vec!["asmcont_consumption".to_owned()]
+    );
+    let consumed_status: String =
+        sqlx::query_scalar("SELECT status FROM asm_agent_continuations WHERE id = ?")
+            .bind("asmcont_consumption")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("consumed status");
+    assert_eq!(consumed_status, "agent_consumed");
+
+    sqlx::query(
+        r#"
+        INSERT INTO asm_agent_continuations
+            (id, task_ids_json, conversation_id, owner_user_id, trigger_source, behavior,
+             delivery_mode, running_prompt, idle_prompt, status, consumed_task_ids_json,
+             created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'agent_mcp', 'auto', 'after_turn', 'p', 'p', 'waiting', '[]', ?, ?)
+        "#,
+    )
+    .bind("asmcont_user_stopped")
+    .bind(json!([task_id]).to_string())
+    .bind(&notify_conversation.id)
+    .bind(&admin_id)
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert stopped continuation");
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/agent-loop/cancel",
+        Some(&token),
+        Some(json!({ "conversationId": notify_conversation.id })),
+    )
+    .await;
+    let stopped_status: String =
+        sqlx::query_scalar("SELECT status FROM asm_agent_continuations WHERE id = ?")
+            .bind("asmcont_user_stopped")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("stopped status");
+    assert_eq!(stopped_status, "user_stopped");
+    csai_server::asm::reconcile_asm_once(&app.state).await;
+    let still_stopped: String =
+        sqlx::query_scalar("SELECT status FROM asm_agent_continuations WHERE id = ?")
+            .bind("asmcont_user_stopped")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("stopped status after reconcile");
+    assert_eq!(still_stopped, "user_stopped");
+}
+
+#[tokio::test]
+async fn deep_assessment_control_state_machine_and_intent_views() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/deep-assessments",
+        Some(&token),
+        Some(json!({
+            "name": "Control machine",
+            "objective": "Validate the deep assessment state machine",
+            "scope": "https://state.example.test",
+            "criteria": "Step A done\nStep B done",
+            "steps": [
+                {"id": "step-a", "title": "A", "instruction": "do a", "depends_on": [], "status": "pending", "priority": 50},
+                {"id": "step-b", "title": "B", "instruction": "do b", "depends_on": ["step-a"], "status": "pending", "priority": 10},
+                {"id": "step-c", "title": "C", "instruction": "do c", "depends_on": ["step-b"], "status": "failed", "priority": 100},
+                {"id": "step-d", "title": "D", "instruction": "do d", "depends_on": ["step-missing"], "status": "pending", "priority": 60},
+                {"id": "step-r", "title": "R", "instruction": "do r", "depends_on": [], "status": "failed", "priority": 70},
+                {"id": "step-u", "title": "U", "instruction": "do u", "depends_on": [], "status": "uncertain", "priority": 80}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["task"]["id"]
+        .as_str()
+        .expect("assessment id")
+        .to_owned();
+    let mut revision = created["task"]["revision"].as_i64().unwrap_or_default();
+
+    let (status, intents) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/intents?status=pending"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{intents}");
+    assert_eq!(intents["total"], 3);
+    assert_eq!(intents["has_more"], false);
+    let pending = intents["intents"].as_array().expect("intents array");
+    assert_eq!(pending[0]["id"], "step-b");
+    assert_eq!(pending[1]["id"], "step-a");
+    assert_eq!(pending[0]["ready"], false);
+    assert_eq!(pending[1]["ready"], true);
+    assert_eq!(pending[0]["unmet_depends_on"][0]["id"], "step-a");
+    assert_eq!(intents["counts"]["pending"], 3);
+    assert_eq!(intents["stall"]["ready_count"], 1);
+    assert_eq!(intents["stall"]["deadlocked_pending"][0]["id"], "step-d");
+
+    let (status, page) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}?step_limit=2&step_order=queue&step_status=pending"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["step_total"], 3);
+    assert_eq!(page["step_has_more"], true);
+    assert_eq!(page["step_next_offset"], 2);
+    assert_eq!(page["task"]["steps"].as_array().expect("steps").len(), 2);
+    assert_eq!(page["task"]["steps"][0]["id"], "step-b");
+    assert_eq!(page["review_count"], 1);
+
+    let (status, prioritized) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/intent-priority"),
+        Some(&token),
+        Some(json!({"revision": revision, "step_id": "step-a", "priority": 5})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{prioritized}");
+    revision = prioritized["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(prioritized["step"]["priority"], 5);
+
+    let (status, paused) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/intent-pause"),
+        Some(&token),
+        Some(json!({"revision": revision, "step_id": "step-a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    revision = paused["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(paused["step"]["status"], "paused");
+    assert_eq!(paused["step"]["user_paused"], true);
+    assert_eq!(paused["stall"]["ready_count"], 0);
+
+    let (status, resumed) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/intent-resume"),
+        Some(&token),
+        Some(json!({"revision": revision, "step_id": "step-a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    revision = resumed["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(resumed["step"]["status"], "pending");
+    assert_eq!(resumed["step"]["user_paused"], false);
+
+    let (status, unblocked) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/intent-unblock"),
+        Some(&token),
+        Some(json!({"revision": revision, "step_id": "step-d"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unblocked}");
+    revision = unblocked["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(
+        unblocked["step"]["depends_on"]
+            .as_array()
+            .expect("deps")
+            .len(),
+        0
+    );
+
+    let (status, conflict) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/intent-unblock"),
+        Some(&token),
+        Some(json!({"revision": revision, "step_id": "step-b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(
+        conflict["error"],
+        "此意图没有受阻、失败或已撤下的直接前置依赖"
+    );
+
+    let (status, retired) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/intent-retire"),
+        Some(&token),
+        Some(json!({"revision": revision, "step_id": "step-c"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retired}");
+    revision = retired["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(retired["step"]["status"], "retired");
+
+    let (status, resolved) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/resolve-deadlock"),
+        Some(&token),
+        Some(json!({"revision": revision, "auto_start": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    revision = resolved["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(resolved["task"]["status"], "draft");
+    assert!(!resolved["retired"].as_array().expect("retired").is_empty());
+
+    let (status, retried) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/retry"),
+        Some(&token),
+        Some(json!({"revision": revision, "step_id": "step-r"})),
+    )
+    .await;
+    assert!(
+        status == StatusCode::CONFLICT || status == StatusCode::OK,
+        "{retried}"
+    );
+    if status == StatusCode::OK {
+        revision = retried["task"]["revision"].as_i64().unwrap_or_default();
+    }
+
+    let (status, reconciled) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/reconcile"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "step_id": "step-u",
+            "reconciled": true,
+            "cleanup_confirmed": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reconciled}");
+    revision = reconciled["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(reconciled["step"]["status"], "pending");
+    assert_eq!(reconciled["task"]["status"], "paused");
+
+    let (status, step_view) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/steps/step-a"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{step_view}");
+    assert_eq!(step_view["revision"], revision);
+    assert_eq!(step_view["task_status"], "paused");
+
+    let (status, guidance_error) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/guidance"),
+        Some(&token),
+        Some(json!({"revision": revision, "message": ""})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{guidance_error}");
+
+    let (status, guidance) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/guidance"),
+        Some(&token),
+        Some(json!({"revision": revision, "message": "Focus on auth boundaries"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{guidance}");
+    revision = guidance["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(
+        guidance["task"]["guidance"]
+            .as_array()
+            .expect("guidance")
+            .len(),
+        1
+    );
+
+    let (status, archived) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/archive"),
+        Some(&token),
+        Some(json!({"revision": revision})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    revision = archived["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(archived["task"]["archived"], true);
+    let (status, dened) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/guidance"),
+        Some(&token),
+        Some(json!({"revision": revision, "message": "blocked"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dened}");
+
+    let (status, restored) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/restore"),
+        Some(&token),
+        Some(json!({"revision": revision})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    revision = restored["task"]["revision"].as_i64().unwrap_or_default();
+    assert_eq!(restored["task"]["archived"], false);
+
+    let (status, reordered) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/runtime-config"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "concurrency": 100,
+            "language": "en-US",
+            "fallback_models": ["model-a", "model-a", " ", "model-b"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reordered}");
+    assert_eq!(reordered["task"]["concurrency"], 16);
+    assert_eq!(reordered["task"]["language"], "en-US");
+    assert_eq!(
+        reordered["task"]["fallback_models"]
+            .as_array()
+            .expect("models")
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn deep_assessment_control_guards_reconciliation_reopen_and_event_noise() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/deep-assessments",
+        Some(&token),
+        Some(json!({
+            "name": "Control guards",
+            "objective": "Verify control guards",
+            "criteria": "Verify control guards",
+            "steps": [
+                {
+                    "id": "done",
+                    "title": "Done",
+                    "instruction": "Completed work",
+                    "depends_on": [],
+                    "status": "completed",
+                    "attempts": 1,
+                    "priority": 10
+                },
+                {
+                    "id": "review",
+                    "title": "Review",
+                    "instruction": "Uncertain work",
+                    "depends_on": [],
+                    "status": "uncertain",
+                    "attempts": 1,
+                    "priority": 20
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["task"]["id"]
+        .as_str()
+        .expect("assessment id")
+        .to_owned();
+    let mut revision = created["task"]["revision"].as_i64().unwrap_or_default();
+
+    let (status, reconciled) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/retry"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "step_id": "review",
+            "reconciled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reconciled}");
+    assert_eq!(reconciled["action"], "reconcile");
+    assert_eq!(reconciled["step"]["status"], "pending");
+    assert_eq!(reconciled["task"]["status"], "paused");
+    revision = reconciled["task"]["revision"]
+        .as_i64()
+        .unwrap_or_default();
+
+    let (status, events) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/events?latest=true"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    let kinds = events["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect::<Vec<_>>();
+    assert!(!kinds.contains(&"control"), "{events}");
+    assert!(kinds.contains(&"reconciled"), "{events}");
+
+    let (status, duplicate_id) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/reopen"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "auto_start": false,
+            "new_step": {
+                "id": "done",
+                "title": "Duplicate",
+                "instruction": "A different direction"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate_id}");
+
+    let (status, missing_dependency) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/reopen"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "auto_start": false,
+            "new_step": {
+                "id": "new-step",
+                "title": "Invalid dependency",
+                "instruction": "A different direction",
+                "depends_on": ["missing"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{missing_dependency}"
+    );
+
+    let (status, duplicate_direction) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/reopen"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "auto_start": false,
+            "new_step": {
+                "id": "new-step",
+                "title": "Duplicate direction",
+                "instruction": "  uncertain   work  "
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate_direction}");
+
+    let (status, finished) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/intent-unblock"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "step_id": "done"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{finished}");
+
+    let (status, reopened) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/reopen"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "auto_start": false,
+            "new_step": {
+                "id": "new-step",
+                "title": "New direction",
+                "instruction": "Validate a separate branch",
+                "depends_on": ["done"],
+                "status": "completed",
+                "attempts": 9,
+                "summary": "stale"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    revision = reopened["task"]["revision"]
+        .as_i64()
+        .unwrap_or_default();
+    let new_step = reopened["task"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["id"] == "new-step")
+        .expect("new step");
+    assert_eq!(new_step["status"], "pending");
+    assert_eq!(new_step["attempts"], 0);
+    assert_eq!(new_step["summary"], "");
+    assert_eq!(new_step["user_paused"], false);
+
+    sqlx::query(
+        "UPDATE deep_assessments SET status = 'running', payload = json_set(payload, '$.executor_id', 'other-executor') WHERE id = ?",
+    )
+    .bind(&id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("mark assessment automatic under another executor");
+    let (status, forbidden) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{id}/control/guidance"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "message": "must not steer another executor"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{forbidden}");
+}
+
+async fn create_c2_listener_for_test(
+    app: &TestApp,
+    token: &str,
+    listener_type: &str,
+) -> (String, String) {
+    let port = reserve_port().await;
+    let (status, listener) = call(
+        app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(token),
+        Some(json!({
+            "name": format!("test-{listener_type}"),
+            "type": listener_type,
+            "bind_host": "127.0.0.1",
+            "bind_port": port
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    (
+        listener["listener"]["id"]
+            .as_str()
+            .expect("listener id")
+            .to_owned(),
+        listener["implant_token"]
+            .as_str()
+            .expect("implant token")
+            .to_owned(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_c2_session_for_test(
+    app: &TestApp,
+    listener_id: &str,
+    session_id: &str,
+    implant_uuid: &str,
+    status: &str,
+    sleep_seconds: i64,
+    jitter_percent: i64,
+    last_check_in: &str,
+) {
+    sqlx::query(
+        "INSERT INTO c2_sessions (id, listener_id, implant_uuid, hostname, username, os, arch, pid, is_admin, internal_ip, sleep_seconds, jitter_percent, status, first_seen_at, last_check_in, metadata_json, note) VALUES (?, ?, ?, 'host', 'user', 'linux', 'x86_64', 1, 0, '10.0.0.1', ?, ?, ?, ?, ?, '{}', '')",
+    )
+    .bind(session_id)
+    .bind(listener_id)
+    .bind(implant_uuid)
+    .bind(sleep_seconds)
+    .bind(jitter_percent)
+    .bind(status)
+    .bind(last_check_in)
+    .bind(last_check_in)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert c2 session");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_c2_task_for_test(
+    app: &TestApp,
+    task_id: &str,
+    session_id: &str,
+    task_type: &str,
+    payload: Value,
+    status: &str,
+    approval_status: Option<&str>,
+    sent_at: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO c2_tasks (id, session_id, task_type, payload_json, status, source, approval_status, created_at, sent_at) VALUES (?, ?, ?, ?, ?, 'test', ?, ?, ?)",
+    )
+    .bind(task_id)
+    .bind(session_id)
+    .bind(task_type)
+    .bind(payload.to_string())
+    .bind(status)
+    .bind(approval_status)
+    .bind(sent_at.unwrap_or("2020-01-01T00:00:00Z"))
+    .bind(sent_at)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert c2 task");
+}
+
+async fn c2_task_status(app: &TestApp, task_id: &str) -> (String, Option<String>) {
+    sqlx::query_as::<_, (String, Option<String>)>("SELECT status, error FROM c2_tasks WHERE id = ?")
+        .bind(task_id)
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("task status")
+}
+
+#[tokio::test]
+async fn c2_watchdog_marks_stale_sessions_and_only_expired_offline_tasks() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (listener_id, _) = create_c2_listener_for_test(&app, &token, "http_beacon").await;
+    let stale = "2020-01-01T00:00:00Z";
+    let fresh = csai_server::db::sqlite_time_now();
+    insert_c2_session_for_test(
+        &app,
+        &listener_id,
+        "s-stale",
+        "uuid-stale",
+        "active",
+        5,
+        0,
+        stale,
+    )
+    .await;
+    insert_c2_session_for_test(
+        &app,
+        &listener_id,
+        "s-live",
+        "uuid-live",
+        "active",
+        60,
+        0,
+        &fresh,
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-offline-expired",
+        "s-stale",
+        "exec",
+        json!({"command": "id", "timeout_seconds": 60}),
+        "sent",
+        Some("approved"),
+        Some(stale),
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-offline-long",
+        "s-stale",
+        "exec",
+        json!({"command": "id", "timeout_seconds": 999999999}),
+        "sent",
+        Some("approved"),
+        Some(stale),
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-offline-download",
+        "s-stale",
+        "download",
+        json!({}),
+        "sent",
+        Some("approved"),
+        Some(stale),
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-offline-queued",
+        "s-stale",
+        "exec",
+        json!({"command": "id", "timeout_seconds": 60}),
+        "queued",
+        Some("approved"),
+        None,
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-offline-success",
+        "s-stale",
+        "exec",
+        json!({"command": "id", "timeout_seconds": 60}),
+        "success",
+        Some("approved"),
+        Some(stale),
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-live-expired",
+        "s-live",
+        "exec",
+        json!({"command": "id", "timeout_seconds": 60}),
+        "sent",
+        Some("approved"),
+        Some(stale),
+    )
+    .await;
+
+    csai_server::c2::c2_watchdog_tick(&app.state).await;
+
+    let stale_status: String =
+        sqlx::query_scalar("SELECT status FROM c2_sessions WHERE id = 's-stale'")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("stale session");
+    assert_eq!(stale_status, "dead");
+    let live_status: String =
+        sqlx::query_scalar("SELECT status FROM c2_sessions WHERE id = 's-live'")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("live session");
+    assert_eq!(live_status, "active");
+
+    let (status, error) = c2_task_status(&app, "t-offline-expired").await;
+    assert_eq!(status, "failed");
+    assert!(error.unwrap_or_default().contains("会话已离线"));
+    assert_eq!(c2_task_status(&app, "t-offline-long").await.0, "sent");
+    assert_eq!(c2_task_status(&app, "t-offline-download").await.0, "sent");
+    assert_eq!(c2_task_status(&app, "t-offline-queued").await.0, "queued");
+    assert_eq!(c2_task_status(&app, "t-offline-success").await.0, "success");
+    assert_eq!(c2_task_status(&app, "t-live-expired").await.0, "sent");
+}
+
+#[tokio::test]
+async fn c2_tcp_reverse_dispatches_serially_and_respects_approval() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (listener_id, _) = create_c2_listener_for_test(&app, &token, "tcp_reverse").await;
+    let now = csai_server::db::sqlite_time_now();
+    insert_c2_session_for_test(
+        &app,
+        &listener_id,
+        "s-tcp",
+        "uuid-tcp",
+        "active",
+        5,
+        0,
+        &now,
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-tcp-1",
+        "s-tcp",
+        "shell",
+        json!({"command": "id"}),
+        "queued",
+        Some("approved"),
+        None,
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-tcp-2",
+        "s-tcp",
+        "shell",
+        json!({"command": "whoami"}),
+        "queued",
+        Some("approved"),
+        None,
+    )
+    .await;
+    insert_c2_task_for_test(
+        &app,
+        "t-tcp-pending",
+        "s-tcp",
+        "shell",
+        json!({"command": "hostname"}),
+        "queued",
+        Some("pending"),
+        None,
+    )
+    .await;
+
+    let first = csai_server::c2::pop_tasks_for_beacon(&app.state, "s-tcp", 10)
+        .await
+        .expect("first pop");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["id"], "t-tcp-1");
+    let serial_blocked = csai_server::c2::pop_tasks_for_beacon(&app.state, "s-tcp", 10)
+        .await
+        .expect("serial pop");
+    assert!(serial_blocked.is_empty(), "{serial_blocked:?}");
+
+    sqlx::query("UPDATE c2_tasks SET status = 'success' WHERE id = 't-tcp-1'")
+        .execute(app.state.db.pool())
+        .await
+        .expect("complete first task");
+    let second = csai_server::c2::pop_tasks_for_beacon(&app.state, "s-tcp", 10)
+        .await
+        .expect("second pop");
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["id"], "t-tcp-2");
+    assert_eq!(c2_task_status(&app, "t-tcp-pending").await.0, "queued");
+}
+
+#[tokio::test]
+async fn c2_enqueue_enforces_concurrency_deny_regex_and_inactive_session() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (listener_id, _) = create_c2_listener_for_test(&app, &token, "http_beacon").await;
+    let now = csai_server::db::sqlite_time_now();
+    sqlx::query("UPDATE c2_listeners SET config_json = ? WHERE id = ?")
+        .bind(
+            json!({
+                "max_concurrent_tasks": 2,
+                "command_deny_regex": ["rm\\s+-rf"]
+            })
+            .to_string(),
+        )
+        .bind(&listener_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("listener config");
+    insert_c2_session_for_test(
+        &app,
+        &listener_id,
+        "s-limit",
+        "uuid-limit",
+        "active",
+        5,
+        0,
+        &now,
+    )
+    .await;
+    insert_c2_session_for_test(
+        &app,
+        &listener_id,
+        "s-dead",
+        "uuid-dead",
+        "dead",
+        5,
+        0,
+        &now,
+    )
+    .await;
+
+    let (status, denied) = call(
+        &app,
+        Method::POST,
+        "/api/c2/sessions/s-limit/tasks",
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "rm -rf /tmp/x"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"], "command_denied");
+
+    for command in ["echo one", "echo two"] {
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/c2/sessions/s-limit/tasks",
+            Some(&token),
+            Some(json!({"task_type": "shell", "payload": {"command": command}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+    }
+    let (status, limited) = call(
+        &app,
+        Method::POST,
+        "/api/c2/sessions/s-limit/tasks",
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "echo three"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{limited}");
+    assert_eq!(limited["error"], "concurrent_limit");
+
+    let (status, inactive) = call(
+        &app,
+        Method::POST,
+        "/api/c2/sessions/s-dead/tasks",
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "echo x"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{inactive}");
+    assert_eq!(inactive["error"], "session_inactive");
+}
+
+#[tokio::test]
+async fn c2_heartbeat_keeps_operator_sleep_and_terminal_task_results() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let port = reserve_port().await;
+    let (status, listener) = call(
+        &app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(&token),
+        Some(json!({
+            "name": "http-sleep",
+            "type": "http_beacon",
+            "bind_host": "127.0.0.1",
+            "bind_port": port
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    let listener_id = listener["listener"]["id"].as_str().expect("listener id");
+    let implant_token = listener["implant_token"].as_str().expect("implant token");
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+
+    let client = reqwest::Client::new();
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let session_token_value = ["c2", "test", "sleep", "session", "0000000001"].join("-");
+    let session_token = session_token_value.as_str();
+    let checkin = client
+        .post(format!("{endpoint}/check_in"))
+        .bearer_auth(implant_token)
+        .header("x-session-token", session_token)
+        .json(&json!({"implant_uuid": "implant-sleep", "sleep_seconds": 5, "jitter_percent": 0}))
+        .send()
+        .await
+        .expect("check-in");
+    assert_eq!(checkin.status(), reqwest::StatusCode::OK);
+    let checkin = checkin.json::<Value>().await.expect("check-in JSON");
+    let session_id = checkin["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    assert_eq!(checkin["sleep_seconds"], 5);
+
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/c2/sessions/{session_id}/sleep"),
+        Some(&token),
+        Some(json!({"sleep_seconds": 37, "jitter_percent": 12})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let poll = client
+        .post(format!("{endpoint}/check_in"))
+        .bearer_auth(implant_token)
+        .header("x-session-token", session_token)
+        .json(&json!({
+            "implant_uuid": "implant-sleep",
+            "sleep_seconds": 3,
+            "jitter_percent": 1
+        }))
+        .send()
+        .await
+        .expect("poll");
+    assert_eq!(poll.status(), reqwest::StatusCode::OK);
+    let poll = poll.json::<Value>().await.expect("poll JSON");
+    assert_eq!(poll["sleep_seconds"], 37);
+    assert_eq!(poll["jitter_percent"], 12);
+
+    let (status, task) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/sessions/{session_id}/tasks"),
+        Some(&token),
+        Some(json!({"task_type": "shell", "payload": {"command": "id"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    let task_id = task["task"]["id"].as_str().expect("task id").to_owned();
+    let poll = client
+        .post(format!("{endpoint}/check_in"))
+        .bearer_auth(implant_token)
+        .header("x-session-token", session_token)
+        .json(&json!({"implant_uuid": "implant-sleep"}))
+        .send()
+        .await
+        .expect("task poll");
+    assert_eq!(poll.status(), reqwest::StatusCode::OK);
+    let poll = poll.json::<Value>().await.expect("task poll JSON");
+    assert_eq!(poll["task"]["id"], task_id);
+
+    let first_result = client
+        .post(format!("{endpoint}/result"))
+        .header("x-implant-token", implant_token)
+        .header("x-session-token", session_token)
+        .json(&json!({
+            "task_id": task_id,
+            "status": "success",
+            "result": {"stdout": "first"}
+        }))
+        .send()
+        .await
+        .expect("first result");
+    assert_eq!(first_result.status(), reqwest::StatusCode::OK);
+    let late_result = client
+        .post(format!("{endpoint}/result"))
+        .header("x-implant-token", implant_token)
+        .header("x-session-token", session_token)
+        .json(&json!({
+            "task_id": task_id,
+            "status": "failed",
+            "result": {"stdout": "late"}
+        }))
+        .send()
+        .await
+        .expect("late result");
+    assert_eq!(late_result.status(), reqwest::StatusCode::OK);
+    let late_json = late_result.json::<Value>().await.expect("late JSON");
+    assert_eq!(late_json["ignored"], true);
+    assert_eq!(late_json["status"], "success");
+    let (status, result) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT status, result_text FROM c2_tasks WHERE id = ?",
+    )
+    .bind(&task_id)
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("task row");
+    assert_eq!(status, "success");
+    assert!(result.unwrap_or_default().contains("first"));
+
+    let second_port = reserve_port().await;
+    let (status, second_listener) = call(
+        &app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(&token),
+        Some(json!({
+            "name": "http-sleep-2",
+            "type": "http_beacon",
+            "bind_host": "127.0.0.1",
+            "bind_port": second_port
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_listener}");
+    let second_id = second_listener["listener"]["id"]
+        .as_str()
+        .expect("second listener id");
+    let second_implant_token = second_listener["implant_token"]
+        .as_str()
+        .expect("second implant token");
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{second_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let conflict = client
+        .post(format!("http://127.0.0.1:{second_port}/check_in"))
+        .bearer_auth(second_implant_token)
+        .header("x-session-token", "c2-test-conflict-session-00000001")
+        .json(&json!({"implant_uuid": "implant-sleep"}))
+        .send()
+        .await
+        .expect("conflict check-in");
+    assert!(
+        matches!(
+            conflict.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::CONFLICT
+        ),
+        "cross-listener implant identity must be rejected"
+    );
+
+    let (status, stopped) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{listener_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    let (status, stopped) = call(
+        &app,
+        Method::POST,
+        &format!("/api/c2/listeners/{second_id}/stop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+}
+
+#[tokio::test]
+async fn deep_assessment_graph_receipts_and_evidence_path_match_workbench_contract() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/deep-assessments",
+        Some(&token),
+        Some(json!({
+            "name": "Graph contract",
+            "objective": "Validate graph and evidence path contracts",
+            "scope": "https://api.example.test",
+            "criteria": "Criterion A\nCriterion B",
+            "steps": [
+                {"id": "step-a", "title": "Step A", "instruction": "do a", "depends_on": [], "status": "completed", "priority": 50, "asset_ids": ["asset-1"]},
+                {"id": "step-b", "title": "Step B", "instruction": "do b", "depends_on": ["step-a"], "status": "pending", "priority": 10}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["task"]["id"]
+        .as_str()
+        .expect("assessment id")
+        .to_owned();
+    let pool = app.state.db.pool();
+    sqlx::query(
+        "INSERT INTO assets (id, dedup_key, host, title, first_seen_at, last_seen_at, created_at, updated_at) VALUES ('asset-1', 'asset-1', 'api.example.test', 'API Host', datetime('now'), datetime('now'), datetime('now'), datetime('now'))",
+    )
+    .execute(pool)
+    .await
+    .expect("insert asset");
+    sqlx::query(
+        "INSERT INTO deep_assessment_calls (id, task_id, step_id, tool, arguments, status, execution_id, result, updated_at) VALUES ('call-1', ?, 'step-a', 'curl', '{}', 'completed', 'exec-1', '200 OK', datetime('now'))",
+    )
+    .bind(&id)
+    .execute(pool)
+    .await
+    .expect("insert call");
+    let long_body = "x".repeat(9000);
+    sqlx::query(
+        "INSERT INTO deep_assessment_facts (id, task_id, step_id, confidence, summary, body, evidence_json, assets_json, sources_json, created_at) VALUES ('fact-1', ?, 'step-a', 'observed', 'Observed API fact', ?, '[\"call-1\"]', '[\"asset-1\"]', '[]', datetime('now'))",
+    )
+    .bind(&id)
+    .bind(&long_body)
+    .execute(pool)
+    .await
+    .expect("insert fact");
+    sqlx::query(
+        "INSERT INTO deep_assessment_acceptance (task_id, criterion, revision, mapping) VALUES (?, 1, 1, ?)",
+    )
+    .bind(&id)
+    .bind(
+        json!({
+            "fact_ids": ["fact-1"],
+            "receipt_ids": ["call-1"],
+            "needs_review": false,
+            "source": "manual"
+        })
+        .to_string(),
+    )
+    .execute(pool)
+    .await
+    .expect("insert acceptance");
+
+    let (status, receipts) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/receipts?step_id=step-a&limit=10"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipts}");
+    assert_eq!(receipts["total"], 1, "{receipts}");
+    assert_eq!(receipts["receipts"][0]["id"], "call-1");
+    assert_eq!(receipts["next_offset"], 1);
+    assert_eq!(receipts["has_more"], false);
+    let (status, empty_receipts) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/receipts?step_id=step-b"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_receipts}");
+    assert_eq!(empty_receipts["total"], 0);
+
+    let (status, lineage) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/graph?view=lineage"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lineage}");
+    let node_ids = lineage["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    for expected in [
+        "goal",
+        "step:step-a",
+        "step:step-b",
+        "fact:fact-1",
+        "receipt:call-1",
+    ] {
+        assert!(node_ids.iter().any(|id| id == expected), "{lineage}");
+    }
+    let edges = lineage["edges"].as_array().unwrap();
+    let has_edge = |source: &str, target: &str, relation: &str| {
+        edges.iter().any(|edge| {
+            edge["source"] == source && edge["target"] == target && edge["relation"] == relation
+        })
+    };
+    assert!(has_edge("goal", "step:step-a", "plans"), "{lineage}");
+    assert!(has_edge("step:step-a", "step:step-b", "depends_on"), "{lineage}");
+    assert!(has_edge("step:step-a", "fact:fact-1", "produces"), "{lineage}");
+    assert!(has_edge("fact:fact-1", "receipt:call-1", "backed_by"), "{lineage}");
+    assert!(has_edge("step:step-a", "receipt:call-1", "executes"), "{lineage}");
+
+    let (status, paged) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/graph?limit=1"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{paged}");
+    assert_eq!(paged["primary_count"], 1, "{paged}");
+    assert_eq!(paged["next_offset"], 1);
+    assert_eq!(paged["has_more"], true);
+    assert!(paged["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|node| node["id"] == "goal"));
+
+    let (status, node) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/graph/node?node_id=step:step-a&links_offset=0"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{node}");
+    assert_eq!(node["node"]["id"], "step:step-a");
+    assert!(node["relations_total"].as_i64().unwrap_or_default() >= 3, "{node}");
+    assert!(node["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|relation| relation["direction"] == "downstream" && relation["relation"] == "executes"));
+    assert_eq!(node["relations_has_more"], false);
+
+    let (status, first_page) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/graph/node?node_id=fact:fact-1&offset=0"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first_page}");
+    assert_eq!(first_page["has_more"], true, "{first_page}");
+    assert_eq!(first_page["next_offset"], 8192);
+    assert_eq!(first_page["node"]["body"].as_str().unwrap().chars().count(), 8192);
+    let (status, second_page) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/graph/node?node_id=fact:fact-1&offset=8192"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_page}");
+    assert_eq!(second_page["has_more"], false, "{second_page}");
+    assert_eq!(second_page["next_offset"], 9000);
+    assert_eq!(second_page["node"]["body"].as_str().unwrap().chars().count(), 808);
+
+    let (status, path) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/evidence-path?criterion=1"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{path}");
+    assert_eq!(path["root"], "criterion:1", "{path}");
+    assert_eq!(path["next_offset"], 1);
+    assert_eq!(path["has_more"], false);
+    let path_ids = path["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    for expected in ["criterion:1", "fact:fact-1", "receipt:call-1", "asset:asset-1"] {
+        assert!(path_ids.iter().any(|id| id == expected), "{path}");
+    }
+    let path_edges = path["edges"].as_array().unwrap();
+    assert!(path_edges.iter().any(|edge| {
+        edge["source"] == "asset:asset-1"
+            && edge["target"] == "fact:fact-1"
+            && edge["relation"] == "observed_on"
+    }));
+    assert!(path_edges.iter().any(|edge| {
+        edge["source"] == "fact:fact-1"
+            && edge["target"] == "receipt:call-1"
+            && edge["relation"] == "backed_by"
+    }));
+    assert!(path_edges.iter().any(|edge| {
+        edge["source"] == "criterion:1"
+            && edge["target"] == "fact:fact-1"
+            && edge["relation"] == "review_link"
+    }));
+
+    let (status, fact_path) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/evidence-path?fact_id=fact:fact-1"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fact_path}");
+    assert_eq!(fact_path["root"], "fact:fact-1", "{fact_path}");
+    assert_eq!(fact_path["title"], "Observed API fact");
+
+    let (status, asset_path) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/evidence-path?asset_id=asset-1"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{asset_path}");
+    assert_eq!(asset_path["root"], "asset:asset-1", "{asset_path}");
+    assert_eq!(asset_path["related_intent_count"], 1, "{asset_path}");
+    assert!(asset_path["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|node| node["id"] == "fact:fact-1"));
+
+    let (status, missing) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{id}/evidence-path?criterion=99"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[tokio::test]
+async fn asset_sync_promotes_project_targets_and_vulnerability_groups_filter_records() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({ "name": "Sync project" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    let project_id = project["id"].as_str().expect("project id");
+    for (title, target) in [
+        ("UK login", "https://api.example.co.uk/login"),
+        ("Other login", "https://other.example.com/x"),
+    ] {
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/vulnerabilities",
+            Some(&token),
+            Some(json!({
+                "title": title,
+                "description": "long description that should be truncated only in summary mode",
+                "severity": "high",
+                "target": target,
+                "type": "sql_injection",
+                "project_id": project_id,
+                "task_id": "task-1",
+                "evidence": "raw evidence body",
+                "impact": "high impact",
+                "recommendation": "fix it",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+    }
+
+    let (status, synced) = call(
+        &app,
+        Method::GET,
+        &format!("/api/assets?project_id={project_id}&page=1&page_size=20&sync_project_scope=1"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{synced}");
+    assert!(synced["synced_assets"].as_i64().unwrap_or_default() >= 1, "{synced}");
+    assert!(synced["project_fact_count"].as_i64().is_some(), "{synced}");
+    let hosts = synced["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|asset| {
+            format!(
+                "{}{}",
+                asset["domain"].as_str().unwrap_or_default(),
+                asset["host"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(hosts.iter().any(|host| host.contains("example")), "{synced}");
+
+    let (status, grouped) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?group_by=host&pagination=records&summary=true&limit=10",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grouped}");
+    let navigation = grouped["navigation"].as_array().expect("navigation");
+    assert!(!navigation.is_empty(), "{grouped}");
+    let all_groups = navigation
+        .iter()
+        .flat_map(|node| {
+            std::iter::once(node)
+                .chain(node["children"].as_array().into_iter().flatten())
+        })
+        .collect::<Vec<_>>();
+    let api_group = all_groups
+        .iter()
+        .copied()
+        .find(|node| node["key"] == "host:api.example.co.uk")
+        .unwrap_or_else(|| panic!("missing co.uk host group: {grouped}"));
+    assert!(
+        all_groups
+            .iter()
+            .any(|node| node["key"] == "domain:example.co.uk"),
+        "PSL should group api.example.co.uk under example.co.uk: {grouped}"
+    );
+    assert!(api_group["count"].as_i64().unwrap_or_default() >= 1, "{grouped}");
+    let summary_rows = grouped["vulnerabilities"].as_array().unwrap();
+    assert!(!summary_rows.is_empty(), "{grouped}");
+    assert_eq!(summary_rows[0]["evidence"], "");
+    assert_eq!(summary_rows[0]["recommendation"], "");
+    assert_eq!(summary_rows[0]["summary_only"], true);
+
+    let group_key = api_group["key"].as_str().expect("group key");
+    let (status, selected) = call(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/vulnerabilities?group_by=host&pagination=records&selection={}&summary=true&limit=10",
+            group_key
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(selected["total"], 1, "{selected}");
+    assert_eq!(selected["selection"], group_key);
+    assert_eq!(selected["vulnerabilities"].as_array().unwrap().len(), 1);
+
+    let (status, options) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities/filter-options",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    for key in [
+        "vulnerability_ids",
+        "conversation_ids",
+        "project_ids",
+        "task_ids",
+        "queue_ids",
+        "assessment_ids",
+    ] {
+        assert!(options[key].is_array(), "missing plural option key {key}: {options}");
+    }
 }

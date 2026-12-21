@@ -159,7 +159,7 @@ export function ImportAssetsDrawer({ visible, task, projects, itemKeys = [], onC
                                 <Button
                                     size="small"
                                     icon={<IconExternalOpen />}
-                                    onClick={() => navigate(projectId ? `/asset-library?project_id=${encodeURIComponent(projectId)}` : '/asset-library')}
+                                    onClick={() => navigate(projectId ? `/assets?tab=library&project_id=${encodeURIComponent(projectId)}` : '/assets?tab=library')}
                                 >
                                     {t('asmScan.ecosystem.goAssetLibrary', null, '前往资产库查看')}
                                 </Button>

@@ -27,7 +27,7 @@ import './page.css';
 const { Text } = Typography;
 
 const PAGE_SIZE = 20;
-const DEFAULT_WORKSPACE = '__none__';
+const DEFAULT_WORKSPACE = '__unassigned__';
 const MODE_STORAGE_KEY = 'csai-chat-agent-mode';
 const ROLE_STORAGE_KEY = 'csai-chat-role';
 
@@ -147,7 +147,8 @@ export default function Page() {
                 limit: PAGE_SIZE,
                 offset: (page - 1) * PAGE_SIZE,
                 search: debouncedSearch || undefined,
-                project_id: projectGroup,
+                project_id: projectGroup === DEFAULT_WORKSPACE ? undefined : projectGroup,
+                project_unassigned: projectGroup === DEFAULT_WORKSPACE ? true : undefined,
                 group_by_project: 1
             }, { signal })),
             projectGroup, page, search: debouncedSearch
@@ -873,9 +874,10 @@ export default function Page() {
                         <div className="chat-plan-strip">
                             <div className="chat-plan-pill">
                                 <span className="chat-plan-dot" aria-hidden="true" />
-                                <span className="chat-plan-text">
+                                <span className="chat-plan-text" title={plan.activeExecutions?.[0]?.partialOutput || ''}>
                                     {t('chat.planTasks', null, '执行计划')} {plan.completed}/{plan.total}
                                     {plan.activeStep ? ` · ${t('chat.planStep', { step: plan.activeStep }, `第 ${plan.activeStep} 步`)}` : ''}
+                                    {plan.activeExecutions?.[0]?.partialOutput ? ` · ${plan.activeExecutions[0].partialOutput}` : ''}
                                 </span>
                                 <Progress
                                     percent={Math.round((Number(plan.completed || 0) / Math.max(1, Number(plan.total))) * 100)}

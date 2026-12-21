@@ -131,33 +131,32 @@ impl Database {
             .bind(offset)
             .fetch_all(self.pool())
             .await?;
-        let total = sqlx::query_scalar::<_, i64>(&format!(
-            "SELECT COUNT(*) FROM ({base}) AS hitl_count"
-        ))
-        .bind(scope)
-        .bind(user_id)
-        .bind(user_id)
-        .bind(&filter.conversation_id)
-        .bind(&filter.conversation_id)
-        .bind(&filter.tool_name)
-        .bind(format!("%{}%", filter.tool_name))
-        .bind(&filter.decision)
-        .bind(&filter.decision)
-        .bind(&filter.decision)
-        .bind(&filter.decided_by)
-        .bind(&filter.decided_by)
-        .bind(&decide_by)
-        .bind(&filter.status)
-        .bind(&filter.status)
-        .bind(&filter.status)
-        .bind(&filter.search)
-        .bind(&search)
-        .bind(&search)
-        .bind(&search)
-        .bind(&search)
-        .bind(&search)
-        .fetch_one(self.pool())
-        .await?;
+        let total =
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM ({base}) AS hitl_count"))
+                .bind(scope)
+                .bind(user_id)
+                .bind(user_id)
+                .bind(&filter.conversation_id)
+                .bind(&filter.conversation_id)
+                .bind(&filter.tool_name)
+                .bind(format!("%{}%", filter.tool_name))
+                .bind(&filter.decision)
+                .bind(&filter.decision)
+                .bind(&filter.decision)
+                .bind(&filter.decided_by)
+                .bind(&filter.decided_by)
+                .bind(&decide_by)
+                .bind(&filter.status)
+                .bind(&filter.status)
+                .bind(&filter.status)
+                .bind(&filter.search)
+                .bind(&search)
+                .bind(&search)
+                .bind(&search)
+                .bind(&search)
+                .bind(&search)
+                .fetch_one(self.pool())
+                .await?;
         Ok((rows.into_iter().map(interrupt_from_row).collect(), total))
     }
 
@@ -189,6 +188,7 @@ impl Database {
         decision: &str,
         comment: &str,
         edited_arguments: Option<&Value>,
+        effective_arguments: Option<&Value>,
     ) -> Result<bool, DatabaseError> {
         let decision = normalize_decision(decision);
         if decision.is_empty() {
@@ -196,28 +196,21 @@ impl Database {
                 "decision must be approve or reject".into(),
             ));
         }
-        let payload = edited_arguments.map(|value| {
-            serde_json::json!({
-                "editedArguments": value,
-            })
-        });
         let result = sqlx::query(
             r#"
             UPDATE hitl_interrupts
             SET status = 'decided', decision = ?, decision_comment = ?,
-                decided_at = CURRENT_TIMESTAMP, decided_by = 'human',
-                payload = CASE WHEN ? IS NULL THEN payload ELSE COALESCE(payload, '{}') END
+                decided_at = CURRENT_TIMESTAMP, decided_by = 'human'
             WHERE id = ? AND status = 'pending'
             "#,
         )
         .bind(&decision)
         .bind(comment)
-        .bind(payload.as_ref().map(Value::to_string))
         .bind(id)
         .execute(self.pool())
         .await?
         .rows_affected();
-        if result > 0 && edited_arguments.is_some() {
+        if result > 0 && (edited_arguments.is_some() || effective_arguments.is_some()) {
             let row = sqlx::query("SELECT payload FROM hitl_interrupts WHERE id = ?")
                 .bind(id)
                 .fetch_one(self.pool())
@@ -230,6 +223,11 @@ impl Database {
                 && let Some(object) = stored.as_object_mut()
             {
                 object.insert("editedArguments".into(), edited.clone());
+            }
+            if let Some(effective) = effective_arguments
+                && let Some(object) = stored.as_object_mut()
+            {
+                object.insert("effectiveArguments".into(), effective.clone());
             }
             sqlx::query("UPDATE hitl_interrupts SET payload = ? WHERE id = ?")
                 .bind(stored.to_string())
@@ -276,13 +274,12 @@ impl Database {
         let mut transaction = self.pool().begin().await?;
         let mut deleted = 0;
         for id in ids {
-            deleted += sqlx::query(
-                "DELETE FROM hitl_interrupts WHERE id = ? AND status != 'pending'",
-            )
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?
-            .rows_affected();
+            deleted +=
+                sqlx::query("DELETE FROM hitl_interrupts WHERE id = ? AND status != 'pending'")
+                    .bind(id)
+                    .execute(&mut *transaction)
+                    .await?
+                    .rows_affected();
         }
         transaction.commit().await?;
         Ok(deleted)

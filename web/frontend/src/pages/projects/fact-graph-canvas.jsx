@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { bindGraphCardWheel, CARD_HEIGHT, CARD_WIDTH, GraphNodeCard, GraphNodeIcon, visibleGraphCards, zoomGraph } from '../../components/graph-card';
 import { toastError } from '../../components/ui';
 import { useT } from '../../lib/i18n';
-import { exportGraphImage } from '../graph/graphExport';
+import { exportGraphImage } from '../../components/graph/graphExport';
 import { NODE_COLORS } from './helpers';
 import { projectGraphLayout } from './fact-graph-layout';
 

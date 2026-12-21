@@ -2,16 +2,25 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::db::DatabaseError;
 use crate::server::{ApiError, AppState, Authenticated};
 
 const ALLOWED_NODE_TYPES: &[&str] = &[
-    "start", "tool", "agent", "condition", "hitl", "output", "end",
+    "start",
+    "tool",
+    "agent",
+    "condition",
+    "hitl",
+    "output",
+    "end",
 ];
 
 #[derive(Debug, Deserialize, Default)]
@@ -27,7 +36,7 @@ pub struct WorkflowRunQuery {
     conversation_id: Option<String>,
 }
 
-fn valid_workflow_id(id: &str) -> bool {
+pub(crate) fn valid_workflow_id(id: &str) -> bool {
     if id.is_empty() || id.len() > 128 {
         return false;
     }
@@ -36,9 +45,15 @@ fn valid_workflow_id(id: &str) -> bool {
         return false;
     };
     first.is_alphanumeric()
-        && characters.all(|character| {
-            character.is_alphanumeric() || character == '_' || character == '-'
-        })
+        && characters
+            .all(|character| character.is_alphanumeric() || character == '_' || character == '-')
+}
+
+pub(crate) fn safe_package_workflow_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains(['/', '\\'])
+        && !id.chars().any(char::is_control)
 }
 
 fn graph_from_payload(payload: &Value) -> Result<(Value, String), ApiError> {
@@ -89,10 +104,8 @@ fn node_label(node: &Value) -> String {
 fn config_string(node: &Value, key: &str) -> String {
     node.get("config")
         .and_then(|config| config.get(key))
-        .and_then(Value::as_str)
+        .map(value_to_text)
         .unwrap_or_default()
-        .trim()
-        .to_owned()
 }
 
 fn graph_parts(graph: &Value) -> Result<(Vec<Value>, Vec<Value>), ApiError> {
@@ -157,9 +170,7 @@ pub(crate) fn validate_graph(graph: &Value) -> Result<(), ApiError> {
             .filter(|id| !id.is_empty())
             && !edge_ids.insert(id.to_owned())
         {
-            return Err(ApiError::BadRequest(format!(
-                "工作流存在重复连线 ID: {id}"
-            )));
+            return Err(ApiError::BadRequest(format!("工作流存在重复连线 ID: {id}")));
         }
         let source = edge
             .get("source")
@@ -172,9 +183,7 @@ pub(crate) fn validate_graph(graph: &Value) -> Result<(), ApiError> {
             .unwrap_or_default()
             .trim();
         if source.is_empty() || target.is_empty() {
-            return Err(ApiError::BadRequest(
-                "工作流存在源或目标为空的连线".into(),
-            ));
+            return Err(ApiError::BadRequest("工作流存在源或目标为空的连线".into()));
         }
         if source == target {
             return Err(ApiError::BadRequest(format!("连线「{source}」不能自环")));
@@ -240,6 +249,19 @@ pub(crate) fn validate_graph(graph: &Value) -> Result<(), ApiError> {
                     node_label(node)
                 )));
             }
+            "tool" => {
+                resolve_tool_arguments(node, &Map::new(), &Map::new())?;
+                let timeout = config_string(node, "timeout_seconds");
+                if !timeout.is_empty()
+                    && (timeout.parse::<u64>().is_err()
+                        || timeout.parse::<u64>().unwrap_or_default() == 0)
+                {
+                    return Err(ApiError::BadRequest(format!(
+                        "工具节点「{}」超时时间必须是正整数秒",
+                        node_label(node)
+                    )));
+                }
+            }
             "agent" => {
                 if config_string(node, "instruction").is_empty()
                     && node
@@ -249,6 +271,14 @@ pub(crate) fn validate_graph(graph: &Value) -> Result<(), ApiError> {
                 {
                     return Err(ApiError::BadRequest(format!(
                         "Agent 节点「{}」必须填写节点指令或输入绑定",
+                        node_label(node)
+                    )));
+                }
+                if let Some(binding) = node.pointer("/config/input_binding")
+                    && parse_binding_value(binding).is_none()
+                {
+                    return Err(ApiError::BadRequest(format!(
+                        "Agent 节点「{}」的输入绑定格式非法",
                         node_label(node)
                     )));
                 }
@@ -272,6 +302,14 @@ pub(crate) fn validate_graph(graph: &Value) -> Result<(), ApiError> {
                         node_label(node)
                     )));
                 }
+                validate_condition_expression(&config_string(node, "expression")).map_err(
+                    |error| {
+                        ApiError::BadRequest(format!(
+                            "条件节点「{}」表达式非法: {error}",
+                            node_label(node)
+                        ))
+                    },
+                )?;
             }
             "output" if config_string(node, "output_key").is_empty() => {
                 return Err(ApiError::BadRequest(format!(
@@ -280,6 +318,69 @@ pub(crate) fn validate_graph(graph: &Value) -> Result<(), ApiError> {
                 )));
             }
             _ => {}
+        }
+        if let Some(binding) = node.pointer("/config/prompt_binding")
+            && parse_binding_value(binding).is_none()
+        {
+            return Err(ApiError::BadRequest(format!(
+                "人工确认节点「{}」的提示词绑定格式非法",
+                node_label(node)
+            )));
+        }
+        let join_strategy = config_string(node, "join_strategy").to_ascii_lowercase();
+        if !join_strategy.is_empty()
+            && !matches!(
+                join_strategy.as_str(),
+                "all_merge" | "last_by_canvas" | "first_non_empty" | "fail_fast"
+            )
+        {
+            return Err(ApiError::BadRequest(format!(
+                "节点「{}」使用了未知汇聚策略: {join_strategy}",
+                node_label(node)
+            )));
+        }
+        let node_outgoing = outgoing.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        let has_conditional = node_outgoing
+            .iter()
+            .any(|(_, edge)| !edge_condition(edge).is_empty());
+        if kind == "condition" {
+            let mut seen = BTreeSet::new();
+            for (_, edge) in node_outgoing {
+                let Some(branch) = condition_branch_hint(edge) else {
+                    return Err(ApiError::BadRequest(format!(
+                        "条件节点「{}」的出边必须标记为是/否或 true/false",
+                        node_label(node)
+                    )));
+                };
+                if !seen.insert(branch) {
+                    return Err(ApiError::BadRequest(format!(
+                        "条件节点「{}」存在重复分支标签",
+                        node_label(node)
+                    )));
+                }
+            }
+        }
+        if has_conditional {
+            let mut unconditional = 0_usize;
+            for (_, edge) in node_outgoing {
+                let condition = edge_condition(edge);
+                if condition.is_empty() {
+                    unconditional += 1;
+                } else {
+                    validate_condition_expression(&condition).map_err(|error| {
+                        ApiError::BadRequest(format!(
+                            "节点「{}」的连线条件非法: {error}",
+                            node_label(node)
+                        ))
+                    })?;
+                }
+            }
+            if unconditional > 1 {
+                return Err(ApiError::BadRequest(format!(
+                    "节点「{}」的条件出边最多只能有一条默认分支",
+                    node_label(node)
+                )));
+            }
         }
     }
 
@@ -329,6 +430,32 @@ pub(crate) fn validate_graph(graph: &Value) -> Result<(), ApiError> {
             node_label(&node_map[unreachable])
         )));
     }
+    for id in node_map.keys() {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::from([id.clone()]);
+        let mut reaches_terminal = false;
+        while let Some(current) = queue.pop_front() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            if matches!(
+                node_type(node_map.get(&current).expect("validated node")).as_str(),
+                "output" | "end"
+            ) {
+                reaches_terminal = true;
+                break;
+            }
+            for (target, _) in outgoing.get(&current).into_iter().flatten() {
+                queue.push_back(target.clone());
+            }
+        }
+        if !reaches_terminal {
+            return Err(ApiError::BadRequest(format!(
+                "节点「{}」无法到达 output/end 终点",
+                node_label(&node_map[id])
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -370,10 +497,7 @@ fn definition_from_row(row: &sqlx::sqlite::SqliteRow) -> Value {
     value
 }
 
-async fn get_definition_row(
-    state: &AppState,
-    id: &str,
-) -> Result<Option<Value>, ApiError> {
+async fn get_definition_row(state: &AppState, id: &str) -> Result<Option<Value>, ApiError> {
     let row = sqlx::query(
         "SELECT id, name, COALESCE(description, '') AS description, version, graph_json, enabled, created_at, updated_at FROM workflow_definitions WHERE id = ?",
     )
@@ -404,10 +528,7 @@ pub async fn list_workflows(
     .fetch_all(state.db.pool())
     .await
     .map_err(DatabaseError::from)?;
-    let workflows = rows
-        .iter()
-        .map(definition_from_row)
-        .collect::<Vec<_>>();
+    let workflows = rows.iter().map(definition_from_row).collect::<Vec<_>>();
     Ok(Json(json!({ "workflows": workflows })))
 }
 
@@ -453,9 +574,7 @@ async fn save_workflow(
         payload_id
     } else {
         if !payload_id.is_empty() && payload_id != path_id {
-            return Err(ApiError::BadRequest(
-                "工作流 ID 不允许通过编辑更改".into(),
-            ));
+            return Err(ApiError::BadRequest("工作流 ID 不允许通过编辑更改".into()));
         }
         path_id
     };
@@ -465,13 +584,12 @@ async fn save_workflow(
         .unwrap_or_default()
         .trim();
     if id.is_empty() || name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "工作流 id 和 name 不能为空".into(),
-        ));
+        return Err(ApiError::BadRequest("工作流 id 和 name 不能为空".into()));
     }
     if path_id.is_empty() && !valid_workflow_id(id) {
         return Err(ApiError::BadRequest(
-            "工作流 ID 必须以字母或数字开头，仅含字母、数字、下划线、连字符，且不超过 128 字节".into(),
+            "工作流 ID 必须以字母或数字开头，仅含字母、数字、下划线、连字符，且不超过 128 字节"
+                .into(),
         ));
     }
     let (graph, graph_json) = graph_from_payload(&payload)?;
@@ -590,7 +708,7 @@ pub async fn validate_workflow(
 
 fn topological_nodes(graph: &Value) -> Result<(Vec<Value>, Vec<Value>), ApiError> {
     let (nodes, edges) = graph_parts(graph)?;
-    let mut node_map = nodes
+    let node_map = nodes
         .iter()
         .map(|node| (node_id(node), node.clone()))
         .collect::<HashMap<_, _>>();
@@ -606,26 +724,60 @@ fn topological_nodes(graph: &Value) -> Result<(Vec<Value>, Vec<Value>), ApiError
         .keys()
         .filter(|id| incoming.get(*id).copied().unwrap_or_default() == 0)
         .cloned()
-        .collect::<VecDeque<_>>();
+        .collect::<Vec<_>>();
+    sort_node_ids_by_canvas(&mut queue, &node_map);
     let mut ordered = Vec::new();
     let mut visited = BTreeSet::new();
-    while let Some(id) = queue.pop_front() {
+    while !queue.is_empty() {
+        let id = queue.remove(0);
         if !visited.insert(id.clone()) {
             continue;
         }
-        if let Some(node) = node_map.remove(&id) {
-            ordered.push(node);
+        if let Some(node) = node_map.get(&id) {
+            ordered.push(node.clone());
         }
         for target in outgoing.get(&id).into_iter().flatten() {
             if let Some(degree) = incoming.get_mut(target) {
                 *degree = degree.saturating_sub(1);
                 if *degree == 0 {
-                    queue.push_back(target.clone());
+                    queue.push(target.clone());
                 }
             }
         }
+        sort_node_ids_by_canvas(&mut queue, &node_map);
     }
     Ok((ordered, edges))
+}
+
+fn sort_node_ids_by_canvas(ids: &mut [String], nodes: &HashMap<String, Value>) {
+    ids.sort_by(|left, right| {
+        compare_node_canvas(nodes.get(left), nodes.get(right)).then_with(|| left.cmp(right))
+    });
+}
+
+fn compare_node_canvas(left: Option<&Value>, right: Option<&Value>) -> std::cmp::Ordering {
+    let position = |node: Option<&Value>| {
+        let y = node
+            .and_then(|value| value.pointer("/position/y"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let x = node
+            .and_then(|value| value.pointer("/position/x"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        (y, x)
+    };
+    let (left_y, left_x) = position(left);
+    let (right_y, right_x) = position(right);
+    left_y
+        .total_cmp(&right_y)
+        .then_with(|| left_x.total_cmp(&right_x))
+}
+
+fn sort_outgoing_edges_by_canvas(edges: &mut [(String, Value)], nodes: &HashMap<String, Value>) {
+    edges.sort_by(|(left, _), (right, _)| {
+        compare_node_canvas(nodes.get(left), nodes.get(right)).then_with(|| left.cmp(right))
+    });
 }
 
 pub async fn dry_run_workflow(
@@ -640,37 +792,45 @@ pub async fn dry_run_workflow(
         .cloned()
         .unwrap_or_default();
     let (nodes, edges) = topological_nodes(&graph)?;
+    let node_index = nodes
+        .iter()
+        .map(|node| (node_id(node), node.clone()))
+        .collect::<HashMap<_, _>>();
     let mut outputs = Map::new();
     let mut node_outputs = Map::new();
     let mut executed = Vec::new();
     let mut skipped = Vec::new();
     let mut trace = Vec::new();
     let mut values = inputs.clone();
-    values
-        .entry("message")
-        .or_insert_with(|| json!(""));
-    let matches = edges
-        .iter()
-        .filter_map(|edge| {
-            Some((
-                edge["source"].as_str()?.to_owned(),
-                edge["target"].as_str().map(str::to_owned)?,
-            ))
-        })
-        .collect::<Vec<_>>();
-    let mut allowed = BTreeSet::new();
+    values.entry("message").or_insert_with(|| json!(""));
+    values.insert("outputs".into(), json!({}));
+    let mut outgoing_edges = HashMap::<String, Vec<(String, Value)>>::new();
+    for edge in &edges {
+        let source = edge["source"].as_str().unwrap_or_default().to_owned();
+        let target = edge["target"].as_str().unwrap_or_default().to_owned();
+        outgoing_edges
+            .entry(source)
+            .or_default()
+            .push((target, edge.clone()));
+    }
+    for outgoing in outgoing_edges.values_mut() {
+        sort_outgoing_edges_by_canvas(outgoing, &node_index);
+    }
+    let mut active_edges = BTreeSet::<(String, String)>::new();
     for node in nodes {
         let id = node_id(&node);
         let kind = node_type(&node);
         let label = node_label(&node);
-        let kind_has_pred = matches.iter().any(|(_, target)| target == &id);
-        let kind_has_next = matches.iter().any(|(source, _)| source == &id);
+        let incoming = edges
+            .iter()
+            .filter(|edge| edge["target"].as_str() == Some(id.as_str()))
+            .collect::<Vec<_>>();
         if kind != "start"
-            && kind_has_pred
-            && !matches
-                .iter()
-                .filter(|(_, target)| target == &id)
-                .any(|(source, _)| allowed.contains(source))
+            && !incoming.is_empty()
+            && !incoming.iter().any(|edge| {
+                let source = edge["source"].as_str().unwrap_or_default();
+                active_edges.contains(&(source.to_owned(), id.clone()))
+            })
         {
             skipped.push(label.clone());
             trace.push(json!({
@@ -682,6 +842,18 @@ pub async fn dry_run_workflow(
             }));
             continue;
         }
+        if incoming.len() > 1 {
+            values.insert(
+                "previous".into(),
+                join_previous_output(&node, &incoming, &node_outputs)?,
+            );
+        } else if let Some(edge) = incoming.first()
+            && let Some(source) = edge["source"].as_str()
+            && let Some(output) = node_outputs.get(source)
+        {
+            values.insert("previous".into(), output.clone());
+        }
+        values.insert("outputs".into(), Value::Object(outputs.clone()));
         let (status, output) = match kind.as_str() {
             "start" => (
                 "completed",
@@ -693,25 +865,22 @@ pub async fn dry_run_workflow(
             ),
             "condition" => {
                 let expression = config_string(&node, "expression");
-                let matched = expression.contains("contains")
-                    && expression
-                        .split('"')
-                        .nth(1)
-                        .is_some_and(|needle| {
-                            values
-                                .values()
-                                .any(|value| value.to_string().contains(needle))
-                        });
-                ("completed", json!({ "expression": expression, "matched": matched }))
+                let matched = evaluate_condition(&expression, &inputs, &values);
+                (
+                    "completed",
+                    json!({ "expression": expression, "matched": matched }),
+                )
             }
             "output" => {
                 let key = config_string(&node, "output_key");
-                let value = node
-                    .get("config")
-                    .and_then(|config| config.get("static_value"))
+                let static_value = node.pointer("/config/static_value").filter(|value| {
+                    !value.is_null()
+                        && !(value.is_string()
+                            && value.as_str().unwrap_or_default().trim().is_empty())
+                });
+                let value = static_value
                     .cloned()
-                    .or_else(|| values.get("previous").cloned())
-                    .unwrap_or(Value::Null);
+                    .unwrap_or_else(|| resolve_output_source(&node, &inputs, &values));
                 outputs.insert(key.clone(), value.clone());
                 ("completed", json!({ "output_key": key, "value": value }))
             }
@@ -742,13 +911,23 @@ pub async fn dry_run_workflow(
                 json!({
                     "approved": true,
                     "reviewer": config_string(&node, "reviewer"),
+                    "prompt": resolve_hitl_prompt(&node, &inputs, &values),
                 }),
             ),
-            "end" => ("completed", json!({ "result": values.get("previous").cloned().unwrap_or(Value::Null) })),
+            "end" => {
+                let value = if let Some(binding) = config_binding(&node, &["result_binding"]) {
+                    resolve_binding(&binding, &inputs, &values)
+                } else {
+                    resolve_output_source(&node, &inputs, &values)
+                };
+                ("completed", json!({ "result": value }))
+            }
             _ => ("skipped", json!({ "reason": "未知节点类型" })),
         };
         node_outputs.insert(id.clone(), output.clone());
         values.insert("previous".into(), output.clone());
+        values.insert(id.clone(), output.clone());
+        values.insert("outputs".into(), Value::Object(outputs.clone()));
         executed.push(label.clone());
         trace.push(json!({
             "nodeId": id,
@@ -758,8 +937,9 @@ pub async fn dry_run_workflow(
             "error": "",
             "output": output,
         }));
-        if kind_has_next && status != "skipped" {
-            allowed.insert(id);
+        let outgoing = outgoing_edges.get(&id).cloned().unwrap_or_default();
+        for target in selected_outgoing_edges(&node, &outgoing, &inputs, &values, &node_outputs) {
+            active_edges.insert((id.clone(), target));
         }
     }
     let replay = trace
@@ -808,9 +988,11 @@ pub async fn generate_workflow_draft(
     let hash = hex::encode(Sha256::digest(prompt.as_bytes()));
     let id = format!("draft-{}", &hash[..10]);
     let name = prompt.chars().take(32).collect::<String>();
-    let high_risk = ["执行", "命令", "删除", "攻击", "利用", "exploit", "shell", "payload"]
-        .iter()
-        .any(|keyword| prompt.to_ascii_lowercase().contains(keyword));
+    let high_risk = [
+        "执行", "命令", "删除", "攻击", "利用", "exploit", "shell", "payload",
+    ]
+    .iter()
+    .any(|keyword| prompt.to_ascii_lowercase().contains(keyword));
     let graph = json!({
         "nodes": [
             {
@@ -1011,8 +1193,10 @@ pub async fn replay_workflow_run(
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            let input = serde_json::from_str::<Value>(&row.get::<String, _>("input_json")).unwrap_or(Value::Null);
-            let output = serde_json::from_str::<Value>(&row.get::<String, _>("output_json")).unwrap_or(Value::Null);
+            let input = serde_json::from_str::<Value>(&row.get::<String, _>("input_json"))
+                .unwrap_or(Value::Null);
+            let output = serde_json::from_str::<Value>(&row.get::<String, _>("output_json"))
+                .unwrap_or(Value::Null);
             json!({
                 "step": index + 1,
                 "nodeRunId": row.get::<String, _>("id"),
@@ -1087,46 +1271,213 @@ pub async fn list_pending_workflow_runs(
 
 type NodeProgress = HashMap<String, (String, Value)>;
 
-fn render_template(template: &str, inputs: &Map<String, Value>, values: &Map<String, Value>) -> String {
-    let mut output = template.to_owned();
-    let mut replacements = Vec::new();
-    replacements.push((
-        "input".to_owned(),
-        inputs
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| Value::Object(inputs.clone()).to_string()),
-    ));
-    if let Some(previous) = values.get("previous") {
-        replacements.push((
-            "previous".to_owned(),
-            previous
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| previous.to_string()),
-        ));
+fn value_to_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(value) => value.trim().to_owned(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        other => other.to_string(),
     }
-    for (key, value) in values {
-        if key != "previous" {
-            replacements.push((
-                key.clone(),
-                value
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| value.to_string()),
-            ));
+}
+
+fn template_regex() -> &'static Regex {
+    static TEMPLATE: OnceLock<Regex> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        Regex::new(r"\{\{\s*([A-Za-z0-9_.$\-]+)\s*\}\}")
+            .expect("workflow template regular expression")
+    })
+}
+
+fn normalize_json_input(value: &Value) -> Value {
+    if let Value::String(text) = value
+        && let Ok(decoded) = serde_json::from_str::<Value>(text)
+    {
+        return decoded;
+    }
+    value.clone()
+}
+
+fn json_path_tokens(path: &str) -> Vec<String> {
+    let path = path.trim();
+    let path = path
+        .strip_prefix("$.")
+        .or_else(|| path.strip_prefix('.'))
+        .or_else(|| path.strip_prefix('$'))
+        .unwrap_or(path);
+    let mut tokens = Vec::new();
+    let characters = path.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut token = String::new();
+    while index < characters.len() {
+        match characters[index] {
+            '.' => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+                index += 1;
+            }
+            '[' => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+                index += 1;
+                let mut bracketed = String::new();
+                while index < characters.len() && characters[index] != ']' {
+                    bracketed.push(characters[index]);
+                    index += 1;
+                }
+                if index < characters.len() {
+                    tokens.push(
+                        bracketed
+                            .trim()
+                            .trim_matches(|character| character == '"' || character == '\'')
+                            .to_owned(),
+                    );
+                    index += 1;
+                }
+            }
+            character => {
+                token.push(character);
+                index += 1;
+            }
         }
     }
-    for (key, value) in replacements {
-        output = output.replace(&format!("{{{{{key}}}}}"), &value);
+    if !token.is_empty() {
+        tokens.push(token);
     }
-    output
+    tokens
+}
+
+fn validate_json_path(path: &str) -> Result<(), String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("JSONPath 不能为空".into());
+    }
+    if !path.starts_with('$') && !path.starts_with('.') {
+        return Err("JSONPath/JQ 路径必须以 $ 或 . 开头".into());
+    }
+    if path.contains("..") || path.contains(['*', '?', '(', ')', '|']) {
+        return Err("仅支持安全路径子集，不支持通配符、递归或表达式".into());
+    }
+    if path.matches('[').count() != path.matches(']').count() {
+        return Err("JSONPath 方括号不匹配".into());
+    }
+    Ok(())
+}
+
+fn json_path_value(input: &Value, path: &str) -> Value {
+    let mut current = normalize_json_input(input);
+    for token in json_path_tokens(path) {
+        if token.is_empty() {
+            continue;
+        }
+        current = match &current {
+            Value::Object(object) => object.get(&token).cloned().unwrap_or(Value::Null),
+            Value::Array(items) => token
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items.get(index).cloned())
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        if current.is_null() {
+            break;
+        }
+    }
+    if current.is_null() {
+        Value::String(String::new())
+    } else {
+        current
+    }
+}
+
+fn nested_value(mut current: Value, parts: &[&str]) -> Value {
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        current = match current {
+            Value::Object(object) => object.get(*part).cloned().unwrap_or(Value::Null),
+            Value::Array(items) => part
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items.get(index).cloned())
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        if current.is_null() {
+            return Value::String(String::new());
+        }
+    }
+    current
+}
+
+fn resolve_path(path: &str, inputs: &Map<String, Value>, values: &Map<String, Value>) -> Value {
+    let path = path.trim();
+    if path.starts_with('$') || path.starts_with('.') {
+        return json_path_value(&Value::Object(values.clone()), path);
+    }
+    let parts = path.split('.').collect::<Vec<_>>();
+    let Some(first) = parts.first().copied() else {
+        return Value::String(String::new());
+    };
+    let root = match first {
+        "input" | "inputs" => {
+            if parts.len() == 1 {
+                Value::Object(inputs.clone())
+            } else {
+                let root = Value::Object(inputs.clone());
+                return nested_value(root, &parts[1..]);
+            }
+        }
+        "previous" | "prev" => values.get("previous").cloned().unwrap_or(Value::Null),
+        "outputs" => {
+            if parts.len() == 1 {
+                values.get("outputs").cloned().unwrap_or_else(|| json!({}))
+            } else {
+                let root = values.get("outputs").cloned().unwrap_or_else(|| json!({}));
+                return nested_value(root, &parts[1..]);
+            }
+        }
+        _ => values
+            .get(first)
+            .cloned()
+            .or_else(|| inputs.get(first).cloned())
+            .unwrap_or(Value::Null),
+    };
+    if parts.len() == 1 {
+        root
+    } else {
+        nested_value(root, &parts[1..])
+    }
+}
+
+fn render_template(
+    template: &str,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> String {
+    template_regex()
+        .replace_all(template, |captures: &regex::Captures<'_>| {
+            value_to_text(&resolve_path(&captures[1], inputs, values))
+        })
+        .into_owned()
 }
 
 fn render_value(value: &Value, inputs: &Map<String, Value>, values: &Map<String, Value>) -> Value {
     match value {
-        Value::String(text) => Value::String(render_template(text, inputs, values)),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if let Some(captures) = template_regex().captures(trimmed)
+                && captures
+                    .get(0)
+                    .is_some_and(|matched| matched.as_str() == trimmed)
+            {
+                return resolve_path(&captures[1], inputs, values);
+            }
+            Value::String(render_template(text, inputs, values))
+        }
         Value::Array(items) => Value::Array(
             items
                 .iter()
@@ -1136,64 +1487,589 @@ fn render_value(value: &Value, inputs: &Map<String, Value>, values: &Map<String,
         Value::Object(object) => Value::Object(
             object
                 .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        render_value(value, inputs, values),
-                    )
-                })
+                .map(|(key, value)| (key.clone(), render_value(value, inputs, values)))
                 .collect(),
         ),
         other => other.clone(),
     }
 }
 
-fn evaluate_condition(expression: &str, values: &Map<String, Value>) -> bool {
-    let lower = expression.to_ascii_lowercase();
-    if let Some(position) = lower.find("contains") {
-        let rest = &expression[position + "contains".len()..];
-        let rest = rest.trim_start();
-        if let Some(rest) = rest.strip_prefix('(') {
-            let rest = rest.trim_start();
-            if let Some(quote) = rest.chars().next().filter(|value| *value == '"' || *value == '\'')
-                && let Some(end) = rest[1..].find(quote)
+#[derive(Debug, Clone)]
+struct FieldBinding {
+    from: String,
+    field: String,
+}
+
+fn parse_binding_value(value: &Value) -> Option<FieldBinding> {
+    match value {
+        Value::Object(object) => {
+            let from = object.get("from").map(value_to_text).unwrap_or_default();
+            let field = object.get("field").map(value_to_text).unwrap_or_default();
+            (!from.is_empty() || !field.is_empty()).then_some(FieldBinding { from, field })
+        }
+        Value::String(text) => {
+            let parsed = serde_json::from_str::<Value>(text.trim()).ok()?;
+            parse_binding_value(&parsed)
+        }
+        _ => None,
+    }
+}
+
+fn config_binding(node: &Value, keys: &[&str]) -> Option<FieldBinding> {
+    let config = node.get("config")?;
+    keys.iter()
+        .find_map(|key| config.get(*key).and_then(parse_binding_value))
+}
+
+fn resolve_binding(
+    binding: &FieldBinding,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> Value {
+    let from = binding.from.trim();
+    let field = if binding.field.trim().is_empty() {
+        "output"
+    } else {
+        binding.field.trim()
+    };
+    if from.is_empty() || matches!(from, "previous" | "prev") {
+        let previous = values.get("previous").cloned().unwrap_or(Value::Null);
+        if field.starts_with('$') || field.starts_with('.') {
+            return json_path_value(&previous, field);
+        }
+        if field == "output" {
+            return previous.get("output").cloned().unwrap_or(previous);
+        }
+        return nested_value(previous, &field.split('.').collect::<Vec<_>>());
+    }
+    if matches!(from, "inputs" | "input") {
+        if field.starts_with('$') || field.starts_with('.') {
+            return json_path_value(&Value::Object(inputs.clone()), field);
+        }
+        return nested_value(
+            Value::Object(inputs.clone()),
+            &field.split('.').collect::<Vec<_>>(),
+        );
+    }
+    if from == "outputs" {
+        let outputs = values.get("outputs").cloned().unwrap_or_else(|| json!({}));
+        if field.starts_with('$') || field.starts_with('.') {
+            return json_path_value(&outputs, field);
+        }
+        return nested_value(outputs, &field.split('.').collect::<Vec<_>>());
+    }
+    let source = values
+        .get(from)
+        .cloned()
+        .or_else(|| inputs.get(from).cloned())
+        .unwrap_or(Value::Null);
+    if field.starts_with('$') || field.starts_with('.') {
+        json_path_value(&source, field)
+    } else {
+        nested_value(source, &field.split('.').collect::<Vec<_>>())
+    }
+}
+
+fn resolve_node_input(
+    node: &Value,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> Value {
+    let binding = config_binding(node, &["input_binding"]).unwrap_or(FieldBinding {
+        from: "previous".into(),
+        field: "output".into(),
+    });
+    resolve_binding(&binding, inputs, values)
+}
+
+fn resolve_output_source(
+    node: &Value,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> Value {
+    if let Some(binding) = config_binding(node, &["source_binding"]) {
+        return resolve_binding(&binding, inputs, values);
+    }
+    let source = config_string(node, "source");
+    if source.is_empty() {
+        return resolve_path("previous.output", inputs, values);
+    }
+    resolve_path(&source, inputs, values)
+}
+
+fn resolve_hitl_prompt(
+    node: &Value,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> String {
+    if let Some(binding) = config_binding(node, &["prompt_binding"]) {
+        return value_to_text(&resolve_binding(&binding, inputs, values));
+    }
+    let prompt = config_string(node, "prompt");
+    if !prompt.is_empty() {
+        return render_template(&prompt, inputs, values);
+    }
+    value_to_text(&resolve_path("previous.output", inputs, values))
+}
+
+fn resolve_tool_arguments(
+    node: &Value,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> Result<Value, ApiError> {
+    if let Some(bindings) = node
+        .pointer("/config/argument_bindings")
+        .and_then(Value::as_object)
+        && !bindings.is_empty()
+    {
+        let mut arguments = Map::new();
+        for (name, raw) in bindings {
+            if let Some(binding) = parse_binding_value(raw) {
+                arguments.insert(name.clone(), resolve_binding(&binding, inputs, values));
+            }
+        }
+        return Ok(Value::Object(arguments));
+    }
+    let Some(raw) = node.pointer("/config/arguments") else {
+        return Ok(json!({}));
+    };
+    let parsed = match raw {
+        Value::String(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(text)
+            .map_err(|error| ApiError::BadRequest(format!("工具参数不是合法 JSON：{error}")))?,
+        Value::Null => json!({}),
+        other => other.clone(),
+    };
+    let resolved = render_value(&parsed, inputs, values);
+    if resolved.is_object() {
+        Ok(resolved)
+    } else {
+        Err(ApiError::BadRequest("工具参数必须是 JSON 对象".into()))
+    }
+}
+
+fn split_top_level(input: &str, separator: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let characters = input.char_indices().collect::<Vec<_>>();
+    let separator_chars = separator.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < characters.len() {
+        let (position, character) = characters[index];
+        if let Some(active) = quote {
+            if character == active && (index == 0 || characters[index - 1].1 != '\\') {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && separator_chars
+                    .first()
+                    .is_some_and(|first| character == *first)
+                && characters[index..]
+                    .iter()
+                    .take(separator_chars.len())
+                    .map(|(_, value)| *value)
+                    .eq(separator_chars.iter().copied()) =>
             {
-                let needle = &rest[1..1 + end];
-                let haystack = values
-                    .get("previous")
-                    .map(Value::to_string)
-                    .unwrap_or_default();
-                return haystack.contains(needle);
+                parts.push(input[start..position].trim().to_owned());
+                let consumed = separator_chars.len();
+                let end = if index + consumed < characters.len() {
+                    characters[index + consumed].0
+                } else {
+                    input.len()
+                };
+                start = end;
+                index += consumed;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    parts.push(input[start..].trim().to_owned());
+    parts
+}
+
+fn find_expression_operator(expression: &str) -> Option<(&'static str, usize)> {
+    let lower = expression.to_ascii_lowercase();
+    for operator in [">=", "<=", "==", "!=", " contains ", " matches ", ">", "<"] {
+        if let Some(position) = lower.find(operator) {
+            return Some((operator, position));
+        }
+    }
+    None
+}
+
+fn validate_json_functions(expression: &str) -> Result<(), String> {
+    for name in ["jsonpath(", "jq("] {
+        let mut rest = expression;
+        while let Some(position) = rest.to_ascii_lowercase().find(name) {
+            let candidate = &rest[position..];
+            let Some(close) = candidate.find(')') else {
+                return Err(format!("{name}) 缺少右括号"));
+            };
+            let inner = &candidate[name.len()..close];
+            let Some(comma) = inner.find(',') else {
+                return Err(
+                    "JSONPath/JQ 函数格式应为 jsonpath(value, \"$.path\") 或 jq(value, \".path\")"
+                        .into(),
+                );
+            };
+            let path = inner[comma + 1..].trim();
+            let Some(path) = path
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .or_else(|| {
+                    path.strip_prefix('\'')
+                        .and_then(|value| value.strip_suffix('\''))
+                })
+            else {
+                return Err(
+                    "JSONPath/JQ 函数格式应为 jsonpath(value, \"$.path\") 或 jq(value, \".path\")"
+                        .into(),
+                );
+            };
+            validate_json_path(path)?;
+            rest = &candidate[close + 1..];
+        }
+    }
+    Ok(())
+}
+
+fn validate_condition_expression(expression: &str) -> Result<(), String> {
+    let expression = expression.trim();
+    if expression.is_empty() {
+        return Err("条件表达式不能为空".into());
+    }
+    validate_json_functions(expression)?;
+    for disjunction in split_top_level(expression, "||") {
+        for atom in split_top_level(&disjunction, "&&") {
+            let atom = atom.trim();
+            if atom.is_empty() {
+                return Err("条件表达式存在空片段".into());
+            }
+            if atom.matches("{{").count() != atom.matches("}}").count() {
+                return Err(format!("条件表达式模板括号不匹配: {atom}"));
+            }
+            if let Some((operator, position)) = find_expression_operator(atom) {
+                let left = atom[..position].trim();
+                let right = atom[position + operator.len()..].trim();
+                if left.is_empty() || right.is_empty() {
+                    return Err(format!("表达式 {operator:?} 两侧不能为空: {atom}"));
+                }
+                if operator.trim() == "matches" {
+                    Regex::new(&clean_comparable(&resolve_static_template(right)))
+                        .map_err(|error| format!("matches 正则非法: {error}"))?;
+                }
             }
         }
     }
-    values
-        .get("previous")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    Ok(())
 }
 
-fn edge_matches(edge: &Value, source_output: Option<&Value>) -> bool {
-    let condition = edge
-        .get("condition")
-        .or_else(|| edge.get("label"))
-        .or_else(|| edge.get("sourceHandle"))
-        .and_then(Value::as_str)
-        .map(|value| value.trim().to_ascii_lowercase());
-    let Some(condition) = condition else {
-        return true;
+fn clean_comparable(value: &str) -> String {
+    value
+        .trim()
+        .trim_matches(|character| character == '"' || character == '\'')
+        .to_owned()
+}
+
+fn resolve_static_template(value: &str) -> String {
+    template_regex().replace_all(value, "value").into_owned()
+}
+
+fn resolve_expression_operand(
+    raw: &str,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> Value {
+    let raw = raw.trim();
+    let lower = raw.to_ascii_lowercase();
+    let function_prefix = if lower.starts_with("jsonpath(") {
+        Some("jsonpath(")
+    } else if lower.starts_with("jq(") {
+        Some("jq(")
+    } else {
+        None
     };
-    match condition.as_str() {
-        "true" | "yes" | "matched" => source_output
-            .and_then(|value| value.get("matched"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        "false" | "no" | "unmatched" => !source_output
-            .and_then(|value| value.get("matched"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        _ => true,
+    if let Some(prefix) = function_prefix
+        && raw.ends_with(')')
+    {
+        let inner = &raw[prefix.len()..raw.len() - 1];
+        if let Some(comma) = inner.rfind(',') {
+            let input = resolve_expression_operand(&inner[..comma], inputs, values);
+            let path = inner[comma + 1..]
+                .trim()
+                .trim_matches(|character| character == '"' || character == '\'');
+            return json_path_value(&input, path);
+        }
     }
+    if let Some(captures) = template_regex().captures(raw)
+        && captures
+            .get(0)
+            .is_some_and(|matched| matched.as_str() == raw)
+    {
+        return resolve_path(&captures[1], inputs, values);
+    }
+    if (raw.starts_with('"') && raw.ends_with('"'))
+        || (raw.starts_with('\'') && raw.ends_with('\''))
+    {
+        return Value::String(raw[1..raw.len().saturating_sub(1)].to_owned());
+    }
+    Value::String(raw.to_owned())
+}
+
+fn compare_numeric(left: &Value, right: &Value, predicate: fn(f64, f64) -> bool) -> bool {
+    let left = value_to_text(left).parse::<f64>();
+    let right = value_to_text(right).parse::<f64>();
+    matches!((left, right), (Ok(left), Ok(right)) if predicate(left, right))
+}
+
+fn evaluate_condition_atom(
+    expression: &str,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> bool {
+    let expression = expression.trim();
+    if let Some((operator, position)) = find_expression_operator(expression) {
+        let left = resolve_expression_operand(&expression[..position], inputs, values);
+        let right =
+            resolve_expression_operand(&expression[position + operator.len()..], inputs, values);
+        let left = value_to_text(&left);
+        let right = value_to_text(&right);
+        return match operator.trim() {
+            "==" => clean_comparable(&left) == clean_comparable(&right),
+            "!=" => clean_comparable(&left) != clean_comparable(&right),
+            ">" => compare_numeric(
+                &Value::String(left),
+                &Value::String(right),
+                |left, right| left > right,
+            ),
+            ">=" => compare_numeric(
+                &Value::String(left),
+                &Value::String(right),
+                |left, right| left >= right,
+            ),
+            "<" => compare_numeric(
+                &Value::String(left),
+                &Value::String(right),
+                |left, right| left < right,
+            ),
+            "<=" => compare_numeric(
+                &Value::String(left),
+                &Value::String(right),
+                |left, right| left <= right,
+            ),
+            "contains" => clean_comparable(&left).contains(&clean_comparable(&right)),
+            "matches" => Regex::new(&clean_comparable(&right))
+                .is_ok_and(|regex| regex.is_match(&clean_comparable(&left))),
+            _ => false,
+        };
+    }
+    let resolved = resolve_expression_operand(expression, inputs, values);
+    let text = value_to_text(&resolved).to_ascii_lowercase();
+    !text.is_empty() && text != "false" && text != "0" && text != "null"
+}
+
+fn evaluate_condition(
+    expression: &str,
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> bool {
+    let expression = expression.trim();
+    if expression.is_empty() {
+        return true;
+    }
+    split_top_level(expression, "||")
+        .into_iter()
+        .any(|disjunction| {
+            split_top_level(&disjunction, "&&")
+                .into_iter()
+                .all(|atom| evaluate_condition_atom(&atom, inputs, values))
+        })
+}
+
+fn condition_branch_hint(edge: &Value) -> Option<bool> {
+    let configured = edge
+        .pointer("/config/branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let label = configured
+        .or_else(|| {
+            edge.get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            edge.get("sourceHandle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })?;
+    match label.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "y" | "matched" | "是" => Some(true),
+        "false" | "no" | "n" | "unmatched" | "否" => Some(false),
+        _ => None,
+    }
+}
+
+fn edge_condition(edge: &Value) -> String {
+    edge.pointer("/config/condition")
+        .or_else(|| edge.pointer("/config/expression"))
+        .map(value_to_text)
+        .unwrap_or_default()
+}
+
+fn source_values(values: &Map<String, Value>, source_output: Option<&Value>) -> Map<String, Value> {
+    let mut source = values.clone();
+    if let Some(output) = source_output {
+        source.insert("previous".into(), output.clone());
+    }
+    source
+}
+
+fn selected_outgoing_edges(
+    source: &Value,
+    outgoing: &[(String, Value)],
+    inputs: &Map<String, Value>,
+    values: &Map<String, Value>,
+    node_outputs: &Map<String, Value>,
+) -> Vec<String> {
+    let source_id = node_id(source);
+    let source_output = node_outputs.get(&source_id);
+    let state = source_values(values, source_output);
+    if node_type(source) == "condition" {
+        let matched = source_output
+            .and_then(|output| output.get("matched"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        for (index, (target, edge)) in outgoing.iter().enumerate() {
+            let allowed = condition_branch_hint(edge).map_or_else(
+                || match index {
+                    0 => matched,
+                    1 => !matched,
+                    _ => false,
+                },
+                |expected| expected == matched,
+            );
+            if allowed {
+                return vec![target.clone()];
+            }
+        }
+        return Vec::new();
+    }
+    let has_conditional = outgoing
+        .iter()
+        .any(|(_, edge)| !edge_condition(edge).is_empty());
+    if !has_conditional {
+        return outgoing.iter().map(|(target, _)| target.clone()).collect();
+    }
+    for (target, edge) in outgoing {
+        let condition = edge_condition(edge);
+        if condition.is_empty() || evaluate_condition(&condition, inputs, &state) {
+            return vec![target.clone()];
+        }
+    }
+    Vec::new()
+}
+
+fn is_failed_output(output: &Value) -> bool {
+    output
+        .get("error")
+        .map(value_to_text)
+        .is_some_and(|error| !error.is_empty())
+        || output
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn join_previous_output(
+    node: &Value,
+    incoming: &[&Value],
+    node_outputs: &Map<String, Value>,
+) -> Result<Value, ApiError> {
+    let upstreams = incoming
+        .iter()
+        .filter_map(|edge| {
+            edge.get("source")
+                .and_then(Value::as_str)
+                .and_then(|source| node_outputs.get(source))
+                .cloned()
+        })
+        .collect::<Vec<_>>();
+    if upstreams.is_empty() {
+        return Ok(Value::Null);
+    }
+    let strategy = config_string(node, "join_strategy").to_ascii_lowercase();
+    let strategy = if strategy.is_empty() {
+        "all_merge"
+    } else {
+        strategy.as_str()
+    };
+    match strategy {
+        "last_by_canvas" => Ok(upstreams.last().cloned().unwrap_or(Value::Null)),
+        "first_non_empty" => Ok(upstreams
+            .iter()
+            .find(|output| {
+                let value = output.get("output").unwrap_or(*output);
+                !value.is_null() && !value_to_text(value).is_empty()
+            })
+            .cloned()
+            .unwrap_or(Value::Null)),
+        "fail_fast" => {
+            if let Some(failed) = upstreams.iter().find(|output| is_failed_output(output)) {
+                return Err(ApiError::BadGateway(format!(
+                    "上游节点失败，汇聚策略 fail_fast 中止: {}",
+                    failed.get("error").map(value_to_text).unwrap_or_default()
+                )));
+            }
+            Ok(merge_upstream_outputs(strategy, &upstreams))
+        }
+        "all_merge" => Ok(merge_upstream_outputs(strategy, &upstreams)),
+        other => Err(ApiError::BadRequest(format!(
+            "节点「{}」使用了未知汇聚策略: {other}",
+            node_label(node)
+        ))),
+    }
+}
+
+fn merge_upstream_outputs(strategy: &str, upstreams: &[Value]) -> Value {
+    let mut merged = Map::new();
+    merged.insert("kind".into(), json!("join"));
+    merged.insert("strategy".into(), json!(strategy));
+    merged.insert("upstreams".into(), Value::Array(upstreams.to_vec()));
+    merged.insert(
+        "output".into(),
+        Value::Array(
+            upstreams
+                .iter()
+                .map(|output| {
+                    output
+                        .get("output")
+                        .cloned()
+                        .unwrap_or_else(|| output.clone())
+                })
+                .collect(),
+        ),
+    );
+    for output in upstreams {
+        if let Value::Object(object) = output {
+            for (key, value) in object {
+                merged.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    Value::Object(merged)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1295,12 +2171,29 @@ async fn execute_workflow_graph(
     inputs: Map<String, Value>,
     approved_hitl: Option<(&str, &str)>,
 ) -> Result<Value, ApiError> {
-    let graph = parse_graph(
-        workflow["graph_json"]
-            .as_str()
-            .ok_or_else(|| ApiError::Internal("workflow graph is missing".into()))?,
-    )?;
+    let graph_raw = workflow["graph_json"]
+        .as_str()
+        .ok_or_else(|| ApiError::Internal("workflow graph is missing".into()))?;
+    let graph = parse_graph(graph_raw)?;
+    validate_graph(&graph)?;
+    let graph_hash = hex::encode(Sha256::digest(graph_raw.as_bytes()));
     let (nodes, edges) = topological_nodes(&graph)?;
+    let node_index = nodes
+        .iter()
+        .map(|node| (node_id(node), node.clone()))
+        .collect::<HashMap<_, _>>();
+    let mut outgoing_edges = HashMap::<String, Vec<(String, Value)>>::new();
+    for edge in &edges {
+        let source = edge["source"].as_str().unwrap_or_default().to_owned();
+        let target = edge["target"].as_str().unwrap_or_default().to_owned();
+        outgoing_edges
+            .entry(source)
+            .or_default()
+            .push((target, edge.clone()));
+    }
+    for outgoing in outgoing_edges.values_mut() {
+        sort_outgoing_edges_by_canvas(outgoing, &node_index);
+    }
     let rows = sqlx::query(
         "SELECT id, node_id, status, COALESCE(output_json, '') AS output_json FROM workflow_node_runs WHERE run_id = ? ORDER BY created_at, id",
     )
@@ -1314,33 +2207,37 @@ async fn execute_workflow_graph(
         let node_id: String = row.get("node_id");
         existing_ids.insert(node_id.clone(), row.get::<String, _>("id"));
         let status: String = row.get("status");
-        let output = serde_json::from_str(&row.get::<String, _>("output_json"))
-            .unwrap_or(Value::Null);
+        let output =
+            serde_json::from_str(&row.get::<String, _>("output_json")).unwrap_or(Value::Null);
         progress.insert(node_id, (status, output));
     }
 
     let mut values = Map::new();
+    for (key, value) in &inputs {
+        values.insert(key.clone(), value.clone());
+    }
+    values.entry("message").or_insert_with(|| json!(""));
+    values.insert("outputs".into(), json!({}));
     let mut outputs = Map::new();
     let mut node_outputs = Map::new();
     let mut executed = Vec::new();
     let mut skipped = Vec::new();
     let mut trace = Vec::new();
-    let mut allowed = BTreeSet::new();
-
-    for (node_key, (status, output)) in &progress {
-        if status != "completed" && status != "skipped" {
-            continue;
-        }
-        let Some(node) = nodes.iter().find(|node| node_id(node) == *node_key) else {
+    for node in &nodes {
+        let node_key = node_id(node);
+        let Some((status, output)) = progress.get(&node_key) else {
             continue;
         };
         if status == "skipped" {
             skipped.push(node_label(node));
             continue;
         }
+        if status != "completed" {
+            continue;
+        }
         executed.push(node_label(node));
-        allowed.insert(node_key.clone());
         node_outputs.insert(node_key.clone(), output.clone());
+        values.insert(node_key.clone(), output.clone());
         if node_type(node) == "output" {
             let key = config_string(node, "output_key");
             outputs.insert(key, output.get("value").cloned().unwrap_or(Value::Null));
@@ -1355,15 +2252,33 @@ async fn execute_workflow_graph(
         }));
         values.insert("previous".into(), output.clone());
     }
-    values.insert("message".into(), inputs.get("message").cloned().unwrap_or(json!("")));
-    for (key, value) in &inputs {
-        values.insert(key.clone(), value.clone());
+    values.insert("outputs".into(), Value::Object(outputs.clone()));
+
+    let mut active_edges = BTreeSet::<(String, String)>::new();
+    for node in &nodes {
+        let source_id = node_id(node);
+        if !progress
+            .get(&source_id)
+            .is_some_and(|(status, _)| status == "completed")
+        {
+            continue;
+        }
+        let outgoing = outgoing_edges.get(&source_id).cloned().unwrap_or_default();
+        for target in selected_outgoing_edges(node, &outgoing, &inputs, &values, &node_outputs) {
+            active_edges.insert((source_id.clone(), target));
+        }
     }
 
     let mut conversation_id = inputs
         .get("conversationId")
         .and_then(Value::as_str)
         .unwrap_or_default()
+        .to_owned();
+    let workflow_project_id = inputs
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
         .to_owned();
 
     for node in nodes {
@@ -1374,15 +2289,11 @@ async fn execute_workflow_graph(
             .iter()
             .filter(|edge| edge["target"].as_str() == Some(node_id_value.as_str()))
             .collect::<Vec<_>>();
-        if kind != "start"
-            && !incoming.is_empty()
-            && !incoming.iter().any(|edge| {
-                edge["source"]
-                    .as_str()
-                    .is_some_and(|source| allowed.contains(source))
-                    && edge_matches(edge, node_outputs.get(edge["source"].as_str().unwrap_or_default()))
-            })
-        {
+        let active = incoming.iter().any(|edge| {
+            let source = edge["source"].as_str().unwrap_or_default();
+            active_edges.contains(&(source.to_owned(), node_id_value.clone()))
+        });
+        if kind != "start" && !incoming.is_empty() && !active {
             if !progress.contains_key(&node_id_value) {
                 skipped.push(label.clone());
                 save_node_run(
@@ -1405,6 +2316,16 @@ async fn execute_workflow_graph(
         {
             continue;
         }
+        if incoming.len() > 1 {
+            let previous = join_previous_output(&node, &incoming, &node_outputs)?;
+            values.insert("previous".into(), previous);
+        } else if let Some(edge) = incoming.first()
+            && let Some(source) = edge["source"].as_str()
+            && let Some(output) = node_outputs.get(source)
+        {
+            values.insert("previous".into(), output.clone());
+        }
+        values.insert("outputs".into(), Value::Object(outputs.clone()));
 
         if let Some((approved_id, comment)) = approved_hitl
             && kind == "hitl"
@@ -1424,7 +2345,7 @@ async fn execute_workflow_graph(
             .await?;
             values.insert("previous".into(), output.clone());
             node_outputs.insert(node_id_value.clone(), output.clone());
-            allowed.insert(node_id_value.clone());
+            values.insert(node_id_value.clone(), output.clone());
             executed.push(label.clone());
             trace.push(json!({
                 "nodeId": node_id_value,
@@ -1434,13 +2355,33 @@ async fn execute_workflow_graph(
                 "error": "",
                 "output": output,
             }));
+            let outgoing = outgoing_edges
+                .get(&node_id_value)
+                .cloned()
+                .unwrap_or_default();
+            for target in selected_outgoing_edges(&node, &outgoing, &inputs, &values, &node_outputs)
+            {
+                active_edges.insert((node_id_value.clone(), target));
+            }
             continue;
         }
 
         let node_input = json!({
+            "nodeId": node_id_value,
+            "nodeType": kind,
+            "label": label,
             "inputs": inputs,
             "previous": values.get("previous").cloned().unwrap_or(Value::Null),
+            "join": {
+                "strategy": if config_string(&node, "join_strategy").is_empty() {
+                    "all_merge".to_owned()
+                } else {
+                    config_string(&node, "join_strategy")
+                },
+                "incoming": incoming.len(),
+            },
         });
+        let started_at = Instant::now();
         let output = match kind.as_str() {
             "start" => json!({
                 "message": inputs.get("message").cloned().unwrap_or(Value::Null),
@@ -1448,16 +2389,17 @@ async fn execute_workflow_graph(
                 "projectId": inputs.get("projectId").cloned().unwrap_or(Value::Null),
             }),
             "agent" => {
-                let instruction = config_string(&node, "instruction");
-                let message = render_template(
-                    if instruction.is_empty() {
-                        "{{input}}"
-                    } else {
-                        &instruction
-                    },
-                    &inputs,
-                    &values,
-                );
+                let upstream = value_to_text(&resolve_node_input(&node, &inputs, &values));
+                let instruction =
+                    render_template(&config_string(&node, "instruction"), &inputs, &values);
+                let instruction = instruction.trim();
+                let message = if instruction.is_empty() {
+                    format!("请基于上游节点输出继续处理：\n{upstream}")
+                } else if upstream.trim().is_empty() {
+                    instruction.to_owned()
+                } else {
+                    format!("上游输入：\n{upstream}\n\n节点指令：\n{instruction}")
+                };
                 let model = config_string(&node, "model");
                 let response = state
                     .runtime
@@ -1466,13 +2408,18 @@ async fn execute_workflow_graph(
                         crate::runtime::ChatRequest {
                             conversation_id: (!conversation_id.is_empty())
                                 .then_some(conversation_id.clone()),
+                            project_id: (conversation_id.is_empty()
+                                && !workflow_project_id.is_empty())
+                            .then_some(workflow_project_id.clone()),
                             message,
                             model: (!model.is_empty()).then_some(model),
                             ..Default::default()
                         },
                     )
                     .await
-                    .map_err(|error| ApiError::BadGateway(format!("workflow agent node failed: {error}")))?;
+                    .map_err(|error| {
+                        ApiError::BadGateway(format!("workflow agent node failed: {error}"))
+                    })?;
                 conversation_id = response.conversation_id.clone();
                 sqlx::query("UPDATE workflow_runs SET conversation_id = ? WHERE id = ?")
                     .bind(&conversation_id)
@@ -1494,17 +2441,57 @@ async fn execute_workflow_graph(
             }
             "tool" => {
                 let tool_name = config_string(&node, "tool_name");
-                let arguments = node
-                    .pointer("/config/arguments")
-                    .map(|value| render_value(value, &inputs, &values))
-                    .unwrap_or_else(|| {
-                        json!({ "previous": values.get("previous").cloned().unwrap_or(Value::Null) })
-                    });
-                let result = state
-                    .runtime
-                    .execute_tool(&tool_name, arguments)
-                    .await
-                    .map_err(|error| ApiError::BadGateway(format!("workflow tool node failed: {error}")))?;
+                let arguments = resolve_tool_arguments(&node, &inputs, &values)?;
+                let timeout_seconds = config_string(&node, "timeout_seconds")
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                let execution = state.runtime.execute_tool_with_context(
+                    &tool_name,
+                    arguments,
+                    Some(owner_user_id),
+                    (!workflow_project_id.is_empty()).then_some(workflow_project_id.as_str()),
+                    &conversation_id,
+                );
+                let result = if timeout_seconds > 0 {
+                    tokio::time::timeout(Duration::from_secs(timeout_seconds), execution)
+                        .await
+                        .map_err(|_| {
+                            ApiError::BadGateway(format!(
+                                "工具节点「{label}」执行超时（{timeout_seconds} 秒）"
+                            ))
+                        })?
+                } else {
+                    execution.await
+                }
+                .map_err(|error| {
+                    ApiError::BadGateway(format!("workflow tool node failed: {error}"))
+                })?;
+                if result.is_error {
+                    let error = if result.content.trim().is_empty() {
+                        "工具返回错误".to_owned()
+                    } else {
+                        result.content.clone()
+                    };
+                    save_node_run(
+                        state,
+                        &existing_ids,
+                        run_id,
+                        &node_id_value,
+                        "failed",
+                        &node_input,
+                        &json!({
+                            "tool_name": tool_name,
+                            "content": result.content,
+                            "is_error": true,
+                            "structured": result.structured,
+                        }),
+                        &error,
+                    )
+                    .await?;
+                    return Err(ApiError::BadGateway(format!(
+                        "工具节点「{label}」执行失败：{error}"
+                    )));
+                }
                 let key = config_string(&node, "output_key");
                 let mut output = json!({
                     "tool_name": tool_name,
@@ -1522,11 +2509,11 @@ async fn execute_workflow_graph(
                 let expression = config_string(&node, "expression");
                 json!({
                     "expression": expression,
-                    "matched": evaluate_condition(&expression, &values),
+                    "matched": evaluate_condition(&expression, &inputs, &values),
                 })
             }
             "hitl" => {
-                let prompt = config_string(&node, "prompt");
+                let prompt = resolve_hitl_prompt(&node, &inputs, &values);
                 let output = json!({
                     "workflowId": workflow["id"],
                     "workflowName": workflow["name"],
@@ -1544,6 +2531,7 @@ async fn execute_workflow_graph(
                         "label": label,
                         "prompt": prompt,
                     },
+                    "graphHash": graph_hash,
                     "engine": "rust-native-workflow",
                 });
                 save_node_run(
@@ -1576,27 +2564,40 @@ async fn execute_workflow_graph(
             }
             "output" => {
                 let key = config_string(&node, "output_key");
-                let source = config_string(&node, "source");
-                let value = node
-                    .pointer("/config/static_value")
+                let static_value = node.pointer("/config/static_value").filter(|value| {
+                    !value.is_null()
+                        && !(value.is_string()
+                            && value.as_str().unwrap_or_default().trim().is_empty())
+                });
+                let value = static_value
                     .cloned()
-                    .or_else(|| {
-                        if source.is_empty() {
-                            None
-                        } else {
-                            values.get(&source).cloned()
-                        }
-                    })
-                    .or_else(|| values.get("previous").cloned())
-                    .unwrap_or(Value::Null);
+                    .unwrap_or_else(|| resolve_output_source(&node, &inputs, &values));
                 outputs.insert(key.clone(), value.clone());
                 json!({ "output_key": key, "value": value })
             }
-            "end" => json!({
-                "result": values.get("previous").cloned().unwrap_or(Value::Null)
-            }),
-            _ => return Err(ApiError::BadRequest(format!("unsupported workflow node type: {kind}"))),
+            "end" => {
+                let value = if let Some(binding) = config_binding(&node, &["result_binding"]) {
+                    resolve_binding(&binding, &inputs, &values)
+                } else {
+                    resolve_output_source(&node, &inputs, &values)
+                };
+                json!({ "result": value })
+            }
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "unsupported workflow node type: {kind}"
+                )));
+            }
         };
+
+        let mut output = output;
+        if let Value::Object(object) = &mut output {
+            object.insert(
+                "duration_ms".into(),
+                json!(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
+            );
+            object.insert("status".into(), json!("completed"));
+        }
 
         save_node_run(
             state,
@@ -1611,7 +2612,19 @@ async fn execute_workflow_graph(
         .await?;
         values.insert("previous".into(), output.clone());
         node_outputs.insert(node_id_value.clone(), output.clone());
-        allowed.insert(node_id_value.clone());
+        values.insert(node_id_value.clone(), output.clone());
+        if kind == "output" {
+            let key = config_string(&node, "output_key");
+            outputs.insert(key, output.get("value").cloned().unwrap_or(Value::Null));
+        }
+        values.insert("outputs".into(), Value::Object(outputs.clone()));
+        let outgoing = outgoing_edges
+            .get(&node_id_value)
+            .cloned()
+            .unwrap_or_default();
+        for target in selected_outgoing_edges(&node, &outgoing, &inputs, &values, &node_outputs) {
+            active_edges.insert((node_id_value.clone(), target));
+        }
         executed.push(label.clone());
         trace.push(json!({
             "nodeId": node_id_value,
@@ -1623,7 +2636,7 @@ async fn execute_workflow_graph(
         }));
     }
 
-    let final_output = progress_snapshot(
+    let mut final_output = progress_snapshot(
         workflow,
         run_id,
         "completed",
@@ -1634,6 +2647,7 @@ async fn execute_workflow_graph(
         &trace,
         None,
     );
+    final_output["graphHash"] = json!(graph_hash);
     let now = crate::db::sqlite_time_now();
     sqlx::query(
         "UPDATE workflow_runs SET status = 'completed', output_json = ?, error = '', pending_hitl_node_id = NULL, pending_hitl_json = NULL, finished_at = ? WHERE id = ?",
@@ -1705,7 +2719,12 @@ pub async fn run_workflow(
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
     )
-    .bind(inputs.get("projectId").and_then(Value::as_str).unwrap_or_default())
+    .bind(
+        inputs
+            .get("projectId")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
     .bind(Value::Object(inputs.clone()).to_string())
     .bind(&now)
     .execute(state.db.pool())
@@ -1794,6 +2813,28 @@ pub async fn resume_workflow_run(
     let workflow = get_definition_row(&state, run["workflow_id"].as_str().unwrap_or_default())
         .await?
         .ok_or_else(|| ApiError::NotFound("工作流不存在".into()))?;
+    if let Some(saved_hash) = run["pending_hitl_json"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|snapshot| {
+            snapshot
+                .get("graphHash")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+    {
+        let current_hash = hex::encode(Sha256::digest(
+            workflow["graph_json"]
+                .as_str()
+                .unwrap_or_default()
+                .as_bytes(),
+        ));
+        if saved_hash != current_hash {
+            return Err(ApiError::Conflict(
+                "工作流定义已在等待审批期间变更，拒绝在未经验证的新图上恢复运行".into(),
+            ));
+        }
+    }
     let inputs: Map<String, Value> = run["input_json"]
         .as_str()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -1828,4 +2869,85 @@ pub async fn resume_workflow_run(
         "awaitingHitl": output["status"] == "awaiting_hitl",
         "output": output,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_and_inputs_paths_share_the_same_root() {
+        let inputs = json!({
+            "message": "runner",
+            "target": { "host": "example.test" }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let values = inputs.clone();
+        assert_eq!(
+            resolve_path("input.target.host", &inputs, &values),
+            json!("example.test")
+        );
+        assert_eq!(
+            resolve_path("inputs.target.host", &inputs, &values),
+            json!("example.test")
+        );
+        assert_eq!(
+            resolve_path("input", &inputs, &values),
+            Value::Object(inputs.clone())
+        );
+    }
+
+    #[test]
+    fn topological_order_uses_canvas_position_then_id() {
+        let graph = json!({
+            "nodes": [
+                { "id": "late", "type": "tool", "position": { "x": 0, "y": 20 } },
+                { "id": "early-b", "type": "tool", "position": { "x": 10, "y": 0 } },
+                { "id": "early-a", "type": "tool", "position": { "x": 0, "y": 0 } }
+            ],
+            "edges": []
+        });
+        let (nodes, _) = topological_nodes(&graph).unwrap();
+        let ids = nodes.iter().map(node_id).collect::<Vec<_>>();
+        assert_eq!(ids, ["early-a", "early-b", "late"]);
+    }
+
+    #[test]
+    fn evaluates_boolean_arithmetic_and_matches_expressions() {
+        let inputs = json!({ "count": 3, "status": "ok", "name": "web-prod" })
+            .as_object()
+            .cloned()
+            .unwrap();
+        let values = inputs.clone();
+        assert!(evaluate_condition(
+            "{{count}} >= 2 && {{status}} == \"ok\" || {{status}} == \"forced\"",
+            &inputs,
+            &values
+        ));
+        assert!(evaluate_condition(
+            "{{name}} matches \"web-.*\" && {{count}} != 4",
+            &inputs,
+            &values
+        ));
+        assert!(!evaluate_condition("{{count}} < 2", &inputs, &values));
+    }
+
+    #[test]
+    fn workflow_ids_use_strict_rules_for_new_ids_and_safe_rules_for_packages() {
+        assert!(valid_workflow_id("workflow-01"));
+        assert!(valid_workflow_id("流程_01"));
+        assert!(!valid_workflow_id(""));
+        assert!(!valid_workflow_id(" workflow"));
+        assert!(!valid_workflow_id("workflow.v2"));
+        assert!(!valid_workflow_id("-workflow"));
+
+        assert!(safe_package_workflow_id("legacy.workflow v2"));
+        assert!(safe_package_workflow_id("workflow-01"));
+        assert!(!safe_package_workflow_id(""));
+        assert!(!safe_package_workflow_id("workflows/sub"));
+        assert!(!safe_package_workflow_id("windows\\path"));
+        assert!(!safe_package_workflow_id("line\nbreak"));
+    }
 }

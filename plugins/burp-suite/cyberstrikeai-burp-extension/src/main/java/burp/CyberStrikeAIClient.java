@@ -40,7 +40,7 @@ final class CyberStrikeAIClient {
     }
 
     enum AgentMode {
-        SINGLE("Pi Single", "/api/eino-agent/stream", null),
+        SINGLE("Single Agent", "/api/agent/stream", null),
         DEEP("Deep (DeepAgent)", "/api/multi-agent/stream", "deep"),
         PLAN_EXECUTE("Plan-Execute", "/api/multi-agent/stream", "plan_execute"),
         SUPERVISOR("Supervisor", "/api/multi-agent/stream", "supervisor");

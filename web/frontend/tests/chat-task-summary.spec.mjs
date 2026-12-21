@@ -6,7 +6,7 @@ const summary = `## 检查结果\n\n${summaryStart}\n\n` + Array.from({ length: 
 function processDetails(text) {
     const details = [];
     for (let i = 1; i <= 24; i++) {
-        details.push({ eventType: 'iteration', message: `第 ${i} 轮`, data: { iteration: i, piScope: 'main' } });
+        details.push({ eventType: 'iteration', message: `第 ${i} 轮`, data: { iteration: i, agentScope: 'main' } });
         details.push({ eventType: 'tool_call', data: { toolCallId: `call-${i}`, agentName: 'main', toolName: 'read_file', argumentsObj: { path: 'fixture.txt' } } });
         details.push({ eventType: 'tool_result', message: 'fixture evidence', data: { toolCallId: `call-${i}`, result: 'fixture evidence', success: true } });
     }

@@ -32,12 +32,7 @@ pub(crate) fn unknown_tool_message(name: &str, tools: &[ToolSpec]) -> String {
         .map(|tool| (similarity(name, &tool.name), tool.name.as_str()))
         .filter(|(score, _)| *score > 0)
         .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| left.1.cmp(right.1))
-    });
+    ranked.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
     let suggestions = ranked
         .into_iter()
         .take(3)
@@ -153,17 +148,16 @@ mod tests {
 
         let repaired = repair_orphaned_tool_results(&messages);
 
-        assert!(!repaired
-            .iter()
-            .any(|message| message.role == Role::Tool && message.tool_call_id.as_deref() == Some("orphan")));
-        assert!(repaired
-            .iter()
-            .any(|message| message.role == Role::Tool && message.tool_call_id.as_deref() == Some("known")));
+        assert!(!repaired.iter().any(|message| message.role == Role::Tool
+            && message.tool_call_id.as_deref() == Some("orphan")));
+        assert!(repaired.iter().any(|message| message.role == Role::Tool
+            && message.tool_call_id.as_deref() == Some("known")));
     }
 
     #[test]
     fn suggests_similar_tools_for_an_unknown_tool() {
-        let message = unknown_tool_message("web_serch", &[spec("web_search"), spec("asset_search")]);
+        let message =
+            unknown_tool_message("web_serch", &[spec("web_search"), spec("asset_search")]);
         assert!(message.starts_with("unknown tool: web_serch"));
         assert!(message.contains("`web_search`"));
     }

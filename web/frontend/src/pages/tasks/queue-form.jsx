@@ -171,7 +171,7 @@ export default function QueueFormModal({ visible, onCancel, onCreated }) {
                         optionList={agentModeOptions(t)}
                         onChange={value => update({ agentMode: value })}
                     />
-                    <Text type="tertiary" size="small">{t('batchImportModal.agentModeHint', null, '与对话页一致：Pi 单代理，或 Deep / Plan-Execute / Supervisor（后三种需已启用多代理）。')}</Text>
+                    <Text type="tertiary" size="small">{t('batchImportModal.agentModeHint', null, '与对话页一致：单代理，或 Deep / Plan-Execute / Supervisor（后三种需已启用多代理）。')}</Text>
                 </div>
             </div>
 

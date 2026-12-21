@@ -1,6 +1,9 @@
 /** 工作流页私有工具：图解析、节点字典、运行状态、工作流包错误码映射。 */
 
+import { errorMessage as errText, errorProp } from '../../lib/http.js';
 import { translate } from '../../lib/messages.js';
+
+export { errText, errorProp };
 
 const NODE_TYPE_VALUES = ['start', 'tool', 'agent', 'condition', 'hitl', 'output', 'end'];
 
@@ -145,28 +148,6 @@ export function shortHash(value, size = 12) {
     return body.length > size ? `${body.slice(0, size)}…` : body;
 }
 
-export function errText(error, fallback = translate('common.failed', null, '操作失败')) {
-    if (!error) return fallback;
-    if (typeof error === 'string') return error;
-    const payload = error.payload;
-    if (payload && typeof payload === 'object') {
-        const body = payload.error;
-        if (typeof body === 'string' && body) return body;
-        if (body && typeof body === 'object') {
-            const message = typeof body.message === 'string' ? body.message : '';
-            const code = typeof body.code === 'string' ? body.code : '';
-            if (message) return code ? `${message}（${code}）` : message;
-        }
-        if (typeof payload.message === 'string' && payload.message) return payload.message;
-    }
-    if (typeof error.message === 'string' && error.message && error.message !== '[object Object]') return error.message;
-    return fallback;
-}
-
-export function errorProp(error, fallback = translate('common.loadFailed', null, '加载失败')) {
-    if (!error) return null;
-    return { message: errText(error, fallback) };
-}
 
 export function packageErrorCode(error) {
     const body = error?.payload?.error;

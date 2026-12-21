@@ -17,11 +17,7 @@ pub enum ToolError {
 
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError>;
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError>;
 }
 
 pub trait ToolApprovalPolicy: Send + Sync {
@@ -219,11 +215,7 @@ where
     F: Fn(ToolCall, ToolContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<ToolResult, ToolError>> + Send + 'static,
 {
-    async fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, call: ToolCall, context: ToolContext) -> Result<ToolResult, ToolError> {
         (self.0)(call, context).await
     }
 }
@@ -239,11 +231,7 @@ impl ToolRegistry {
         Self::default()
     }
 
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        tool: Arc<dyn ToolExecutor>,
-    ) -> &mut Self {
+    pub fn register(&mut self, name: impl Into<String>, tool: Arc<dyn ToolExecutor>) -> &mut Self {
         self.tools.insert(name.into(), tool);
         self
     }

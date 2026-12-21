@@ -93,21 +93,18 @@ export function formatNumber(value, locale = currentLanguage()) {
     return number.toLocaleString(locale);
 }
 
-export function formatDuration(seconds) {
-    const value = Number(seconds);
-    if (!Number.isFinite(value) || value < 0) return '—';
-    if (value < 1) return `${Math.round(value * 1000)} ms`;
-    if (value < 60) return `${value.toFixed(1)} s`;
-    const minutes = Math.floor(value / 60);
-    const rest = Math.round(value % 60);
-    if (minutes < 60) return `${minutes}m ${rest}s`;
-    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-}
-
 export function formatPercent(value, digits = 1) {
     const number = Number(value);
     if (!Number.isFinite(number)) return '—';
     return `${(number * (number <= 1 ? 100 : 1)).toFixed(digits)}%`;
+}
+
+export function percentOf(count, total, digits = 0) {
+    const value = Number(count) || 0;
+    const base = Number(total) || 0;
+    if (base <= 0) return 0;
+    const factor = 10 ** digits;
+    return Math.round((value / base) * 100 * factor) / factor;
 }
 
 export function severityColor(severity) {
@@ -121,12 +118,4 @@ export function statusColor(status) {
 export function truncate(text, length = 120) {
     const value = String(text ?? '');
     return value.length > length ? `${value.slice(0, length)}…` : value;
-}
-
-export function humanizeKey(key) {
-    return String(key || '')
-        .replace(/[_-]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .replace(/^\w/, match => match.toUpperCase());
 }

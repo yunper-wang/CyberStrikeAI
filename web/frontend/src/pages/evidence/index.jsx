@@ -10,12 +10,17 @@ import { useResource } from '../../components/hooks';
 import { ErrorBanner, PageHeader, SectionCard, toastSuccess } from '../../components/ui';
 
 const ROLE_COLORS = { baseline: 'grey', proof: 'red', verification: 'green', supporting: 'blue' };
+const LEGACY_SOURCE_ALIASES = {
+    pi_provider_hook: 'agent_provider_hook',
+    pi_native_provider: 'agent_native_provider'
+};
+const normalizeEvidenceSource = source => LEGACY_SOURCE_ALIASES[source] || source;
 const CAPTURE_MODE_COLORS = {
     direct_http: 'green',
     tool_stdout_bridge: 'orange',
     external_import: 'purple',
     web_fetch: 'cyan',
-    pi_provider_hook: 'blue',
+    agent_provider_hook: 'blue',
     go_http_transport: 'indigo'
 };
 
@@ -95,9 +100,9 @@ export function EvidencePanel({ vulnerabilityId = '', conversationId = '', asses
         tool_stdout_bridge: t('evidence.captureStdoutBridge', null, '工具输出解析'),
         external_import: t('evidence.captureExternalImport', null, '外部插件导入'),
         web_fetch: t('evidence.captureWebFetch', null, '公开网页抓取'),
-        pi_provider_hook: t('evidence.capturePiHook', null, 'Pi 原生回调'),
+        agent_provider_hook: t('evidence.captureAgentHook', null, 'Agent 原生回调'),
         go_http_transport: t('evidence.captureGoTransport', null, 'Go HTTP 传输')
-    }[value] || value || '-');
+    }[normalizeEvidenceSource(value)] || normalizeEvidenceSource(value) || '-');
 
     const open = async id => {
         setError(null);
@@ -311,7 +316,7 @@ export function EvidencePanel({ vulnerabilityId = '', conversationId = '', asses
         <SideSheet visible={!!selected} title={t('evidence.detailTitle', null, '记录详情')} width="min(850px, 100vw)" onCancel={() => setSelected(null)}>
             {selected && <>
                 <Typography.Paragraph style={{ overflowWrap: 'anywhere' }}>
-                    {selected.record.id} · {selected.record.source}
+                    {selected.record.id} · {normalizeEvidenceSource(selected.record.source)}
                     {selected.record.provenance?.capture_mode ? ` · ${captureModeLabel(selected.record.provenance.capture_mode)}` : ''}<br />
                     {selected.record.url}<br />
                     SHA-256：{selected.record.sha256}
@@ -331,8 +336,8 @@ export function EvidencePanel({ vulnerabilityId = '', conversationId = '', asses
                 {selected.record.truncated && (
                     <Banner type="warning" closeIcon={null} description={t('evidence.truncatedHint', null, '正文达到保存上限；此记录包含截断标记，不能当作完整数据包。')} />
                 )}
-                {selected.record.source === 'pi_native_provider' && (
-                    <Banner type="info" closeIcon={null} description={t('evidence.piNativeHint', null, '使用 Pi 原生回调：请求 payload、响应状态、provider 流事件及最终会话结果。事件不是逐字节 SSE。')} />
+                {normalizeEvidenceSource(selected.record.source) === 'agent_native_provider' && (
+                    <Banner type="info" closeIcon={null} description={t('evidence.agentNativeHint', null, '使用 Agent 原生回调：请求 payload、响应状态、provider 流事件及最终会话结果。事件不是逐字节 SSE。')} />
                 )}
                 <Space wrap>
                     <Button onClick={() => downloadFile(`/evidence/${selected.record.id}/export`)}>{t('evidence.exportRedacted', null, '导出脱敏记录')}</Button>

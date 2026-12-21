@@ -5,7 +5,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::auth::ALL_PERMISSIONS;
-use crate::db::{sqlite_time_now, Database, DatabaseError};
+use crate::db::{Database, DatabaseError, sqlite_time_now};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,7 +84,9 @@ impl Database {
             roles.push(RbacRole {
                 id,
                 name: row.get("name"),
-                description: row.get::<Option<String>, _>("description").unwrap_or_default(),
+                description: row
+                    .get::<Option<String>, _>("description")
+                    .unwrap_or_default(),
                 scope: row.get("scope"),
                 is_system: row.get::<i64, _>("is_system") != 0,
                 permissions,
@@ -117,7 +119,9 @@ impl Database {
         Ok(Some(RbacRole {
             id: row.get("id"),
             name: row.get("name"),
-            description: row.get::<Option<String>, _>("description").unwrap_or_default(),
+            description: row
+                .get::<Option<String>, _>("description")
+                .unwrap_or_default(),
             scope: row.get("scope"),
             is_system: row.get::<i64, _>("is_system") != 0,
             permissions,
@@ -268,7 +272,9 @@ impl Database {
             users.push(RbacUser {
                 id,
                 username: row.get("username"),
-                display_name: row.get::<Option<String>, _>("display_name").unwrap_or_default(),
+                display_name: row
+                    .get::<Option<String>, _>("display_name")
+                    .unwrap_or_default(),
                 enabled: row.get::<i64, _>("enabled") != 0,
                 is_builtin: row.get::<i64, _>("is_builtin") != 0,
                 roles,
@@ -301,7 +307,9 @@ impl Database {
         Ok(Some(RbacUser {
             id: row.get("id"),
             username: row.get("username"),
-            display_name: row.get::<Option<String>, _>("display_name").unwrap_or_default(),
+            display_name: row
+                .get::<Option<String>, _>("display_name")
+                .unwrap_or_default(),
             enabled: row.get::<i64, _>("enabled") != 0,
             is_builtin: row.get::<i64, _>("is_builtin") != 0,
             roles,
@@ -532,10 +540,7 @@ impl Database {
         ))
     }
 
-    pub async fn delete_rbac_assignment(
-        &self,
-        id: &str,
-    ) -> Result<RbacAssignment, DatabaseError> {
+    pub async fn delete_rbac_assignment(&self, id: &str) -> Result<RbacAssignment, DatabaseError> {
         let row = sqlx::query(
             r#"
             SELECT id, user_id, resource_type, resource_id, created_at
@@ -652,8 +657,9 @@ impl Database {
     ) -> Result<i64, DatabaseError> {
         let pattern = format!("%{query}%");
         let count = match resource_type {
-            "" => sqlx::query_scalar(
-                r#"
+            "" => {
+                sqlx::query_scalar(
+                    r#"
                 SELECT
                     (SELECT COUNT(*) FROM projects WHERE name LIKE ? OR id LIKE ?) +
                     (SELECT COUNT(*) FROM conversations WHERE title LIKE ? OR id LIKE ?) +
@@ -661,28 +667,25 @@ impl Database {
                     (SELECT COUNT(*) FROM vulnerabilities WHERE title LIKE ? OR id LIKE ?) +
                     (SELECT COUNT(*) FROM workflow_definitions WHERE name LIKE ? OR id LIKE ?)
                 "#,
-            )
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .fetch_one(self.pool())
-            .await?,
+                )
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .fetch_one(self.pool())
+                .await?
+            }
             "project" => count_table(self, "projects", "name", &pattern).await?,
             "conversation" => count_table(self, "conversations", "title", &pattern).await?,
             "asset" => count_table(self, "assets", "host", &pattern).await?,
-            "vulnerability" => {
-                count_table(self, "vulnerabilities", "title", &pattern).await?
-            }
-            "workflow" => {
-                count_table(self, "workflow_definitions", "name", &pattern).await?
-            }
+            "vulnerability" => count_table(self, "vulnerabilities", "title", &pattern).await?,
+            "workflow" => count_table(self, "workflow_definitions", "name", &pattern).await?,
             _ => {
                 return Err(DatabaseError::Invalid(format!(
                     "unsupported resource type: {resource_type}"
@@ -692,10 +695,7 @@ impl Database {
         Ok(count)
     }
 
-    async fn validate_role_ids(
-        &self,
-        roles: &[String],
-    ) -> Result<Vec<String>, DatabaseError> {
+    async fn validate_role_ids(&self, roles: &[String]) -> Result<Vec<String>, DatabaseError> {
         let mut normalized = Vec::new();
         for role in roles {
             let role = role.trim();
@@ -715,10 +715,7 @@ impl Database {
         Ok(normalized)
     }
 
-    async fn detect_resource_type(
-        &self,
-        id: &str,
-    ) -> Result<Option<&'static str>, DatabaseError> {
+    async fn detect_resource_type(&self, id: &str) -> Result<Option<&'static str>, DatabaseError> {
         let found = sqlx::query_scalar::<_, String>(
             r#"
             SELECT resource_type FROM (

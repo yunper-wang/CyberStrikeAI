@@ -5,25 +5,18 @@ import { Banner, Button, Empty, Progress, RadioGroup, Space, Typography } from '
 import { IconArrowRight, IconBolt, IconRefresh, IconSearch } from '@douyinfe/semi-icons';
 import { api } from '../../lib/http';
 import { useAuth } from '../../lib/auth';
-import { formatNumber, relativeTime } from '../../lib/format';
+import { formatNumber, percentOf, relativeTime } from '../../lib/format';
 import { useT } from '../../lib/i18n';
 import { useResource } from '../../components/hooks';
 import {
     DataTable, ErrorBanner, PageHeader, SectionCard, StatGrid
 } from '../../components/ui';
-import { ProtocolTag, RiskTag, TooltipText } from '../asset-library/components/AssetBits';
-import { sourceLabel } from '../asset-library/components/assetConstants';
-import { assetTargetLabel } from '../asset-library/components/assetTarget';
+import { ProtocolTag, RiskTag, TooltipText } from '../../components/assets/AssetBits';
+import { sourceLabel } from '../../components/assets/assetConstants';
+import { assetTargetLabel } from '../../components/assets/assetTarget';
 import './page.css';
 
 const { Text } = Typography;
-
-function percentOf(count, total) {
-    const value = Number(count || 0);
-    const base = Number(total || 0);
-    if (!base) return 0;
-    return Math.round((value / base) * 1000) / 10;
-}
 
 export default function AssetOverviewPage() {
     const t = useT();
@@ -87,7 +80,7 @@ export default function AssetOverviewPage() {
             id: 'recent',
             label: t('assets.recentCount', null, '近 7 天发现'),
             value: formatNumber(stats.recent || 0),
-            detail: t('assets.recentShare', { percent: percentOf(stats.recent, stats.total) }, `占当前资产总量的 ${percentOf(stats.recent, stats.total)}%`),
+            detail: t('assets.recentShare', { percent: percentOf(stats.recent, stats.total, 1) }, `占当前资产总量的 ${percentOf(stats.recent, stats.total, 1)}%`),
             loading: statsRes.loading
         }
     ];
@@ -96,7 +89,7 @@ export default function AssetOverviewPage() {
         const params = new URLSearchParams({ id: asset.id });
         if (asset.project_id) params.set('project_id', asset.project_id);
         else params.set('scope', 'unassigned');
-        navigate(`/asset-library?${params}`);
+        navigate(`/assets?tab=library&${params}`);
     };
 
     const columns = [
@@ -169,16 +162,16 @@ export default function AssetOverviewPage() {
                         <Button icon={<IconRefresh />} onClick={() => { statsRes.reload(); recentRes.reload(); }}>
                             {t('common.refresh', null, '刷新')}
                         </Button>
-                        <Button icon={<IconArrowRight />} onClick={() => navigate('/asset-library')}>
+                        <Button icon={<IconArrowRight />} onClick={() => navigate('/assets?tab=library')}>
                             {t('assets.viewLibrary', null, '查看资产库')}
                         </Button>
                         {canASM && (
-                            <Button icon={<IconBolt />} onClick={() => navigate('/asm-scan')}>
+                            <Button icon={<IconBolt />} onClick={() => navigate('/assets?tab=asm')}>
                                 {t('nav.asmScan', null, 'ASM 扫描')}
                             </Button>
                         )}
                         {canCollect && (
-                            <Button theme="solid" type="primary" icon={<IconSearch />} onClick={() => navigate('/info-collect')}>
+                            <Button theme="solid" type="primary" icon={<IconSearch />} onClick={() => navigate('/assets?tab=collection')}>
                                 {t('nav.infoCollect', null, '信息收集')}
                             </Button>
                         )}
@@ -208,7 +201,7 @@ export default function AssetOverviewPage() {
                     ) : (
                         <div className="asset-overview-bars">
                             {protocols.map(item => {
-                                const percent = percentOf(item.count, stats.total || protocolTotal);
+                                const percent = percentOf(item.count, stats.total || protocolTotal, 1);
                                 return (
                                     <div className="asset-overview-bar-row" key={item.name}>
                                         <Text size="small" className="asset-overview-bar-label">
@@ -270,7 +263,7 @@ export default function AssetOverviewPage() {
                 title={t('assets.recentAssets', null, '最近资产')}
                 description={t('assets.recentNote')}
                 extra={(
-                    <Button theme="borderless" onClick={() => navigate('/asset-library')}>
+                    <Button theme="borderless" onClick={() => navigate('/assets?tab=library')}>
                         {t('assets.viewLibrary', null, '查看资产库')}
                     </Button>
                 )}

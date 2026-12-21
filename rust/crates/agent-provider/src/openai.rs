@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -116,7 +116,7 @@ impl ModelProvider for OpenAIProvider {
             return Err(ProviderError::http_status(
                 "OpenAI",
                 status.as_u16(),
-                truncate_text(&text, MAX_ERROR_CHARS)
+                truncate_text(&text, MAX_ERROR_CHARS),
             ));
         }
 
@@ -224,8 +224,9 @@ impl StreamState {
                 truncate_text(&error.to_string(), MAX_ERROR_CHARS)
             )));
         }
-        let chunk: ChatChunk = serde_json::from_value(value)
-            .map_err(|error| ProviderError::Protocol(format!("invalid OpenAI stream chunk: {error}")))?;
+        let chunk: ChatChunk = serde_json::from_value(value).map_err(|error| {
+            ProviderError::Protocol(format!("invalid OpenAI stream chunk: {error}"))
+        })?;
 
         let mut events = Vec::new();
         if let Some(usage) = chunk.usage {
@@ -554,8 +555,7 @@ fn same_origin_redirects() -> Policy {
         if let Some(previous) = attempt.previous().last() {
             let same_origin = previous.scheme() == attempt.url().scheme()
                 && previous.host_str() == attempt.url().host_str()
-                && previous.port_or_known_default()
-                    == attempt.url().port_or_known_default();
+                && previous.port_or_known_default() == attempt.url().port_or_known_default();
             if !same_origin {
                 return attempt.error("cross-origin redirect blocked");
             }

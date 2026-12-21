@@ -1,102 +1,48 @@
-/** MCP 工具配置：内置/外部工具清单、启用状态与保存（PUT /config + POST /config/apply）。 */
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+/** MCP 工具配置：共享工具清单、启用状态与保存（PUT /config + POST /config/apply）。 */
+import { useState } from 'react';
 import { Button, Checkbox, Input, Select, Space, Switch, Tag, Typography } from '@douyinfe/semi-ui';
 import { IconRefresh, IconSearch } from '@douyinfe/semi-icons';
-import { DataTable, ErrorBanner, SectionCard, toastError, toastSuccess } from '../../components/ui';
-import { useDebounced, useResource } from '../../components/hooks';
-import { api } from '../../lib/http';
+import { DataTable, ErrorBanner, SectionCard } from '../../components/ui';
+import { useToolConfigDraft } from '../../components/use-tool-config';
+import { useAuth } from '../../lib/auth';
 import { useT } from '../../lib/i18n';
-import { toolKeyOf, sourceLabel } from './utils';
+import { sourceLabel } from './utils';
 
 const { Text } = Typography;
 
 export default function ToolsPanel({ canWrite, refreshKey = 0 }) {
     const t = useT();
-    const [page, setPage] = useState(1);
-    const [pageSize, setPageSize] = useState(20);
-    const [searchInput, setSearchInput] = useState('');
-    const search = useDebounced(searchInput, 350);
-    const [filter, setFilter] = useState('all');
+    const { hasPermission } = useAuth();
+    const canRead = hasPermission('config:read') || hasPermission('mcp:read');
     const [includeExternal, setIncludeExternal] = useState(true);
-    const [drafts, setDrafts] = useState({});
-    const [saving, setSaving] = useState(false);
-    const catalogRef = useRef(new Map());
-
-    const list = useResource(
-        () => api.get('/config/tools', {
-            page,
-            page_size: pageSize,
-            search,
-            tool_filter: filter === 'all' ? '' : filter,
-            include_external: includeExternal ? '' : '0'
-        }),
-        [page, pageSize, search, filter, includeExternal, refreshKey]
-    );
-
-    const tools = list.data?.tools || [];
-    const total = Number(list.data?.total) || 0;
-    const deferredTools = useDeferredValue(tools);
-
-    useEffect(() => {
-        (tools || []).forEach(tool => catalogRef.current.set(toolKeyOf(tool), tool));
-    }, [tools]);
-
-    const dirtyKeys = useMemo(() => Object.keys(drafts), [drafts]);
-
-    const displayEnabled = useCallback(
-        tool => (Object.prototype.hasOwnProperty.call(drafts, toolKeyOf(tool)) ? drafts[toolKeyOf(tool)] : tool.enabled),
-        [drafts]
-    );
-
-    const setDraft = useCallback((tool, enabled) => {
-        const key = toolKeyOf(tool);
-        setDrafts(prev => {
-            const next = { ...prev };
-            if (enabled === tool.enabled) delete next[key];
-            else next[key] = enabled;
-            return next;
-        });
-    }, []);
-
-    const setAllOnPage = useCallback((enabled) => {
-        setDrafts(prev => {
-            const next = { ...prev };
-            (tools || []).forEach(raw => {
-                const key = toolKeyOf(raw);
-                if (raw.enabled === enabled) delete next[key];
-                else next[key] = enabled;
-            });
-            return next;
-        });
-    }, [tools]);
-
-    const resetDrafts = useCallback(() => setDrafts({}), []);
-
-    const save = useCallback(async () => {
-        const entries = Object.entries(drafts);
-        if (!entries.length) return;
-        setSaving(true);
-        try {
-            const payload = entries.map(([key, enabled]) => {
-                const meta = catalogRef.current.get(key);
-                return {
-                    name: meta?.name || key.split('::').pop() || key,
-                    enabled,
-                    is_external: Boolean(meta?.is_external),
-                    external_mcp: meta?.external_mcp || ''
-                };
-            });
-            await api.put('/config', { tools: payload });
-            await api.post('/config/apply', {});
-            toastSuccess(t('mcp.toolsConfigSaved', null, '工具配置已成功保存'));
-            setDrafts({});
-            list.reload({ silent: true });
-        } catch (error) {
-            toastError(error, t('mcp.saveToolsConfigFailed', null, '保存工具配置失败'));
-        } finally {
-            setSaving(false);
-        }
-    }, [drafts, list.reload, t]); // eslint-disable-line react-hooks/exhaustive-deps
+    const {
+        page,
+        pageSize,
+        setPage,
+        setPageSize,
+        searchInput,
+        setSearchInput,
+        filter,
+        setFilter,
+        rows,
+        data,
+        loading,
+        error,
+        reload,
+        dirtyCount,
+        saving,
+        toggle,
+        toggleMany,
+        reset,
+        save
+    } = useToolConfigDraft({
+        canRead,
+        canWrite,
+        includeExternal,
+        refreshKey,
+        savedMessage: t('mcp.toolsConfigSaved', null, '工具配置已成功保存'),
+        failedMessage: t('mcp.saveToolsConfigFailed', null, '保存工具配置失败')
+    });
 
     const columns = [
         {
@@ -119,9 +65,9 @@ export default function ToolsPanel({ canWrite, refreshKey = 0 }) {
             render: (value, record) => (
                 <Switch
                     size="small"
-                    checked={displayEnabled(record)}
-                    disabled={!canWrite}
-                    onChange={checked => setDraft(record, checked)}
+                    checked={value}
+                    disabled={!canWrite || saving}
+                    onChange={checked => toggle(record, checked)}
                 />
             )
         },
@@ -139,12 +85,15 @@ export default function ToolsPanel({ canWrite, refreshKey = 0 }) {
     const pagination = {
         currentPage: page,
         pageSize,
-        total,
+        total: Number(data?.total) || 0,
         showSizeChanger: true,
         pageSizeOpts: [20, 50, 100],
         showTotal: true,
-        onPageChange: next => setPage(next),
-        onPageSizeChange: size => { setPageSize(size); setPage(1); }
+        onPageChange: setPage,
+        onPageSizeChange: size => {
+            setPageSize(size);
+            setPage(1);
+        }
     };
 
     const filterOptions = [
@@ -152,28 +101,29 @@ export default function ToolsPanel({ canWrite, refreshKey = 0 }) {
         { value: 'on', label: t('mcp.filterEnabled', null, '已启用') },
         { value: 'off', label: t('mcp.filterDisabled', null, '已停用') }
     ];
+    const enabledOnPage = rows.filter(item => item.enabled).length;
 
     return (
         <SectionCard
             title={t('mcp.toolConfig', null, 'MCP 工具配置')}
-            description={`${t('mcp.currentPageEnabled', null, '当前页已启用')} ${(deferredTools || []).filter(item => displayEnabled(item)).length} / ${deferredTools.length} · ${t('mcp.totalEnabled', null, '已启用工具总数')} ${list.data?.total_enabled ?? '—'}`}
+            description={`${t('mcp.currentPageEnabled', null, '当前页已启用')} ${enabledOnPage} / ${rows.length} · ${t('mcp.totalEnabled', null, '已启用工具总数')} ${data?.total_enabled ?? '—'}`}
             extra={(
                 <Space spacing={8}>
-                    {dirtyKeys.length > 0 && (
-                        <Tag size="small" color="amber">{t('mcp.toolChanges', { count: dirtyKeys.length })}</Tag>
+                    {dirtyCount > 0 && (
+                        <Tag size="small" color="amber">{t('mcp.toolChanges', { count: dirtyCount })}</Tag>
                     )}
-                    {dirtyKeys.length > 0 && (
-                        <Button size="small" theme="borderless" onClick={resetDrafts} disabled={saving}>
+                    {dirtyCount > 0 && (
+                        <Button size="small" theme="borderless" onClick={reset} disabled={saving}>
                             {t('mcp.discardDraft')}
                         </Button>
                     )}
-                    <Button size="small" icon={<IconRefresh />} theme="borderless" onClick={() => list.reload()} loading={list.loading}>
+                    <Button size="small" icon={<IconRefresh />} theme="borderless" onClick={() => reload()} loading={loading}>
                         {t('common.refresh', null, '刷新')}
                     </Button>
                     <Button
                         size="small"
                         theme="solid"
-                        disabled={!canWrite || !dirtyKeys.length}
+                        disabled={!canWrite || !dirtyCount}
                         loading={saving}
                         onClick={save}
                     >
@@ -182,12 +132,12 @@ export default function ToolsPanel({ canWrite, refreshKey = 0 }) {
                 </Space>
             )}
         >
-            <ErrorBanner error={list.error} onRetry={() => list.reload()} />
+            <ErrorBanner error={error || undefined} onRetry={() => reload()} />
             <DataTable
                 columns={columns}
-                dataSource={tools}
-                rowKey={record => toolKeyOf(record)}
-                loading={list.loading}
+                dataSource={rows}
+                rowKey="key"
+                loading={loading}
                 pagination={pagination}
                 size="small"
                 emptyText={t('mcp.noTools', null, '暂无工具')}
@@ -199,24 +149,33 @@ export default function ToolsPanel({ canWrite, refreshKey = 0 }) {
                             style={{ width: 240 }}
                             value={searchInput}
                             placeholder={t('mcp.toolSearchPlaceholder', null, '搜索工具…')}
-                            onChange={value => { setSearchInput(value); setPage(1); }}
+                            onChange={value => {
+                                setSearchInput(value);
+                                setPage(1);
+                            }}
                         />
                         <Select
                             value={filter}
                             style={{ width: 140 }}
                             optionList={filterOptions}
-                            onChange={value => { setFilter(value); setPage(1); }}
+                            onChange={value => {
+                                setFilter(value);
+                                setPage(1);
+                            }}
                         />
                         <Checkbox
                             checked={includeExternal}
-                            onChange={event => { setIncludeExternal(event.target.checked); setPage(1); }}
+                            onChange={event => {
+                                setIncludeExternal(event.target.checked);
+                                setPage(1);
+                            }}
                         >
                             {t('mcp.includeExternal')}
                         </Checkbox>
-                        <Button size="small" theme="borderless" disabled={!canWrite} onClick={() => setAllOnPage(true)}>
+                        <Button size="small" theme="borderless" disabled={!canWrite} onClick={() => toggleMany(rows, true)}>
                             {t('mcp.selectAll', null, '全选')}
                         </Button>
-                        <Button size="small" theme="borderless" disabled={!canWrite} onClick={() => setAllOnPage(false)}>
+                        <Button size="small" theme="borderless" disabled={!canWrite} onClick={() => toggleMany(rows, false)}>
                             {t('mcp.deselectAll', null, '全不选')}
                         </Button>
                     </Space>

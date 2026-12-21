@@ -5,7 +5,7 @@ import { api } from '../../lib/http';
 import { useT } from '../../lib/i18n';
 import { useAuth } from '../../lib/auth';
 import { Drawer, toastError, toastSuccess } from '../../components/ui';
-import RecordGraph from '../graph/RecordGraph';
+import RecordGraph from '../../components/graph/RecordGraph';
 import WorkflowAiModal from './ai-draft-modal';
 import {
     graphTemplate, nodeTypeLabel, nodeTypeOptions, errText, graphSummary

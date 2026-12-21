@@ -38,7 +38,7 @@ for (const lang of locales) {
                 { id: 'item1', query: 'Example', retrievedItems: [], conversationId: 'sample-1' },
                 { id: 'item2', query: '', retrievedItems: [] }
             ] } });
-            const main = await visit(page, 'knowledge-retrieval-logs');
+            const main = await visit(page, 'knowledge?tab=retrieval-logs');
             await expect(page.locator('html')).toHaveAttribute('lang', lang);
             await expect(page.locator('html')).toHaveAttribute('dir', lang === 'ar-SA' ? 'rtl' : 'ltr');
             await expect(page.locator('.cs-nav-section-label')).toHaveText(Object.values(messages.navGroups));
@@ -120,7 +120,7 @@ for (const lang of locales) {
         test('mobile retrieval history keeps the localized detail panel inside the viewport', async ({ page, mockApi }) => {
             await page.setViewportSize({ width: 390, height: 844 });
             mockApi.respond('GET', '/api/knowledge/retrieval-logs', { json: { logs: [{ id: '1', query: 'Example' }] } });
-            const main = await visit(page, 'knowledge-retrieval-logs');
+            const main = await visit(page, 'knowledge?tab=retrieval-logs');
             await main.getByRole('button', { name: 'Example' }).click();
             const dialog = page.getByRole('dialog');
             await expect(dialog).toContainText(messages.retrievalLogs.detailsTitle);
@@ -213,7 +213,7 @@ for (const lang of locales) {
 
 test('switching languages updates labels without resetting a filter or rewriting records', async ({ page, mockApi }) => {
     mockApi.respond('GET', '/api/knowledge/retrieval-logs', { json: { logs: [{ id: 'example', query: '原始问题' }] } });
-    const main = await visit(page, 'knowledge-retrieval-logs');
+    const main = await visit(page, 'knowledge?tab=retrieval-logs');
     await main.getByPlaceholder(catalog('zh-CN').retrievalLogs.filterByConversation).fill('sample');
     let previous = 'zh-CN';
     for (const [lang, label] of [['en-US', 'English'], ['ru-RU', 'Русский'], ['ar-SA', 'العربية'], ['zh-CN', '简体中文']]) {
@@ -230,12 +230,10 @@ test('switching languages updates labels without resetting a filter or rewriting
 
 // Use the application's real navigation and translated strings. No backend operations.
 const shellPages = [
-    'dashboard', 'chat', 'deep-assessments', 'projects', 'chat-files', 'knowledge-management',
-    'knowledge-retrieval-logs', 'skills-monitor', 'skills-management', 'agents-management', 'runtime-missions',
-    'roles-management', 'settings', 'api-docs', 'tool-guard', 'hitl', 'evidence', 'plugin-hub',
-    'mcp-management', 'mcp-monitor', 'asset-library', 'asset-overview', 'info-collect', 'asm-scan',
-    'vulnerabilities', 'tasks', 'workflows', 'webshell',
-    'c2-events', 'c2-listeners', 'c2-payloads', 'c2-profiles', 'c2-sessions', 'c2-tasks'
+    'dashboard', 'chat', 'deep-assessments', 'security', 'projects', 'assets',
+    'vulnerabilities', 'tasks', 'workflows', 'webshell', 'c2', 'chat-files',
+    'plugin-hub', 'mcp', 'knowledge', 'skills', 'agents', 'roles-management',
+    'platform-rbac', 'settings', 'api-docs'
 ];
 
 for (const lang of locales) {
@@ -256,7 +254,7 @@ for (const lang of locales) {
                 const heading = main.locator('.cs-page-title, .chat-header-title');
                 await expect(heading).not.toHaveText('');
                 if (lang !== 'zh-CN' && id !== 'chat') await expect(heading).not.toContainText(/\p{Script=Han}/u);
-                if (['knowledge-management', 'chat-files', 'settings'].includes(id)) await checkCopy(main, lang);
+                if (['knowledge', 'chat-files', 'settings'].includes(id)) await checkCopy(main, lang);
                 expect(mockApi.writes()).toEqual([]);
             });
         }
@@ -292,7 +290,7 @@ test('a late response cannot undo a newer language choice, including on reload',
         await delayed;
         await route.fulfill({ json: catalog('ru-RU') });
     });
-    const main = await visit(page, 'knowledge-retrieval-logs');
+    const main = await visit(page, 'knowledge?tab=retrieval-logs');
     const choose = async name => {
         await page.getByRole('button', { name: 'zh-CN', exact: true }).click();
         await page.getByRole('menuitem', { name, exact: true }).click();
@@ -317,7 +315,7 @@ test('a late response cannot undo a newer language choice, including on reload',
 
 test('a temporary language file error uses English and does not poison subsequent loads', async ({ page, mockApi }) => {
     await page.route('**/static/i18n/ru-RU.json', route => route.fulfill({ status: 503, body: '' }), { times: 1 });
-    const main = await visit(page, 'knowledge-retrieval-logs');
+    const main = await visit(page, 'knowledge?tab=retrieval-logs');
     for (const [previous, choice, selected, displayed] of [
         ['zh-CN', 'Русский', 'ru-RU', 'en-US'],
         ['ru-RU', '简体中文', 'zh-CN', 'zh-CN'],

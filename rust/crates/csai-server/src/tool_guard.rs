@@ -20,8 +20,7 @@ const MAX_PATTERN_LENGTH: usize = 4096;
 const MAX_MESSAGE_LENGTH: usize = 4096;
 const GOVERNMENT_DOMAIN_PATTERN: &str = r#"(?i)(?:^|[^\p{L}\p{M}\p{N}_.-])(?P<match>(?:(?:[\p{L}\p{M}\p{N}_*-]+\.)+gov(?:\.[\p{L}\p{M}\p{N}_*-]+)*|gov(?:\.[\p{L}\p{M}\p{N}_*-]+)+|\.gov(?:\.[\p{L}\p{M}\p{N}_*-]+)*)\.?)(?:$|[^\p{L}\p{M}\p{N}_.-])"#;
 const EDUCATION_DOMAIN_PATTERN: &str = r#"(?i)(?:^|[^\p{L}\p{M}\p{N}_.-])(?P<match>(?:(?:[\p{L}\p{M}\p{N}_*-]+\.)+edu(?:\.[\p{L}\p{M}\p{N}_*-]+)*|edu(?:\.[\p{L}\p{M}\p{N}_*-]+)+|\.edu(?:\.[\p{L}\p{M}\p{N}_*-]+)*)\.?)(?:$|[^\p{L}\p{M}\p{N}_.-])"#;
-const DESTRUCTIVE_HTTP_PATH_PATTERN: &str =
-    r#"(?i)https?://[^\s"'<>?#]+(?P<match>/(?:delete|del|remove|unlink|erase|destroy))(?:[/?#&"'\s]|$)"#;
+const DESTRUCTIVE_HTTP_PATH_PATTERN: &str = r#"(?i)https?://[^\s"'<>?#]+(?P<match>/(?:delete|del|remove|unlink|erase|destroy))(?:[/?#&"'\s]|$)"#;
 const DEFAULT_MESSAGE: &str =
     "识别到 {match}，工具调用已被安全规则「{rule}」拦截，请检查目标与授权范围后再试。";
 
@@ -129,9 +128,7 @@ fn etag(snapshot: &GuardSnapshot) -> String {
 
 fn compile_rules(config: &ToolGuardConfig) -> Result<Vec<(ToolGuardRule, Regex)>, String> {
     if config.rules.len() > MAX_RULES {
-        return Err(format!(
-            "tool guard: at most {MAX_RULES} rules are allowed"
-        ));
+        return Err(format!("tool guard: at most {MAX_RULES} rules are allowed"));
     }
     let mut ids = HashSet::new();
     let mut compiled = Vec::new();
@@ -143,15 +140,10 @@ fn compile_rules(config: &ToolGuardConfig) -> Result<Vec<(ToolGuardRule, Regex)>
             ));
         }
         if rule.id != rule.id.trim() {
-            return Err(format!(
-                "{prefix}: id must not have surrounding whitespace"
-            ));
+            return Err(format!("{prefix}: id must not have surrounding whitespace"));
         }
         if !ids.insert(rule.id.clone()) {
-            return Err(format!(
-                "{prefix}: duplicate id {:?}",
-                rule.id
-            ));
+            return Err(format!("{prefix}: duplicate id {:?}", rule.id));
         }
         if rule.name.trim().is_empty() || rule.name.len() > MAX_NAME_LENGTH {
             return Err(format!(
@@ -168,8 +160,12 @@ fn compile_rules(config: &ToolGuardConfig) -> Result<Vec<(ToolGuardRule, Regex)>
                 "{prefix}: message must be at most {MAX_MESSAGE_LENGTH} bytes"
             ));
         }
-        let regex = Regex::new(&rule.pattern)
-            .map_err(|error| format!("{prefix} ({}): invalid regular expression: {error}", rule.id))?;
+        let regex = Regex::new(&rule.pattern).map_err(|error| {
+            format!(
+                "{prefix} ({}): invalid regular expression: {error}",
+                rule.id
+            )
+        })?;
         if rule.enabled {
             compiled.push((rule.clone(), regex));
         }
@@ -187,7 +183,8 @@ fn percent_decode(input: &str) -> String {
             && let (Some(high), Some(low)) = (
                 (bytes[index + 1] as char).to_digit(16),
                 (bytes[index + 2] as char).to_digit(16),
-            ) {
+            )
+        {
             output.push(((high << 4) | low) as u8);
             index += 3;
             continue;
@@ -243,12 +240,7 @@ fn candidate_texts(tool_name: &str, arguments: &Value) -> Vec<String> {
     candidates
 }
 
-fn render_message(
-    template: &str,
-    matched: &str,
-    tool_name: &str,
-    rule_name: &str,
-) -> String {
+fn render_message(template: &str, matched: &str, tool_name: &str, rule_name: &str) -> String {
     let mut output = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find('{') {
@@ -337,7 +329,7 @@ fn persist_guard(state: &AppState, config: &ToolGuardConfig) -> Result<(), ApiEr
         .as_mapping_mut()
         .expect("configuration was normalized to a mapping")
         .insert(serde_yaml::Value::String("tool_guard".into()), value);
-    crate::server::persist_config_document(state, &document)
+    crate::server::config::persist_config_document(state, &document)
 }
 
 pub async fn get_tool_guard(
@@ -355,7 +347,9 @@ pub async fn update_tool_guard(
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
     if !authenticated.0.has_permission("config:write") {
-        return Err(ApiError::Forbidden("missing permission: config:write".into()));
+        return Err(ApiError::Forbidden(
+            "missing permission: config:write".into(),
+        ));
     }
     let object = payload
         .as_object()
@@ -374,7 +368,9 @@ pub async fn update_tool_guard(
         .map_err(|error| ApiError::BadRequest(format!("invalid tool guard config: {error}")))?;
     compile_rules(&config).map_err(ApiError::BadRequest)?;
     let current = state.tool_guard.snapshot().await;
-    let Some(if_match) = headers.get(header::IF_MATCH).and_then(|value| value.to_str().ok())
+    let Some(if_match) = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
     else {
         return Err(ApiError::PreconditionRequired(
             "missing tool guard configuration version".into(),
@@ -413,6 +409,7 @@ pub async fn test_tool_guard(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    Ok(Json(check_policy(&config, &compiled, tool_name, &arguments)))
+    Ok(Json(check_policy(
+        &config, &compiled, tool_name, &arguments,
+    )))
 }
-

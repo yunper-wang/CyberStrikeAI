@@ -7,8 +7,8 @@ import { useResource } from '../../components/hooks';
 import { ErrorBanner, SectionCard, confirmAction, toastError, toastSuccess } from '../../components/ui';
 import { confidenceLabel, CONFIDENCE_META, NODE_COLORS, nodeTypeLabel, errorProp, errText } from './helpers';
 import { GraphNodeIcon } from '../../components/graph-card';
-import LineageReader from '../graph/LineageReader';
-import { makeLineage } from '../graph/lineage';
+import LineageReader from '../../components/graph/LineageReader';
+import { makeLineage } from '../../components/graph/lineage';
 import FactGraphCanvas from './fact-graph-canvas';
 
 const { Text } = Typography;
