@@ -187,11 +187,17 @@ export default function DashboardPage() {
   const successRate = effectiveCalls > 0 ? successCalls / effectiveCalls : null;
   const critical = severityCount(data('vulnStats'), 'critical');
   const pendingHigh = severityCount(data('openVulnStats'), 'high');
+  // 待验证计数（增强第一批）：stats.by_verification_status.pending，
+  // 旧后端无此字段时为 null，不展示、不伪造。
+  const pendingVerification = asCount(
+    data('vulnStats')?.pending_verification
+    ?? data('vulnStats')?.by_verification_status?.pending);
 
   const alerts = useMemo(() => {
     const list = [];
     if (critical > 0) list.push({ id: 'critical', tone: 'danger', count: critical, headline: '严重漏洞待处理', dot: 'var(--sev-critical)', text: `严重漏洞 ${showCount(critical)} 个`, detail: '全部状态口径，点击查看待处理严重漏洞', go: () => navigate('vulnerabilities', { severity: 'critical', status: 'open' }) });
     if (pendingHigh > 0) list.push({ id: 'high', tone: 'warning', count: pendingHigh, headline: '待处理高危漏洞', dot: 'var(--sev-high)', text: `待处理高危漏洞 ${showCount(pendingHigh)} 个`, detail: '状态为待处理的高危漏洞', go: () => navigate('vulnerabilities', { severity: 'high', status: 'open' }) });
+    if (pendingVerification > 0) list.push({ id: 'pending-verification', tone: 'warning', count: pendingVerification, headline: '待验证漏洞', dot: 'var(--warning)', text: `待验证漏洞 ${showCount(pendingVerification)} 个`, detail: '尚未复现确认，点击进入漏洞页按待验证筛选', go: () => navigate('vulnerabilities', { verification_status: 'pending' }) });
     const pending = asCount(data('hitlPending')?.total);
     if (pending > 0) list.push({ id: 'hitl', tone: 'warning', count: pending, headline: '人工审核待审批', dot: 'var(--warning)', text: `人工审核待审批 ${showCount(pending)} 条`, detail: '工具调用等待人工决定', go: () => navigate('security', { tab: 'hitl' }) });
     if (failedCalls > 0) list.push({ id: 'failed', tone: 'warning', count: failedCalls, headline: '工具调用失败', dot: 'var(--warning)', text: `工具调用失败 ${showCount(failedCalls)} 次`, detail: '监控接口累计口径', go: () => navigate('mcp', { tab: 'monitor' }) });
@@ -201,7 +207,7 @@ export default function DashboardPage() {
       list.push({ id: 'mcp', tone: 'info', count: mcpTotal - mcpConnected, headline: '外部 MCP 未连接', dot: 'var(--info)', text: `外部 MCP 有 ${showCount(mcpTotal - mcpConnected)} 个未连接`, detail: `已连接 ${showCount(mcpConnected)} / ${showCount(mcpTotal)}`, go: () => navigate('mcp', { tab: 'management' }) });
     }
     return list;
-  }, [data, critical, pendingHigh, failedCalls]);
+  }, [data, critical, pendingHigh, pendingVerification, failedCalls]);
 
   const capabilities = [
     { id: 'tools', label: '可用工具', value: data('toolsConfig')?.total, go: () => navigate('mcp', { tab: 'management' }) },
@@ -285,7 +291,7 @@ export default function DashboardPage() {
           <p className="attn-empty" role="status">
             {failedCount > 0
               ? '暂未发现需要关注的事项；但有分区加载失败，结论可能不完整。'
-              : '暂无需要关注的事项：无严重/待处理高危漏洞、无待审批、无工具失败记录。'}
+              : '暂无需要关注的事项：无严重/待处理高危/待验证漏洞、无待审批、无工具失败记录。'}
           </p>
         )}
       </section>
@@ -298,9 +304,12 @@ export default function DashboardPage() {
           onClick={() => navigate('tasks')} />
         <Kpi label="漏洞总数" icon="shield" loading={isLoading('vulnStats')}
           value={showCount(vulnStats?.total)} tone={critical > 0 ? 'danger' : undefined}
-          sub={`待处理高危 ${showCount(pendingHigh)} 个`}
+          sub={pendingVerification === null
+            ? `待处理高危 ${showCount(pendingHigh)} 个`
+            : `待验证 ${showCount(pendingVerification)} 个 · 待处理高危 ${showCount(pendingHigh)} 个`}
           scope="全部状态累计 · 非时间窗"
-          onClick={() => navigate('vulnerabilities')} />
+          onClick={() => navigate('vulnerabilities',
+            pendingVerification > 0 ? { verification_status: 'pending' } : undefined)} />
         <Kpi label="工具调用" icon="terminal" loading={isLoading('monitorStats')}
           value={showCount(monitorSummary.totalCalls)}
           sub={`涉及 ${showCount(monitorSummary.toolCount)} 个工具`}

@@ -41,6 +41,18 @@ pub(super) fn vulnerability_filter_from_query(query: &VulnerabilityQuery) -> Vul
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase(),
+        verification_status: query
+            .verification_status
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+        evidence_level: query
+            .evidence_level
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase(),
         case_id: query.case_id.clone().unwrap_or_default().trim().to_owned(),
         conversation_tag: query
             .conversation_tag
@@ -288,6 +300,10 @@ pub(super) async fn update_vulnerability(
                 impact: payload.impact,
                 recommendation: payload.recommendation,
                 retest_notes: payload.retest_notes,
+                evidence_level: payload.evidence_level,
+                poc_script: payload.poc_script,
+                request_evidence: payload.request_evidence,
+                response_evidence: payload.response_evidence,
             },
         )
         .await?
@@ -331,6 +347,39 @@ pub(super) async fn set_vulnerability_archived(
         .set_vulnerability_archived(&id, payload.archived)
         .await?;
     Ok(Json(json!({ "success": true })))
+}
+
+pub(super) async fn set_vulnerability_verification(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Json(payload): Json<VerificationVulnerabilityRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:write")?;
+    if !state
+        .db
+        .user_can_access_vulnerability(&authenticated.0.user.id, &authenticated.0.scope, &id)
+        .await?
+    {
+        return Err(ApiError::NotFound("漏洞不存在".into()));
+    }
+    let verified_by = if authenticated.0.user.display_name.trim().is_empty() {
+        authenticated.0.user.username.clone()
+    } else {
+        authenticated.0.user.display_name.clone()
+    };
+    let vulnerability = state
+        .db
+        .set_vulnerability_verification(
+            &id,
+            &payload.verification_status,
+            payload.evidence_level.as_deref(),
+            payload.verification_note.as_deref(),
+            &verified_by,
+        )
+        .await?
+        .ok_or_else(|| ApiError::NotFound("漏洞不存在".into()))?;
+    Ok(Json(json!(vulnerability)))
 }
 
 pub(super) async fn vulnerability_stats(

@@ -2412,6 +2412,150 @@ async fn vulnerability_workflow_lists_filters_stats_updates_and_archives() {
 }
 
 #[tokio::test]
+async fn vulnerability_verification_evidence_levels_and_report_partition() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    // 存量兼容：新建未给验证字段时默认待验证 / L1。
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities",
+        Some(&token),
+        Some(json!({
+            "title": "Confirmed finding",
+            "severity": "critical",
+            "target": "https://example.test/a",
+            "evidence": "overview",
+            "poc_script": "curl https://example.test/a",
+            "request_evidence": "GET /a HTTP/1.1",
+            "response_evidence": "HTTP/1.1 200 OK"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["verification_status"], "pending");
+    assert_eq!(created["evidence_level"], "L1");
+    assert_eq!(created["poc_script"], "curl https://example.test/a");
+    let confirmed_id = created["id"].as_str().expect("id").to_owned();
+
+    let (status, pending) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities",
+        Some(&token),
+        Some(json!({
+            "title": "Pending finding",
+            "severity": "high",
+            "target": "https://example.test/b"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+
+    // 统计：待验证 2、证据不足（严重/高危未达 L3）2。
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities/stats",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["pending_verification"], 2);
+    assert_eq!(stats["by_verification_status"]["pending"], 2);
+    assert_eq!(stats["by_evidence_level"]["L1"], 2);
+    assert_eq!(stats["evidence_insufficient"], 2);
+
+    // 非法验证状态拒绝。
+    let (status, rejected) = call(
+        &app,
+        Method::POST,
+        &format!("/api/vulnerabilities/{confirmed_id}/verification"),
+        Some(&token),
+        Some(json!({ "verification_status": "bogus" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+
+    // 流转到已复现确认 + L3，记录验证人/时间/说明。
+    let (status, verified) = call(
+        &app,
+        Method::POST,
+        &format!("/api/vulnerabilities/{confirmed_id}/verification"),
+        Some(&token),
+        Some(json!({
+            "verification_status": "confirmed",
+            "evidence_level": "L3",
+            "verification_note": "independently reproduced"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    assert_eq!(verified["verification_status"], "confirmed");
+    assert_eq!(verified["evidence_level"], "L3");
+    assert_eq!(verified["verification_note"], "independently reproduced");
+    assert!(
+        !verified["verified_by"].as_str().unwrap_or_default().is_empty(),
+        "{verified}"
+    );
+    assert!(
+        !verified["verified_at"].as_str().unwrap_or_default().is_empty(),
+        "{verified}"
+    );
+
+    // 筛选：验证状态与证据等级。
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?verification_status=confirmed&evidence_level=L3",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["vulnerabilities"][0]["id"], confirmed_id);
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities/stats",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["pending_verification"], 1);
+    assert_eq!(stats["evidence_insufficient"], 1);
+
+    // 报告：正文只收已确认，未确认单列标注并给出计数。
+    let (status, exported) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities/export?mode=summary&group_by=conversation",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(exported["confirmed_total"], 1);
+    assert_eq!(exported["unconfirmed_total"], 1);
+    let content = exported["files"][0]["content"]
+        .as_str()
+        .expect("report content");
+    let confirmed_section = content.find("### 已复现确认（报告正文").expect("confirmed section");
+    let unconfirmed_section = content.find("### 未确认（单列标注").expect("unconfirmed section");
+    let confirmed_title = content.find("Confirmed finding").expect("confirmed title");
+    let pending_title = content.find("Pending finding").expect("pending title");
+    assert!(confirmed_section < confirmed_title && confirmed_title < unconfirmed_section);
+    assert!(unconfirmed_section < pending_title);
+    assert!(content.contains("证据不足"), "{content}");
+    assert!(content.contains("PoC Script"), "{content}");
+}
+
+#[tokio::test]
 async fn config_api_masks_secrets_preserves_unknown_sections_and_writes_atomically() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;

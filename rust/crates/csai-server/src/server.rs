@@ -1069,6 +1069,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(set_vulnerability_archived),
         )
         .route(
+            "/api/vulnerabilities/{id}/verification",
+            post(set_vulnerability_verification),
+        )
+        .route(
             "/api/conversations",
             get(list_conversations).post(create_conversation),
         )
@@ -1730,6 +1734,8 @@ struct VulnerabilityQuery {
     conversation_id: Option<String>,
     severity: Option<String>,
     status: Option<String>,
+    verification_status: Option<String>,
+    evidence_level: Option<String>,
     case_id: Option<String>,
     conversation_tag: Option<String>,
     task_tag: Option<String>,
@@ -1779,6 +1785,24 @@ struct UpdateVulnerabilityRequest {
     recommendation: Option<String>,
     #[serde(default)]
     retest_notes: Option<String>,
+    #[serde(default)]
+    evidence_level: Option<String>,
+    #[serde(default)]
+    poc_script: Option<String>,
+    #[serde(default)]
+    request_evidence: Option<String>,
+    #[serde(default)]
+    response_evidence: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct VerificationVulnerabilityRequest {
+    #[serde(default)]
+    verification_status: String,
+    #[serde(default)]
+    evidence_level: Option<String>,
+    #[serde(default)]
+    verification_note: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]

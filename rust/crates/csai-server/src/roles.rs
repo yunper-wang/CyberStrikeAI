@@ -183,40 +183,6 @@ pub(crate) fn load_roles_at(
     roles
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_role_name_decodes_legacy_json_quoted_value() {
-        assert_eq!(normalize_role_name("\"Web应用扫描\""), "Web应用扫描");
-        assert_eq!(normalize_role_name("  Web应用扫描  "), "Web应用扫描");
-        assert_eq!(normalize_role_name("\"默认\""), "默认");
-        assert_eq!(normalize_role_name(""), "");
-    }
-
-    #[test]
-    fn load_roles_at_finds_chinese_role_file_for_multi_agent_request() {
-        let root = std::env::temp_dir().join(format!(
-            "csai-roles-test-{}",
-            std::process::id()
-        ));
-        let roles_dir = root.join("roles");
-        std::fs::create_dir_all(&roles_dir).expect("create roles dir");
-        std::fs::write(
-            roles_dir.join("Web应用扫描.yaml"),
-            "name: Web应用扫描\ndescription: Web应用漏洞扫描专家\nuser_prompt: scan\nenabled: true\n",
-        )
-        .expect("write role file");
-        let document = serde_yaml::Value::Mapping(Default::default());
-        let roles = load_roles_at(&root, &document);
-        // Bare name (current clients) and legacy JSON-quoted name both hit.
-        assert!(roles.contains_key("Web应用扫描"));
-        assert!(roles.contains_key(&normalize_role_name("\"Web应用扫描\"")));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
 pub(crate) fn load_roles(
     state: &AppState,
     document: &serde_yaml::Value,
@@ -448,4 +414,38 @@ pub async fn delete_role(
     };
     remove_role_file(&directory, &name);
     Ok(Json(json!({ "message": "角色已删除" })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_role_name_decodes_legacy_json_quoted_value() {
+        assert_eq!(normalize_role_name("\"Web应用扫描\""), "Web应用扫描");
+        assert_eq!(normalize_role_name("  Web应用扫描  "), "Web应用扫描");
+        assert_eq!(normalize_role_name("\"默认\""), "默认");
+        assert_eq!(normalize_role_name(""), "");
+    }
+
+    #[test]
+    fn load_roles_at_finds_chinese_role_file_for_multi_agent_request() {
+        let root = std::env::temp_dir().join(format!(
+            "csai-roles-test-{}",
+            std::process::id()
+        ));
+        let roles_dir = root.join("roles");
+        std::fs::create_dir_all(&roles_dir).expect("create roles dir");
+        std::fs::write(
+            roles_dir.join("Web应用扫描.yaml"),
+            "name: Web应用扫描\ndescription: Web应用漏洞扫描专家\nuser_prompt: scan\nenabled: true\n",
+        )
+        .expect("write role file");
+        let document = serde_yaml::Value::Mapping(Default::default());
+        let roles = load_roles_at(&root, &document);
+        // Bare name (current clients) and legacy JSON-quoted name both hit.
+        assert!(roles.contains_key("Web应用扫描"));
+        assert!(roles.contains_key(&normalize_role_name("\"Web应用扫描\"")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

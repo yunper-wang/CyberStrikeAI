@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Tag } from '../../components/ui.jsx';
+import {
+  EVIDENCE_LEVEL_LABELS, VERIFICATION_LABELS, VERIFICATION_TONES,
+  evidenceInsufficient,
+  evidenceLevelOf, verificationOf
+} from './verification.js';
 
 /** 漏洞页私有工具：资源加载、严重度/状态字典、筛选查询构造。 */
 
@@ -55,6 +60,30 @@ export const severityOptions = SEVERITY_CODES.map(value => ({
 export const statusOptions = STATUS_CODES.map(value => ({
   value, label: STATUS_LABELS[value]
 }));
+export {
+  EVIDENCE_LEVEL_CODES, EVIDENCE_LEVEL_LABELS, VERIFICATION_CODES,
+  VERIFICATION_LABELS, buildFixTaskText, evidenceInsufficient, evidenceLevelOf,
+  evidenceLevelOptions, verificationOf, verificationOptions
+} from './verification.js';
+export function VerificationTag({ vuln, status }) {
+  const key = status ? verificationOf({ verification_status: status }) : verificationOf(vuln);
+  return (
+    <Tag tone={VERIFICATION_TONES[key]} dot>{VERIFICATION_LABELS[key]}</Tag>
+  );
+}
+
+export function EvidenceLevelTag({ vuln, compact = false }) {
+  const level = evidenceLevelOf(vuln);
+  return (
+    <>
+      <Tag tone={level === 'L4' ? 'success' : level === 'L3' ? 'info' : 'neutral'}>
+        {compact ? level : EVIDENCE_LEVEL_LABELS[level]}
+      </Tag>
+      {evidenceInsufficient(vuln) ? <Tag tone="danger">证据不足</Tag> : null}
+    </>
+  );
+}
+
 export const SORT_OPTIONS = [
   { value: 'severity', label: '高危优先' },
   { value: 'latest', label: '创建时间：最新优先' },
@@ -76,7 +105,8 @@ export const HISTORY_LABELS = {
 };
 
 export const FILTER_KEYS = [
-  'q', 'severity', 'status', 'archived', 'project_id', 'conversation_id',
+  'q', 'severity', 'status', 'verification_status', 'evidence_level',
+  'archived', 'project_id', 'conversation_id',
   'task_id', 'conversation_tag', 'task_tag', 'assessment_id'
 ];
 
@@ -89,10 +119,12 @@ export function filterQuery(filters) {
   }
   return query;
 }
-/** 统计保留项目/标签等筛选，但不带严重度（由严重度卡本身切换）。 */
+/** 统计保留项目/标签等筛选，但不带严重度/验证状态
+    （由严重度卡与验证计数行本身切换，计数不被自身筛选压扁）。 */
 export function statsQuery(filters) {
   const query = filterQuery(filters);
   delete query.severity;
+  delete query.verification_status;
   return query;
 }
 export const hasActiveFilters = filters =>

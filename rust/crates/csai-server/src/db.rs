@@ -326,6 +326,7 @@ impl Database {
             .execute(&self.pool)
             .await?;
         self.ensure_c2_security_columns().await?;
+        self.ensure_vulnerability_verification_columns().await?;
         self.ensure_plugin_embed_state().await?;
         self.migrate_legacy_pi_identifiers().await?;
         self.recover_interrupted_agent_runs().await?;
@@ -779,6 +780,56 @@ impl Database {
             .execute(&self.pool)
             .await?;
         }
+        Ok(())
+    }
+
+    /// 证据与验证（增强第一批）：给存量 vulnerabilities 幂等补列。
+    /// 旧漏洞默认待验证（pending）/ L1 线索；重复启动不重复加列、不改已有值。
+    async fn ensure_vulnerability_verification_columns(&self) -> Result<(), DatabaseError> {
+        let columns = sqlx::query("PRAGMA table_info(vulnerabilities)")
+            .fetch_all(&self.pool)
+            .await?;
+        let existing: Vec<String> = columns
+            .iter()
+            .map(|column| column.get::<String, _>("name"))
+            .collect();
+        for (name, definition) in [
+            (
+                "verification_status",
+                "TEXT NOT NULL DEFAULT 'pending'",
+            ),
+            ("evidence_level", "TEXT NOT NULL DEFAULT 'L1'"),
+            ("poc_script", "TEXT NOT NULL DEFAULT ''"),
+            ("request_evidence", "TEXT NOT NULL DEFAULT ''"),
+            ("response_evidence", "TEXT NOT NULL DEFAULT ''"),
+            ("verified_by", "TEXT NOT NULL DEFAULT ''"),
+            ("verified_at", "TEXT NOT NULL DEFAULT ''"),
+            ("verification_note", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !existing.iter().any(|column| column == name) {
+                sqlx::query(&format!(
+                    "ALTER TABLE vulnerabilities ADD COLUMN {name} {definition}"
+                ))
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        // 空字符串旧值归一到默认值（幂等：归一后不再命中）。
+        sqlx::query(
+            "UPDATE vulnerabilities SET verification_status = 'pending'              WHERE COALESCE(verification_status, '') = ''",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE vulnerabilities SET evidence_level = 'L1'              WHERE COALESCE(evidence_level, '') = ''",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_vulnerabilities_verification              ON vulnerabilities(verification_status, evidence_level)",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1933,6 +1984,64 @@ fn non_empty(value: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn vulnerability_verification_columns_migrate_legacy_rows_idempotently() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("legacy-vuln.db");
+        let legacy = Database::connect(&path).await.expect("legacy database");
+        sqlx::query(
+            "INSERT INTO vulnerabilities(id, title, severity) VALUES ('v-old', 'old finding', 'high')",
+        )
+        .execute(legacy.pool())
+        .await
+        .expect("insert legacy vulnerability");
+        // 还原迁移前表结构：去掉增强第一批新增索引与列。
+        sqlx::query("DROP INDEX IF EXISTS idx_vulnerabilities_verification")
+            .execute(legacy.pool())
+            .await
+            .expect("drop new index");
+        for column in [
+            "verification_status",
+            "evidence_level",
+            "poc_script",
+            "request_evidence",
+            "response_evidence",
+            "verified_by",
+            "verified_at",
+            "verification_note",
+        ] {
+            sqlx::query(&format!("ALTER TABLE vulnerabilities DROP COLUMN {column}"))
+                .execute(legacy.pool())
+                .await
+                .expect("drop new column");
+        }
+        drop(legacy);
+
+        for _ in 0..2 {
+            let upgraded = Database::connect(&path).await.expect("upgraded database");
+            let (status, level): (String, String) = sqlx::query_as(
+                "SELECT verification_status, evidence_level FROM vulnerabilities WHERE id = 'v-old'",
+            )
+            .fetch_one(upgraded.pool())
+            .await
+            .expect("migrated row");
+            assert_eq!(status, "pending");
+            assert_eq!(level, "L1");
+            let columns: Vec<String> = sqlx::query("PRAGMA table_info(vulnerabilities)")
+                .fetch_all(upgraded.pool())
+                .await
+                .expect("columns")
+                .iter()
+                .map(|row| row.get::<String, _>("name"))
+                .collect();
+            assert_eq!(
+                columns.iter().filter(|name| *name == "verification_status").count(),
+                1
+            );
+            drop(upgraded);
+        }
+    }
 
     #[tokio::test]
     async fn database_upgrade_migrates_legacy_pi_identifiers() {

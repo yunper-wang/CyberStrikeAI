@@ -426,3 +426,40 @@ describe('http: 知识库未启用识别', () => {
     assert.equal(isKnowledgeDisabledError(undefined), false);
   });
 });
+
+/* ---------------- 漏洞验证与证据等级（增强第一批） ---------------- */
+import {
+  buildFixTaskText, evidenceInsufficient, evidenceLevelOf, verificationOf
+} from '../src/pages/vulnerabilities/verification.js';
+
+describe('vuln verification: 存量兜底与证据不足', () => {
+  test('缺失/未知字段默认待验证与 L1', () => {
+    assert.equal(verificationOf({}), 'pending');
+    assert.equal(verificationOf({ verification_status: 'bogus' }), 'pending');
+    assert.equal(verificationOf({ verification_status: 'CONFIRMED' }), 'confirmed');
+    assert.equal(evidenceLevelOf({}), 'L1');
+    assert.equal(evidenceLevelOf({ evidence_level: 'l3' }), 'L3');
+    assert.equal(evidenceLevelOf({ evidence_level: 'L9' }), 'L1');
+  });
+  test('严重/高危未达 L3 证据不足，中危不标', () => {
+    assert.equal(evidenceInsufficient({ severity: 'critical', evidence_level: 'L2' }), true);
+    assert.equal(evidenceInsufficient({ severity: 'high' }), true);
+    assert.equal(evidenceInsufficient({ severity: 'high', evidence_level: 'L3' }), false);
+    assert.equal(evidenceInsufficient({ severity: 'critical', evidence_level: 'L4' }), false);
+    assert.equal(evidenceInsufficient({ severity: 'medium', evidence_level: 'L1' }), false);
+  });
+  test('Copy for agent 文本含标题/严重度/证据/复现/修复建议', () => {
+    const text = buildFixTaskText({
+      id: 'v1', title: '示例漏洞', severity: 'high', target: 'https://example.com/x',
+      verification_status: 'pending', evidence_level: 'L2',
+      reproduction_steps: '1. 打开页面', evidence: '证据概述',
+      poc_script: 'curl example', request_evidence: 'GET /x',
+      response_evidence: 'HTTP/1.1 200', recommendation: '参数化查询'
+    });
+    for (const needle of ['修复任务：示例漏洞', '严重度：高危', '待验证',
+      '证据不足', '复现步骤', 'curl example', 'GET /x', 'HTTP/1.1 200',
+      '修复建议', '参数化查询']) {
+      assert.ok(text.includes(needle), `missing: ${needle}`);
+    }
+  });
+});

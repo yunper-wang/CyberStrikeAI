@@ -11,7 +11,49 @@ use uuid::Uuid;
 
 use crate::db::{Database, DatabaseError, sqlite_time_now};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// 验证状态：待验证 / 已复现确认 / 已排除 / 人工复核。
+/// 存量漏洞（迁移前无此列）默认 `pending`，证据等级默认 `L1`。
+pub const VERIFICATION_STATUSES: [&str; 4] =
+    ["pending", "confirmed", "excluded", "manual_review"];
+/// 证据等级：L1 线索、L2 请求/响应证据、L3 可复现 PoC、L4 独立复现确认。
+pub const EVIDENCE_LEVELS: [&str; 4] = ["L1", "L2", "L3", "L4"];
+
+pub fn normalize_verification_status(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return Some("pending".into());
+    }
+    VERIFICATION_STATUSES
+        .contains(&value.as_str())
+        .then_some(value)
+}
+
+pub fn normalize_evidence_level(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_uppercase();
+    if value.is_empty() {
+        return Some("L1".into());
+    }
+    EVIDENCE_LEVELS.contains(&value.as_str()).then_some(value)
+}
+
+/// 严重/高危且证据等级未达 L3：证据不足，不得作为确认结论。
+pub fn evidence_insufficient(severity: &str, evidence_level: &str) -> bool {
+    matches!(severity.trim().to_ascii_lowercase().as_str(), "critical" | "high")
+        && !matches!(
+            normalize_evidence_level(evidence_level).as_deref(),
+            Some("L3" | "L4")
+        )
+}
+
+fn default_verification_status() -> String {
+    "pending".into()
+}
+
+fn default_evidence_level() -> String {
+    "L1".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vulnerability {
     #[serde(default)]
     pub id: String,
@@ -77,12 +119,78 @@ pub struct Vulnerability {
     pub retest_notes: String,
     #[serde(default)]
     pub retest_log: String,
+    #[serde(default = "default_verification_status")]
+    pub verification_status: String,
+    #[serde(default = "default_evidence_level")]
+    pub evidence_level: String,
+    #[serde(default)]
+    pub poc_script: String,
+    #[serde(default)]
+    pub request_evidence: String,
+    #[serde(default)]
+    pub response_evidence: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verified_by: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verified_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verification_note: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fingerprint: String,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+}
+
+impl Default for Vulnerability {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            conversation_id: String::new(),
+            project_id: String::new(),
+            conversation_tag: String::new(),
+            task_tag: String::new(),
+            task_id: String::new(),
+            task_queue_id: String::new(),
+            task_queue_title: String::new(),
+            title: String::new(),
+            description: String::new(),
+            severity: String::new(),
+            status: String::new(),
+            archived: false,
+            project_archived: false,
+            r#type: String::new(),
+            target: String::new(),
+            targets: Vec::new(),
+            case_id: String::new(),
+            case_title: String::new(),
+            assessment_id: String::new(),
+            assessment_name: String::new(),
+            assessment_step_id: String::new(),
+            assessment_step_title: String::new(),
+            target_host: String::new(),
+            summary_only: false,
+            preconditions: String::new(),
+            reproduction_steps: String::new(),
+            evidence: String::new(),
+            impact: String::new(),
+            recommendation: String::new(),
+            retest_notes: String::new(),
+            retest_log: String::new(),
+            verification_status: default_verification_status(),
+            evidence_level: default_evidence_level(),
+            poc_script: String::new(),
+            request_evidence: String::new(),
+            response_evidence: String::new(),
+            verified_by: String::new(),
+            verified_at: String::new(),
+            verification_note: String::new(),
+            fingerprint: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -99,6 +207,8 @@ pub struct VulnerabilityFilter {
     pub conversation_id: String,
     pub severity: String,
     pub status: String,
+    pub verification_status: String,
+    pub evidence_level: String,
     pub case_id: String,
     pub conversation_tag: String,
     pub task_tag: String,
@@ -128,6 +238,10 @@ pub struct VulnerabilityUpdate {
     pub impact: Option<String>,
     pub recommendation: Option<String>,
     pub retest_notes: Option<String>,
+    pub evidence_level: Option<String>,
+    pub poc_script: Option<String>,
+    pub request_evidence: Option<String>,
+    pub response_evidence: Option<String>,
 }
 
 impl Database {
@@ -312,6 +426,16 @@ impl Database {
         } else {
             vuln.status.trim().to_ascii_lowercase()
         };
+        let verification_status =
+            normalize_verification_status(&vuln.verification_status).ok_or_else(|| {
+                DatabaseError::Invalid(
+                    "verification_status must be pending, confirmed, excluded or manual_review"
+                        .into(),
+                )
+            })?;
+        let evidence_level = normalize_evidence_level(&vuln.evidence_level).ok_or_else(|| {
+            DatabaseError::Invalid("evidence_level must be L1, L2, L3 or L4".into())
+        })?;
         let mut project_id = vuln.project_id.trim().to_owned();
         if project_id.is_empty() && !vuln.conversation_id.trim().is_empty() {
             project_id = sqlx::query_scalar::<_, Option<String>>(
@@ -346,9 +470,12 @@ impl Database {
                  severity, status, manually_archived, vulnerability_type, target,
                  targets_json, preconditions, reproduction_steps, evidence, impact,
                  recommendation, retest_notes, retest_log, created_at, updated_at,
-                 project_id, owner_user_id, fingerprint)
+                 project_id, owner_user_id, fingerprint,
+                 verification_status, evidence_level, poc_script,
+                 request_evidence, response_evidence,
+                 verified_by, verified_at, verification_note)
             VALUES (?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    '', ?, ?, NULLIF(?, ''), ?, ?)
+                    '', ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -374,6 +501,14 @@ impl Database {
         .bind(&project_id)
         .bind(owner_user_id)
         .bind(&fingerprint)
+        .bind(&verification_status)
+        .bind(&evidence_level)
+        .bind(&vuln.poc_script)
+        .bind(&vuln.request_evidence)
+        .bind(&vuln.response_evidence)
+        .bind(vuln.verified_by.trim())
+        .bind(vuln.verified_at.trim())
+        .bind(&vuln.verification_note)
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
@@ -1003,6 +1138,13 @@ impl Database {
         } else {
             vulnerability_targets(&target)
         };
+        let evidence_level = match update.evidence_level.as_deref() {
+            Some(value) => normalize_evidence_level(value).ok_or_else(|| {
+                DatabaseError::Invalid("evidence_level must be L1, L2, L3 or L4".into())
+            })?,
+            None => normalize_evidence_level(&existing.evidence_level)
+                .unwrap_or_else(|| "L1".into()),
+        };
         let fingerprint = fingerprint(&title, &target, &severity);
         let now = sqlite_time_now();
         sqlx::query(
@@ -1013,7 +1155,8 @@ impl Database {
                 vulnerability_type = ?, target = ?, preconditions = ?,
                 reproduction_steps = ?, evidence = ?, impact = ?, recommendation = ?,
                 retest_notes = ?, fingerprint = ?, targets_json = ?, targets_version = 2,
-                updated_at = ?
+                evidence_level = ?, poc_script = ?, request_evidence = ?,
+                response_evidence = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -1038,7 +1181,65 @@ impl Database {
         .bind(update.retest_notes.unwrap_or(existing.retest_notes))
         .bind(fingerprint)
         .bind(json!(targets).to_string())
+        .bind(evidence_level)
+        .bind(update.poc_script.unwrap_or(existing.poc_script))
+        .bind(update.request_evidence.unwrap_or(existing.request_evidence))
+        .bind(update.response_evidence.unwrap_or(existing.response_evidence))
         .bind(now)
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        self.get_vulnerability(id).await
+    }
+
+    /// 验证状态流转：记录验证人/时间/说明；证据等级可随结论一并更新。
+    pub async fn set_vulnerability_verification(
+        &self,
+        id: &str,
+        verification_status: &str,
+        evidence_level: Option<&str>,
+        verification_note: Option<&str>,
+        verified_by: &str,
+    ) -> Result<Option<Vulnerability>, DatabaseError> {
+        let Some(existing) = self.get_vulnerability(id).await? else {
+            return Ok(None);
+        };
+        let verification_status = normalize_verification_status(verification_status)
+            .filter(|value| !verification_status.trim().is_empty() && value != "pending"
+                || verification_status.trim().eq_ignore_ascii_case("pending"))
+            .ok_or_else(|| {
+                DatabaseError::Invalid(
+                    "verification_status must be pending, confirmed, excluded or manual_review"
+                        .into(),
+                )
+            })?;
+        let evidence_level = match evidence_level {
+            Some(value) if !value.trim().is_empty() => {
+                normalize_evidence_level(value).ok_or_else(|| {
+                    DatabaseError::Invalid("evidence_level must be L1, L2, L3 or L4".into())
+                })?
+            }
+            _ => normalize_evidence_level(&existing.evidence_level)
+                .unwrap_or_else(|| "L1".into()),
+        };
+        let note = verification_note
+            .map(str::to_owned)
+            .unwrap_or_else(|| existing.verification_note.clone());
+        let now = sqlite_time_now();
+        sqlx::query(
+            r#"
+            UPDATE vulnerabilities
+            SET verification_status = ?, evidence_level = ?, verification_note = ?,
+                verified_by = ?, verified_at = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&verification_status)
+        .bind(&evidence_level)
+        .bind(&note)
+        .bind(verified_by.trim())
+        .bind(&now)
+        .bind(&now)
         .bind(id)
         .execute(self.pool())
         .await?;
@@ -1109,11 +1310,61 @@ impl Database {
             .build_query_scalar::<i64>()
             .fetch_one(self.pool())
             .await?;
+        // 存量行迁移后已有默认值；COALESCE 兜底空字符串旧数据。
+        let mut verification_query = QueryBuilder::<Sqlite>::new(
+            "SELECT COALESCE(NULLIF(v.verification_status, ''), 'pending') AS verification_status, COUNT(*) AS count FROM vulnerabilities v",
+        );
+        push_vulnerability_where(&mut verification_query, user_id, scope, filter);
+        verification_query.push(" GROUP BY verification_status");
+        let verification_rows = verification_query.build().fetch_all(self.pool()).await?;
+        let mut by_verification_status = serde_json::Map::new();
+        for status in VERIFICATION_STATUSES {
+            by_verification_status.insert(status.into(), json!(0));
+        }
+        for row in verification_rows {
+            by_verification_status.insert(
+                row.get("verification_status"),
+                json!(row.get::<i64, _>("count")),
+            );
+        }
+        let mut evidence_query = QueryBuilder::<Sqlite>::new(
+            "SELECT COALESCE(NULLIF(v.evidence_level, ''), 'L1') AS evidence_level, COUNT(*) AS count FROM vulnerabilities v",
+        );
+        push_vulnerability_where(&mut evidence_query, user_id, scope, filter);
+        evidence_query.push(" GROUP BY evidence_level");
+        let evidence_rows = evidence_query.build().fetch_all(self.pool()).await?;
+        let mut by_evidence_level = serde_json::Map::new();
+        for level in EVIDENCE_LEVELS {
+            by_evidence_level.insert(level.into(), json!(0));
+        }
+        for row in evidence_rows {
+            by_evidence_level
+                .insert(row.get("evidence_level"), json!(row.get::<i64, _>("count")));
+        }
+        let mut insufficient_query = QueryBuilder::<Sqlite>::new(
+            "SELECT COUNT(*) FROM vulnerabilities v",
+        );
+        push_vulnerability_where(&mut insufficient_query, user_id, scope, filter);
+        insufficient_query.push(
+            " AND v.severity IN ('critical', 'high')              AND COALESCE(NULLIF(v.evidence_level, ''), 'L1') NOT IN ('L3', 'L4')",
+        );
+        let evidence_insufficient_count = insufficient_query
+            .build_query_scalar::<i64>()
+            .fetch_one(self.pool())
+            .await?;
+        let pending_verification = by_verification_status
+            .get("pending")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         Ok(json!({
             "total": total,
             "distinct": total,
             "by_severity": by_severity,
             "by_status": by_status,
+            "by_verification_status": by_verification_status,
+            "by_evidence_level": by_evidence_level,
+            "pending_verification": pending_verification,
+            "evidence_insufficient": evidence_insufficient_count,
         }))
     }
 
@@ -1149,6 +1400,8 @@ impl Database {
             "assessment_ids": collect(|item| item.assessment_id.clone()),
             "severity": collect(|item| item.severity.clone()),
             "status": collect(|item| item.status.clone()),
+            "verification_status": VERIFICATION_STATUSES,
+            "evidence_level": EVIDENCE_LEVELS,
             "conversation_tags": collect(|item| item.conversation_tag.clone()),
             "task_tags": collect(|item| item.task_tag.clone()),
         }))
@@ -1629,6 +1882,16 @@ fn push_vulnerability_where(
             .push(" AND v.status = ")
             .push_bind(filter.status.trim().to_owned());
     }
+    if !filter.verification_status.trim().is_empty() {
+        query
+            .push(" AND COALESCE(NULLIF(v.verification_status, ''), 'pending') = ")
+            .push_bind(filter.verification_status.trim().to_ascii_lowercase());
+    }
+    if !filter.evidence_level.trim().is_empty() {
+        query
+            .push(" AND COALESCE(NULLIF(v.evidence_level, ''), 'L1') = ")
+            .push_bind(filter.evidence_level.trim().to_ascii_uppercase());
+    }
     if !filter.host_q.trim().is_empty() {
         let pattern = format!("%{}%", filter.host_q.trim().to_ascii_lowercase());
         query
@@ -1832,6 +2095,50 @@ fn vulnerability_from_row(row: sqlx::sqlite::SqliteRow) -> Vulnerability {
             .get::<Option<String>, _>("retest_notes")
             .unwrap_or_default(),
         retest_log: row.get("retest_log"),
+        verification_status: normalize_verification_status(
+            &row.try_get::<Option<String>, _>("verification_status")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        )
+        .unwrap_or_else(|| "pending".into()),
+        evidence_level: normalize_evidence_level(
+            &row.try_get::<Option<String>, _>("evidence_level")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        )
+        .unwrap_or_else(|| "L1".into()),
+        poc_script: row
+            .try_get::<Option<String>, _>("poc_script")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        request_evidence: row
+            .try_get::<Option<String>, _>("request_evidence")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        response_evidence: row
+            .try_get::<Option<String>, _>("response_evidence")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        verified_by: row
+            .try_get::<Option<String>, _>("verified_by")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        verified_at: row
+            .try_get::<Option<String>, _>("verified_at")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        verification_note: row
+            .try_get::<Option<String>, _>("verification_note")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
         fingerprint: row.get("fingerprint"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
@@ -1862,4 +2169,8 @@ fn apply_vulnerability_summary(vulnerability: &mut Vulnerability, summary_only: 
     vulnerability.recommendation.clear();
     vulnerability.retest_notes.clear();
     vulnerability.retest_log.clear();
+    vulnerability.poc_script.clear();
+    vulnerability.request_evidence.clear();
+    vulnerability.response_evidence.clear();
+    vulnerability.verification_note.clear();
 }

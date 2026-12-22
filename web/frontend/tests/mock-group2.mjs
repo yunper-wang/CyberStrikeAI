@@ -185,6 +185,7 @@ export const GROUP2_ROUTES = {
     vulnerabilities: [{
       id: 'v1', title: '示例漏洞', severity: 'high', status: 'open',
       type: 'xss', target: 'https://example.com/search', project_id: 'p1',
+      verification_status: 'pending', evidence_level: 'L2',
       created_at: now, updated_at: now
     }],
     total: 1,
@@ -194,7 +195,12 @@ export const GROUP2_ROUTES = {
   },
   'GET /vulnerabilities/stats': {
     total: 1, distinct: 1,
-    by_severity: { critical: 0, high: 1, medium: 0, low: 0, info: 0 }
+    by_severity: { critical: 0, high: 1, medium: 0, low: 0, info: 0 },
+    by_verification_status: {
+      pending: 1, confirmed: 0, excluded: 0, manual_review: 0
+    },
+    by_evidence_level: { L1: 0, L2: 1, L3: 0, L4: 0 },
+    pending_verification: 1, evidence_insufficient: 1
   },
   'GET /vulnerabilities/filter-options': {
     project_ids: ['p1'], conversation_tags: [], task_tags: [], assessment_ids: []
@@ -202,13 +208,30 @@ export const GROUP2_ROUTES = {
   'GET /vulnerabilities/v1': {
     id: 'v1', title: '示例漏洞', severity: 'high', status: 'open', type: 'xss',
     target: 'https://example.com/search', description: '示例描述',
-    project_id: 'p1', created_at: now, updated_at: now
+    project_id: 'p1', verification_status: 'pending', evidence_level: 'L2',
+    reproduction_steps: '1. 打开搜索页\n2. 输入示例载荷',
+    evidence: '示例证据概述', poc_script: 'curl -s "https://example.com/search?q=example"',
+    request_evidence: 'GET /search?q=example HTTP/1.1\nHost: example.com',
+    response_evidence: 'HTTP/1.1 200 OK\n\n示例响应',
+    recommendation: '示例修复建议',
+    created_at: now, updated_at: now
+  },
+  'POST /vulnerabilities/v1/verification': {
+    id: 'v1', title: '示例漏洞', severity: 'high', status: 'open',
+    verification_status: 'confirmed', evidence_level: 'L3',
+    verified_by: 'admin', verified_at: now, verification_note: '示例验证说明'
   },
   'GET /vulnerabilities/v1/context': {
     vulnerability: {
       id: 'v1', title: '示例漏洞', severity: 'high', status: 'open', type: 'xss',
       target: 'https://example.com/search', description: '示例描述',
       impact: '示例影响', recommendation: '示例修复建议', project_id: 'p1',
+      verification_status: 'pending', evidence_level: 'L2',
+      reproduction_steps: '1. 打开搜索页\n2. 输入示例载荷',
+      evidence: '示例证据概述',
+      poc_script: 'curl -s "https://example.com/search?q=example"',
+      request_evidence: 'GET /search?q=example HTTP/1.1\nHost: example.com',
+      response_evidence: 'HTTP/1.1 200 OK\n\n示例响应',
       created_at: now, updated_at: now
     },
     history: [{ kind: 'created', created_at: now, actor: 'admin', status: 'open' }],

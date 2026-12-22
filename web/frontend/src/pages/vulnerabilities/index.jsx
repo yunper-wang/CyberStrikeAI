@@ -9,9 +9,11 @@ import {
   Tag, Textarea, Toolbar, useToast
 } from '../../components/ui.jsx';
 import {
-  FILTER_KEYS, SEVERITY_CODES, SEVERITY_LABELS, SORT_OPTIONS, VulnStatusTag,
+  EVIDENCE_LEVEL_CODES, EVIDENCE_LEVEL_LABELS, EvidenceLevelTag, FILTER_KEYS,
+  SEVERITY_CODES, SEVERITY_LABELS, SORT_OPTIONS, VERIFICATION_CODES,
+  VERIFICATION_LABELS, VerificationTag, VulnStatusTag, evidenceLevelOptions,
   filterQuery, hasActiveFilters, hostText, listOf, severityOptions, shortId,
-  statsQuery, statusOptions, useResource
+  statsQuery, statusOptions, useResource, verificationOptions
 } from './shared.jsx';
 import VulnDetail, { RetestDrawer } from './detail.jsx';
 
@@ -49,6 +51,10 @@ export default function VulnerabilitiesPage() {
     q: query.q || '',
     severity: SEVERITY_CODES.includes(query.severity) ? query.severity : '',
     status: query.status || '',
+    verification_status: VERIFICATION_CODES.includes(query.verification_status)
+      ? query.verification_status : '',
+    evidence_level: EVIDENCE_LEVEL_CODES.includes(query.evidence_level)
+      ? query.evidence_level : '',
     archived: ['true', 'all'].includes(query.archived) ? query.archived : '',
     project_id: query.project_id || '',
     conversation_id: query.conversation_id || '',
@@ -121,6 +127,10 @@ export default function VulnerabilitiesPage() {
     () => Object.fromEntries(projects.map(p => [p.id, p.name])), [projects]);
 
   const bySeverity = stats.data?.by_severity || {};
+  const byVerification = stats.data?.by_verification_status || {};
+  const pendingVerification = Number(
+    stats.data?.pending_verification ?? byVerification.pending) || 0;
+  const evidenceInsufficientCount = Number(stats.data?.evidence_insufficient) || 0;
   const statTotal = Number(stats.data?.total) || 0;
   const distinctCount = Number(stats.data?.distinct) || 0;
 
@@ -224,8 +234,14 @@ export default function VulnerabilitiesPage() {
       }
       files.forEach((file, index) => saveMarkdownFile(
         file.filename || `vulnerability-export-${index + 1}.md`, file.content || ''));
-      toast.success(files.length > 1
-        ? `已开始下载 ${formatNumber(files.length)} 份报告` : '报告已开始下载');
+      const confirmedTotal = Number(payload?.confirmed_total);
+      const unconfirmedTotal = Number(payload?.unconfirmed_total);
+      const scopeText = Number.isFinite(confirmedTotal)
+        ? `（正文已复现确认 ${formatNumber(confirmedTotal)} 条`
+          + `，未确认单列 ${formatNumber(unconfirmedTotal || 0)} 条）`
+        : '';
+      toast.success((files.length > 1
+        ? `已开始下载 ${formatNumber(files.length)} 份报告` : '报告已开始下载') + scopeText);
     } catch (err) {
       toast.error(errorMessage(err, '导出失败'));
     } finally {
@@ -256,7 +272,8 @@ export default function VulnerabilitiesPage() {
 
   const pageError = list.error;
   const FILTER_CHIP_LABELS = {
-    q: '关键词', severity: '严重度', status: '状态', archived: '归档',
+    q: '关键词', severity: '严重度', status: '状态',
+    verification_status: '验证状态', evidence_level: '证据等级', archived: '归档',
     project_id: '项目', conversation_tag: '会话标签', task_tag: '任务标签',
     assessment_id: '深度测评', conversation_id: '会话', task_id: '任务'
   };
@@ -266,6 +283,8 @@ export default function VulnerabilitiesPage() {
       key,
       label: `${FILTER_CHIP_LABELS[key] || key}：${key === 'severity'
         ? SEVERITY_LABELS[value] || value
+        : key === 'verification_status' ? VERIFICATION_LABELS[value] || value
+        : key === 'evidence_level' ? EVIDENCE_LEVEL_LABELS[value] || value
         : key === 'project_id' ? projectNames[value] || value
           : key === 'archived' ? (value === 'true' ? '已归档' : '含归档')
             : value}`
@@ -307,6 +326,38 @@ export default function VulnerabilitiesPage() {
         })}
       </div>
 
+      {/* 验证计数行：紧凑文本按钮，可点切换验证筛选（计数口径同统计筛选） */}
+      <div role="group" aria-label="验证状态计数" style={{
+        display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center',
+        margin: '-8px 0 18px'
+      }}>
+        <span className="muted small">验证：</span>
+        {VERIFICATION_CODES.map(code => {
+          const active = filters.verification_status === code;
+          const count = code === 'pending'
+            ? pendingVerification : Number(byVerification[code]) || 0;
+          return (
+            <button key={code} type="button" aria-pressed={active}
+              className="btn btn-sm"
+              style={{
+                borderRadius: 'var(--radius-pill)',
+                borderColor: active ? 'var(--brand)' : 'transparent',
+                background: active ? 'var(--brand-soft)' : 'var(--surface-2)',
+                fontWeight: active ? 600 : undefined
+              }}
+              onClick={() => applyFilter(
+                'verification_status', active ? '' : code)}>
+              {VERIFICATION_LABELS[code]} {formatNumber(count)}
+            </button>
+          );
+        })}
+        {evidenceInsufficientCount > 0 ? (
+          <span className="small" role="status" style={{ color: 'var(--danger)' }}>
+            证据不足（严重/高危未达 L3）{formatNumber(evidenceInsufficientCount)} 条
+          </span>
+        ) : null}
+      </div>
+
       {stats.error && !stats.loading ? (
         <div style={{ marginBottom: 12 }}>
           <Alert tone="warning"
@@ -339,6 +390,19 @@ export default function VulnerabilitiesPage() {
             <Select value={filters.status} placeholder="全部状态" aria-label="漏洞状态"
               options={statusOptions}
               onChange={e => applyFilter('status', e.target.value)} />
+            <Select value={filters.verification_status} placeholder="全部验证状态"
+              aria-label="验证状态"
+              options={verificationOptions.map(option => ({
+                ...option,
+                label: `${option.label}（${formatNumber(
+                  option.value === 'pending'
+                    ? pendingVerification
+                    : Number(byVerification[option.value]) || 0)}）`
+              }))}
+              onChange={e => applyFilter('verification_status', e.target.value)} />
+            <Select value={filters.evidence_level} placeholder="全部证据等级"
+              aria-label="证据等级" options={evidenceLevelOptions}
+              onChange={e => applyFilter('evidence_level', e.target.value)} />
             <Select value={filters.archived} aria-label="归档状态"
               options={[
                 { value: '', label: '未归档' },
@@ -487,8 +551,17 @@ export default function VulnerabilitiesPage() {
                     render: r => <SeverityTag severity={r.severity} />
                   },
                   {
-                    key: 'status', label: '状态', width: 100,
-                    render: r => <VulnStatusTag status={r.status} />
+                    key: 'status', label: '状态 / 验证', width: 170,
+                    render: r => (
+                      <span style={{
+                        display: 'inline-flex', gap: 4, flexWrap: 'wrap',
+                        alignItems: 'center'
+                      }}>
+                        <VulnStatusTag status={r.status} />
+                        <VerificationTag vuln={r} />
+                        <EvidenceLevelTag vuln={r} compact />
+                      </span>
+                    )
                   },
                   {
                     key: 'target', label: '目标 / 宿主', width: 220, ellipsis: true,
@@ -606,7 +679,8 @@ export default function VulnerabilitiesPage() {
         <VulnDetail vulnId={detailId} canWrite={canWrite}
           onClose={() => patchParams({ id: null })}
           onEdit={vuln => setEditorTarget(vuln)}
-          onOpenVuln={id => patchParams({ id })} />
+          onOpenVuln={id => patchParams({ id })}
+          onChanged={() => { list.reload(true); stats.reload(true); }} />
       ) : null}
       {editorTarget !== undefined ? (
         <VulnEditor vuln={editorTarget} projects={projects}
@@ -705,7 +779,8 @@ const EMPTY_VULN = {
   title: '', severity: '', status: 'open', type: '', target: '', project_id: '',
   conversation_id: '', conversation_tag: '', task_tag: '', description: '',
   preconditions: '', reproduction_steps: '', evidence: '', impact: '',
-  recommendation: '', retest_notes: ''
+  recommendation: '', retest_notes: '', evidence_level: 'L1',
+  poc_script: '', request_evidence: '', response_evidence: ''
 };
 
 function VulnEditor({ vuln, projects, onClose, onSaved }) {
@@ -721,7 +796,11 @@ function VulnEditor({ vuln, projects, onClose, onSaved }) {
     description: vuln.description || '', preconditions: vuln.preconditions || '',
     reproduction_steps: vuln.reproduction_steps || '', evidence: vuln.evidence || '',
     impact: vuln.impact || '', recommendation: vuln.recommendation || '',
-    retest_notes: vuln.retest_notes || ''
+    retest_notes: vuln.retest_notes || '',
+    evidence_level: vuln.evidence_level || 'L1',
+    poc_script: vuln.poc_script || '',
+    request_evidence: vuln.request_evidence || '',
+    response_evidence: vuln.response_evidence || ''
   } : EMPTY_VULN);
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState(null);
@@ -793,6 +872,10 @@ function VulnEditor({ vuln, projects, onClose, onSaved }) {
       evidence: values.evidence || '', impact: values.impact || '',
       recommendation: values.recommendation || '',
       retest_notes: values.retest_notes || '',
+      evidence_level: values.evidence_level || 'L1',
+      poc_script: values.poc_script || '',
+      request_evidence: values.request_evidence || '',
+      response_evidence: values.response_evidence || '',
       project_id: trim(values.project_id),
       conversation_tag: trim(values.conversation_tag),
       task_tag: trim(values.task_tag)
@@ -847,6 +930,11 @@ function VulnEditor({ vuln, projects, onClose, onSaved }) {
           <Select value={values.status} options={statusOptions}
             onChange={e => update({ status: e.target.value })} />
         </Field>
+        <Field label="证据等级" hint="L1 线索 / L2 请求响应 / L3 可复现 PoC / L4 独立复现确认">
+          <Select value={values.evidence_level || 'L1'} options={evidenceLevelOptions}
+            aria-label="证据等级"
+            onChange={e => update({ evidence_level: e.target.value })} />
+        </Field>
         <Field label="目标">
           <Input value={values.target} placeholder="精确到 URL/IP:端口/接口路径/参数名"
             onChange={e => update({ target: e.target.value })} />
@@ -878,7 +966,10 @@ function VulnEditor({ vuln, projects, onClose, onSaved }) {
         ['description', '描述', '说明漏洞摘要、触发点、异常现象和为什么可被利用。', 3],
         ['preconditions', '前置条件', '登录状态、权限、账号、Header/Cookie、特定数据、环境/版本；无则写无。', 2],
         ['reproduction_steps', '复现步骤', '按 1/2/3 编号，写清入口、参数、payload、执行命令、观察点。', 4],
-        ['evidence', '证据 / POC', '原始请求/响应、curl/工具命令、截图说明、日志、回连记录等。', 4],
+        ['evidence', '证据概述', '证据结论概述；原文分别填入下方 PoC / 请求 / 响应证据。', 3],
+        ['poc_script', 'PoC 脚本', '可复现的脚本或命令原文（L3 证据）。', 4],
+        ['request_evidence', '请求证据', '原始请求原文（方法、路径、Header、Body）。', 4],
+        ['response_evidence', '响应证据', '原始响应原文（状态码、Header、关键 Body）。', 4],
         ['impact', '影响', '结合已验证事实说明实际影响，例如越权读取哪些数据。', 3],
         ['recommendation', '修复建议', '写具体修复点和复测标准。', 3],
         ['retest_notes', '复测方式', '修复后如何验证漏洞已关闭，包括应返回的状态码、错误信息或访问控制结果。', 3]
