@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec};
+use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec, validate_tool_name};
 use agent_tools::{ToolError, ToolExecutor};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,7 @@ fn validate_recipe(recipe: &ToolRecipe) -> Result<(), String> {
     if recipe.name != recipe.name.trim() {
         return Err("tool name must not contain surrounding whitespace".into());
     }
+    validate_tool_name(&recipe.name)?;
     let mut names = BTreeSet::new();
     for parameter in &recipe.parameters {
         if parameter.name.trim().is_empty() {
@@ -728,6 +729,26 @@ mod tests {
             .find(|recipe| recipe.name == "nmap")
             .expect("nmap recipe");
         assert_eq!(nmap.description, recipe_spec(nmap, "full").description);
+    }
+
+    #[test]
+    fn rejects_tool_names_that_providers_cannot_accept() {
+        let recipe = ToolRecipe {
+            name: "bad.tool".into(),
+            command: "echo".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let error = validate_recipe(&recipe).expect_err("invalid tool name");
+        assert!(error.contains("invalid tool name"), "{error}");
+
+        let too_long = ToolRecipe {
+            name: "a".repeat(65),
+            command: "echo".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(validate_recipe(&too_long).is_err());
     }
 
     #[test]

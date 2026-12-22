@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use agent_core::{RunRequest, ToolSpec};
+use agent_core::{RunRequest, ToolSpec, deduplicate_tool_specs};
 use serde_json::{Value, json};
 
 pub const TOOL_SEARCH_NAME: &str = "tool_search";
@@ -19,7 +19,7 @@ pub fn search_enabled(request: &RunRequest) -> bool {
 }
 
 pub fn visible_tools(request: &RunRequest, active: &BTreeSet<String>) -> Vec<ToolSpec> {
-    if !search_enabled(request) {
+    let tools = if !search_enabled(request) {
         let mut tools = request
             .tools
             .iter()
@@ -29,21 +29,22 @@ pub fn visible_tools(request: &RunRequest, active: &BTreeSet<String>) -> Vec<Too
         if request.codemode {
             tools.push(codemode_spec());
         }
-        return tools;
-    }
-
-    let mut tools = request
-        .tools
-        .iter()
-        .filter(|tool| tool.name != TOOL_SEARCH_NAME && active.contains(&tool.name))
-        .cloned()
-        .collect::<Vec<_>>();
-    tools.push(tool_search_spec());
-    if request.codemode {
-        tools.retain(|tool| tool.name != CODEMODE_NAME);
-        tools.push(codemode_spec());
-    }
-    tools
+        tools
+    } else {
+        let mut tools = request
+            .tools
+            .iter()
+            .filter(|tool| tool.name != TOOL_SEARCH_NAME && active.contains(&tool.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        tools.push(tool_search_spec());
+        if request.codemode {
+            tools.retain(|tool| tool.name != CODEMODE_NAME);
+            tools.push(codemode_spec());
+        }
+        tools
+    };
+    deduplicate_tool_specs(tools)
 }
 
 pub fn tool_search_spec() -> ToolSpec {

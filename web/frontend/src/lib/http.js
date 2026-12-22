@@ -1,277 +1,281 @@
 /**
- * HTTP 访问层：统一注入会话令牌、解析错误、处理 401 失效。
- * 所有页面只通过这里访问 /api，不直接调用 fetch。
+ * HTTP 层（按 API 契约盘点 §1/§2 新实现）。
+ * - 路径相对 /api（自动补前缀）；http(s):// 开头视为绝对 URL 原样使用。
+ * - 成功无信封：204→null，JSON→对象/数组，其余→text。
+ * - 401 派发 window 事件 'csai:unauthorized'（AuthProvider 清会话），请求仍抛 ApiError。
+ * - 默认超时 60s；timeout=0 表示不限（SSE 长连接）。
  */
-import { translate } from './messages.js';
 
 export const AUTH_STORAGE_KEY = 'cyberstrike-auth';
+export const UNAUTHORIZED_EVENT = 'csai:unauthorized';
 
+let currentToken = null;
+export function setAuthToken(token) { currentToken = token || null; }
+export function getAuthToken() { return currentToken; }
+
+/** 读本地会话；token 缺失或已过期视为未登录。 */
 export function readStoredAuth() {
-    try {
-        const raw = localStorage.getItem(AUTH_STORAGE_KEY);
-        if (!raw) return null;
-        const stored = JSON.parse(raw);
-        if (!stored?.token || !stored?.expiresAt) return null;
-        const expiry = new Date(stored.expiresAt);
-        if (!Number.isFinite(expiry.getTime()) || expiry.getTime() <= Date.now()) return null;
-        return {
-            token: stored.token,
-            expiresAt: expiry.toISOString(),
-            user: stored.user || null,
-            roles: Array.isArray(stored.roles) ? stored.roles : [],
-            permissions: Array.isArray(stored.permissions) ? stored.permissions : [],
-            scope: stored.scope || ''
-        };
-    } catch (error) {
-        console.warn(translate('common.readSessionFailed', null, '读取会话失败:'), error);
-        return null;
-    }
+  try {
+    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+    if (!raw) return null;
+    const session = JSON.parse(raw);
+    if (!session?.token || !session?.expiresAt) return null;
+    if (new Date(session.expiresAt).getTime() <= Date.now()) return null;
+    return session;
+  } catch {
+    return null;
+  }
 }
 
 export function writeStoredAuth(session) {
-    if (!session) {
-        localStorage.removeItem(AUTH_STORAGE_KEY);
-        return;
-    }
-    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
-}
-
-let currentToken = null;
-let activeGetSignal = null;
-
-export function setAuthToken(token) {
-    currentToken = token || null;
-}
-
-export function getAuthToken() {
-    return currentToken;
-}
-
-/**
- * 在同步启动一组只读请求期间绑定默认 AbortSignal（由 useResource 调用），
- * 使全站各页面未显式透传 signal 的 api.get / Promise.all 请求在切页卸载时也能自动中止底层 fetch。
- */
-export function runWithAbortSignal(signal, fn) {
-    const previous = activeGetSignal;
-    activeGetSignal = signal || null;
-    try {
-        return fn();
-    } finally {
-        activeGetSignal = previous;
-    }
+  try {
+    if (session) localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
+    else localStorage.removeItem(AUTH_STORAGE_KEY);
+  } catch { /* 存储不可用时静默，内存态仍可用 */ }
 }
 
 export class ApiError extends Error {
-    constructor(message, { status = 0, payload = null, path = '' } = {}) {
-        super(message);
-        this.name = 'ApiError';
-        this.status = status;
-        this.payload = payload;
-        this.path = path;
-    }
-}
-
-function buildUrl(path, query) {
-    const url = path.startsWith('http') ? path : `/api${path.startsWith('/') ? path : `/${path}`}`;
-    if (!query) return url;
-    const params = new URLSearchParams();
-    for (const [key, value] of Object.entries(query)) {
-        if (value === undefined || value === null || value === '') continue;
-        if (Array.isArray(value)) {
-            value.forEach(item => params.append(key, item));
-        } else {
-            params.append(key, String(value));
-        }
-    }
-    const qs = params.toString();
-    return qs ? `${url}${url.includes('?') ? '&' : '?'}${qs}` : url;
-}
-
-async function readError(response) {
-    const contentType = response.headers.get('content-type') || '';
-    try {
-        if (contentType.includes('application/json')) {
-            const payload = await response.json();
-            return {
-                message: errorMessage(
-                    { payload },
-                    translate('common.httpFailure', { status: response.status }, '请求失败（HTTP {{status}}）')
-                ),
-                payload
-            };
-        }
-        const text = await response.text();
-        return { message: text?.slice(0, 300) || translate('common.httpFailure', { status: response.status }, '请求失败（HTTP {{status}}）'), payload: text };
-    } catch (error) {
-        return { message: translate('common.httpFailure', { status: response.status }, '请求失败（HTTP {{status}}）'), payload: null };
-    }
-}
-
-export async function request(path, options = {}) {
-    const { method = 'GET', body, query, headers = {}, signal: explicitSignal, raw = false, timeout = 60000 } = options;
-    const signal = explicitSignal !== undefined
-        ? explicitSignal
-        : (method.toUpperCase() === 'GET' ? activeGetSignal : undefined);
-    const finalHeaders = { Accept: 'application/json', ...headers };
-    let payload = body;
-    if (body !== undefined && body !== null && !(body instanceof FormData) && typeof body !== 'string' && !(body instanceof Blob)) {
-        finalHeaders['Content-Type'] = 'application/json';
-        payload = JSON.stringify(body);
-    }
-    if (currentToken && !finalHeaders.Authorization) {
-        finalHeaders.Authorization = `Bearer ${currentToken}`;
-    }
-    const controller = new AbortController();
-    const timer = timeout ? setTimeout(() => controller.abort(), timeout) : null;
-    const abort = () => controller.abort();
-    if (signal) {
-        if (signal.aborted) controller.abort();
-        else signal.addEventListener('abort', abort, { once: true });
-    }
-    let response;
-    try {
-        response = await fetch(buildUrl(path, query), { method, headers: finalHeaders, body: payload, signal: controller.signal });
-    } catch (error) {
-        if (error.name === 'AbortError') throw new ApiError(translate('common.cancelledRequest', null, '请求已取消'), { path });
-        throw new ApiError(translate('common.networkFailure', null, '网络连接失败，请检查服务状态'), { path });
-    } finally {
-        if (timer) clearTimeout(timer);
-        if (signal) signal.removeEventListener('abort', abort);
-    }
-    if (response.status === 401) {
-        window.dispatchEvent(new CustomEvent('csai:unauthorized'));
-    }
-    if (!response.ok) {
-        const { message, payload: errorPayload } = await readError(response);
-        throw new ApiError(message, { status: response.status, payload: errorPayload, path });
-    }
-    if (raw) return response;
-    if (response.status === 204) return null;
-    const contentType = response.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) return response.json();
-    return response.text();
-}
-
-export const api = {
-    get: (path, query, options = {}) => request(path, { ...options, query }),
-    post: (path, body, options = {}) => request(path, { ...options, method: 'POST', body }),
-    put: (path, body, options = {}) => request(path, { ...options, method: 'PUT', body }),
-    patch: (path, body, options = {}) => request(path, { ...options, method: 'PATCH', body }),
-    del: (path, options = {}) => request(path, { ...options, method: 'DELETE' }),
-    raw: (path, options = {}) => request(path, { ...options, raw: true })
-};
-
-/** 读取服务端 `data:` 行格式的 SSE 响应；`[DONE]` 结束当前流。 */
-export async function consumeEventStream(response, onEvent) {
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) return;
-        buffer += decoder.decode(value, { stream: true });
-        let index;
-        while ((index = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, index).replace(/\r$/, '');
-            buffer = buffer.slice(index + 1);
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            if (!data) continue;
-            if (data === '[DONE]') return;
-            try {
-                onEvent?.(JSON.parse(data));
-            } catch {
-                // Ignore malformed or keepalive payloads.
-            }
-        }
-    }
-}
-
-/** 下载二进制响应并触发浏览器保存。 */
-export async function downloadFile(path, { query, filename, method = 'GET', body } = {}) {
-    const response = await request(path, { method, body, query, raw: true, timeout: 120000 });
-    const blob = await response.blob();
-    const disposition = response.headers.get('content-disposition') || '';
-    const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-    const plain = disposition.match(/filename="?([^";]+)"?/i);
-    const name = filename || (encoded ? decodeURIComponent(encoded[1]) : plain?.[1]) || 'download.bin';
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = name;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    return name;
+  constructor(message, { status = 0, payload = null, path = '' } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.payload = payload;
+    this.path = path;
+  }
 }
 
 /**
- * 消费服务端 SSE 流。服务端每行以 `data: ` 前缀发送 JSON 对象。
- * onEvent(payload) 逐条回调，返回 abort 函数。
+ * 错误文案解析顺序（与旧契约一致）：
+ * payload.error 字符串 → error.message（附 error.code）→ payload.message
+ * → 非 JSON 文本前 300 字 → 「请求失败（HTTP status）」。
+ */
+function parseErrorMessage(payload, text, status) {
+  if (payload && typeof payload === 'object') {
+    const err = payload.error;
+    if (typeof err === 'string' && err) return err;
+    if (err && typeof err === 'object' && err.message) {
+      return err.code ? `${err.message}（${err.code}）` : String(err.message);
+    }
+    if (typeof payload.message === 'string' && payload.message) return payload.message;
+  }
+  if (text) return text.slice(0, 300);
+  return `请求失败（HTTP ${status}）`;
+}
+
+/** 从任意错误对象取可展示文案；formatCode 可把后端错误码映射成中文。 */
+export function errorMessage(error, fallback = '操作失败，请稍后重试', formatCode) {
+  if (!error) return fallback;
+  if (formatCode && error instanceof ApiError) {
+    const code = typeof error.payload?.error === 'string' ? error.payload.error : error.payload?.error?.code;
+    const mapped = code ? formatCode(code) : null;
+    if (mapped) return mapped;
+  }
+  return error.message || fallback;
+}
+
+export function errorProp(error, fallback) {
+  return { error: errorMessage(error, fallback) };
+}
+
+/**
+ * 知识库未启用识别：后端运行时未启用时 /knowledge/* 返回错误
+ * 「knowledge is disabled; enable knowledge in settings」（真实后端实测），
+ * 或成功响应带 enabled:false。这属于配置状态而非加载失败，
+ * 调用方应展示「未启用」空状态，不要计入失败。
+ * 只匹配明确的 disabled 信号，其余错误照常按失败处理。
+ */
+export function isKnowledgeDisabledError(error) {
+  if (!error) return false;
+  const payload = error.payload;
+  if (payload && typeof payload === 'object' && payload.enabled === false) return true;
+  const texts = [
+    error.message,
+    typeof payload?.error === 'string' ? payload.error : payload?.error?.message,
+    payload?.error?.code,
+    payload?.message
+  ];
+  return texts.some(text => typeof text === 'string' && /knowledge is disabled/i.test(text));
+}
+
+function buildUrl(path, query) {
+  const base = /^https?:\/\//i.test(path) ? path : `/api${path.startsWith('/') ? '' : '/'}${path}`;
+  if (!query) return base;
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null || value === '') continue;
+    if (Array.isArray(value)) value.forEach(v => { if (v !== undefined && v !== null && v !== '') params.append(key, v); });
+    else params.append(key, value);
+  }
+  const qs = params.toString();
+  return qs ? `${base}${base.includes('?') ? '&' : '?'}${qs}` : base;
+}
+
+function isPlainBody(body) {
+  return body !== undefined && body !== null &&
+    !(body instanceof FormData) && !(body instanceof Blob) &&
+    typeof body !== 'string' && !(body instanceof URLSearchParams);
+}
+
+// 页面组件卸载时自动中止其 GET：useResource 等通过 runWithAbortSignal 绑定默认信号。
+let ambientSignal = null;
+export function runWithAbortSignal(signal, fn) {
+  const prev = ambientSignal;
+  ambientSignal = signal || null;
+  try { return fn(); } finally { ambientSignal = prev; }
+}
+
+async function request(path, options = {}) {
+  const { method = 'GET', body, query, headers = {}, signal, raw = false, timeout = 60000 } = options;
+  const url = buildUrl(path, query);
+  const finalHeaders = { Accept: raw ? '*/*' : 'application/json', ...headers };
+  if (currentToken && !('Authorization' in finalHeaders)) {
+    finalHeaders.Authorization = `Bearer ${currentToken}`;
+  }
+  let finalBody;
+  if (body !== undefined && body !== null) {
+    if (isPlainBody(body)) {
+      finalBody = JSON.stringify(body);
+      if (!('Content-Type' in finalHeaders)) finalHeaders['Content-Type'] = 'application/json';
+    } else {
+      finalBody = body;
+    }
+  }
+
+  const controller = new AbortController();
+  const signals = [signal, method === 'GET' ? ambientSignal : null].filter(Boolean);
+  const onAbort = () => controller.abort();
+  signals.forEach(s => { if (s.aborted) controller.abort(); else s.addEventListener('abort', onAbort, { once: true }); });
+  let timedOut = false;
+  const timer = timeout > 0 ? setTimeout(() => { timedOut = true; controller.abort(); }, timeout) : null;
+
+  let response;
+  try {
+    response = await fetch(url, { method, headers: finalHeaders, body: finalBody, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new ApiError(timedOut ? '请求超时，请稍后重试' : '请求已取消', { status: 0, path });
+    }
+    throw new ApiError('网络连接失败，请检查网络或服务状态', { status: 0, path });
+  } finally {
+    if (timer) clearTimeout(timer);
+    signals.forEach(s => s.removeEventListener('abort', onAbort));
+  }
+
+  if (response.status === 401) {
+    window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
+  }
+  if (raw) {
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      let payload = null;
+      try { payload = JSON.parse(text); } catch { /* 非 JSON */ }
+      throw new ApiError(parseErrorMessage(payload, text, response.status),
+        { status: response.status, payload, path });
+    }
+    return response;
+  }
+  if (response.status === 204) return null;
+  const text = await response.text().catch(() => '');
+  const contentType = response.headers.get('content-type') || '';
+  let payload = null;
+  if (text && contentType.includes('application/json')) {
+    try { payload = JSON.parse(text); } catch { payload = null; }
+  }
+  if (!response.ok) {
+    throw new ApiError(parseErrorMessage(payload, payload ? '' : text, response.status),
+      { status: response.status, payload, path });
+  }
+  return payload !== null ? payload : text;
+}
+
+export const api = {
+  get: (path, query, options) => request(path, { ...options, method: 'GET', query }),
+  post: (path, body, options) => request(path, { ...options, method: 'POST', body }),
+  put: (path, body, options) => request(path, { ...options, method: 'PUT', body }),
+  patch: (path, body, options) => request(path, { ...options, method: 'PATCH', body }),
+  del: (path, options) => request(path, { ...options, method: 'DELETE' }),
+  raw: (path, options) => request(path, { ...options, raw: true }),
+  request
+};
+
+function filenameFromDisposition(header) {
+  if (!header) return null;
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (star) { try { return decodeURIComponent(star[1]); } catch { return star[1]; } }
+  const plain = /filename="?([^";]+)"?/i.exec(header);
+  return plain ? plain[1] : null;
+}
+
+/** 下载文件：优先调用方 filename，其次 Content-Disposition；返回实际文件名。 */
+export async function downloadFile(path, { query, filename, method = 'GET', body, timeout = 120000 } = {}) {
+  const response = await request(path, { method, query, body, raw: true, timeout });
+  const name = filename || filenameFromDisposition(response.headers.get('content-disposition')) || 'download';
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return name;
+}
+
+/**
+ * 消费 SSE 响应体：逐行 `data: <JSON>`，`data: [DONE]` 结束；
+ * 空行/非 data 行/坏 JSON 静默忽略（与旧协议一致）。
+ */
+export async function consumeEventStream(response, onEvent) {
+  if (!response.body) return;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const handleLine = line => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return false;
+    const data = trimmed.slice(5).trim();
+    if (data === '[DONE]') return true;
+    if (!data) return false;
+    try { onEvent(JSON.parse(data)); } catch { /* 坏 JSON 忽略 */ }
+    return false;
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 1);
+      if (handleLine(line)) { try { await reader.cancel(); } catch { /* 已关闭 */ } return; }
+    }
+  }
+  if (buffer) handleLine(buffer);
+}
+
+/**
+ * POST 流式请求（chat 等）：返回 abort 函数。
+ * onEvent(事件对象) / onError(ApiError) / onClose()。
  */
 export function postStream(path, body, { onEvent, onError, onClose, signal } = {}) {
-    const controller = new AbortController();
-    if (signal) {
-        if (signal.aborted) controller.abort();
-        else signal.addEventListener('abort', () => controller.abort(), { once: true });
+  const controller = new AbortController();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+  (async () => {
+    try {
+      const response = await request(path, {
+        method: 'POST', body, raw: true, timeout: 0, signal: controller.signal,
+        headers: { Accept: 'text/event-stream' }
+      });
+      await consumeEventStream(response, evt => onEvent?.(evt));
+      onClose?.();
+    } catch (err) {
+      if (controller.signal.aborted && err?.message === '请求已取消') { onClose?.(); return; }
+      onError?.(err instanceof ApiError ? err : new ApiError(errorMessage(err)));
     }
-    const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
-    if (currentToken) headers.Authorization = `Bearer ${currentToken}`;
-
-    (async () => {
-        try {
-            const response = await fetch(buildUrl(path), {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(body || {}),
-                signal: controller.signal
-            });
-            if (response.status === 401) window.dispatchEvent(new CustomEvent('csai:unauthorized'));
-            if (!response.ok) {
-                const { message } = await readError(response);
-                throw new ApiError(message, { status: response.status, path });
-            }
-            if (!response.body) throw new ApiError(translate('common.noStream'), { path });
-            await consumeEventStream(response, onEvent);
-            onClose?.();
-        } catch (error) {
-            if (error.name === 'AbortError') { onClose?.(); return; }
-            onError?.(error);
-        }
-    })();
-
-    return () => controller.abort();
-}
-
-export function errorMessage(
-    error,
-    fallback = translate('common.failed', null, '操作失败'),
-    formatCode = null
-) {
-    if (!error) return fallback;
-    if (typeof error === 'string') return error;
-    const payload = error.payload;
-    if (payload && typeof payload === 'object') {
-        const body = payload.error;
-        if (typeof body === 'string' && body) return body;
-        if (body && typeof body === 'object') {
-            const message = typeof body.message === 'string' ? body.message : '';
-            const code = typeof body.code === 'string' ? body.code : '';
-            if (message) {
-                if (formatCode) return formatCode(message, code);
-                return code ? `${message}（${code}）` : message;
-            }
-        }
-        if (typeof payload.message === 'string' && payload.message) return payload.message;
-    }
-    if (typeof error.message === 'string' && error.message && error.message !== '[object Object]') {
-        return error.message;
-    }
-    return fallback;
-}
-
-export function errorProp(error, fallback = translate('common.loadFailed', null, '加载失败')) {
-    if (!error) return null;
-    return { message: errorMessage(error, fallback) };
+  })();
+  return () => controller.abort();
 }

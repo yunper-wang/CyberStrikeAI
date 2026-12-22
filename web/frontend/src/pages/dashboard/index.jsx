@@ -1,443 +1,515 @@
-import { useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Banner, Button, Empty, List, Progress, Space, Tag, Typography } from '@douyinfe/semi-ui';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, errorMessage, isKnowledgeDisabledError } from '../../lib/http.js';
+import { navigate } from '../../lib/router.js';
+import { useAuth } from '../../lib/auth.jsx';
 import {
-    IconArrowRight, IconBolt, IconCheckCircleStroked, IconCheckList,
-    IconComment, IconRefresh, IconShield, IconTerminal
-} from '@douyinfe/semi-icons';
-import { api } from '../../lib/http';
-import { useI18n, useT } from '../../lib/i18n';
-import { useInterval, useResource } from '../../components/hooks';
-import { PageHeader, SectionCard, StatGrid, ErrorBanner, SeverityTag } from '../../components/ui';
-import { formatDateTime, formatNumber, formatPercent } from '../../lib/format';
-import VulnerabilityOverview, { asCount, displayCount, severityCount } from './vulnerability-overview';
-import './page.css';
+  formatNumber, formatPercent, formatRelative, formatShare, formatTime,
+  severityMeta, sharePercent, statusMeta
+} from '../../lib/format.js';
+import {
+  Alert, Button, Card, Empty, PageHeader, SeverityTag, SkeletonRows, StatusTag, Switch
+} from '../../components/ui.jsx';
+import { Icon } from '../../components/icons.jsx';
 
-const { Text } = Typography;
+/**
+ * 仪表盘：只读聚合（契约盘点 §5 dashboard，17 个端点）。
+ * 每分区独立请求、独立错误态：单端点失败只让该卡显示「暂不可用」，
+ * 不拖垮整页；顶部汇总不可用分区数。60 秒自动刷新可关。
+ */
+const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
+const SECTIONS = [
+  ['agentTasks', () => api.get('/agent-loop/tasks')],
+  ['vulnStats', () => api.get('/vulnerabilities/stats')],
+  ['openVulnStats', () => api.get('/vulnerabilities/stats', { status: 'open' })],
+  ['vulnList', () => api.get('/vulnerabilities', { limit: 8, page: 1 })],
+  ['batchQueues', () => api.get('/batch-tasks', { status: 'running', limit: 1 })],
+  ['monitorStats', () => api.get('/monitor/stats', { top: 8 })],
+  ['tokenUsage', () => api.get('/usage/tokens', { days: 7, limit: 20 })],
+  ['hitlPending', () => api.get('/hitl/pending', { pageSize: 1 })],
+  ['projectSummary', () => api.get('/projects/dashboard-summary', { fact_limit: 8 })],
+  ['knowledgeStats', () => api.get('/knowledge/stats')],
+  ['skillsStats', () => api.get('/skills/stats')],
+  ['roles', () => api.get('/roles')],
+  ['agents', () => api.get('/multi-agent/markdown-agents')],
+  ['externalMcp', () => api.get('/external-mcp/stats')],
+  ['webshell', () => api.get('/webshell/connections')],
+  ['c2Listeners', () => api.get('/c2/listeners')],
+  ['c2Sessions', () => api.get('/c2/sessions', { limit: 200 })],
+  ['toolsConfig', () => api.get('/config/tools', { page: 1, page_size: 1, include_external: false })]
+];
 
-async function safe(path, query) {
-    try {
-        return await api.get(path, query);
-    } catch {
-        return null;
-    }
+function asCount(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+function showCount(value) {
+  const n = asCount(value);
+  return n === null ? '—' : formatNumber(n);
+}
+function listOf(payload, ...keys) {
+  if (Array.isArray(payload)) return payload;
+  for (const key of keys) if (Array.isArray(payload?.[key])) return payload[key];
+  return null;
+}
+function countOf(payload, ...keys) {
+  const list = listOf(payload, ...keys);
+  return list ? list.length : null;
+}
+function severityCount(stats, key) {
+  if (!stats) return null;
+  const counts = stats.by_severity || stats.bySeverity || {};
+  return asCount(counts[key] ?? 0);
 }
 
-async function loadDashboard() {
-    const [
-        agentTasks, vulnStats, pendingVulnStats, vulnList, batchQueues, monitorStats, tokenUsage,
-        hitlPending, projectSummary
-    ] = await Promise.all([
-        safe('/agent-loop/tasks'),
-        safe('/vulnerabilities/stats'),
-        safe('/vulnerabilities/stats', { status: 'open' }),
-        safe('/vulnerabilities', { limit: 8, page: 1 }),
-        safe('/batch-tasks', { status: 'running', limit: 1 }),
-        safe('/monitor/stats', { top: 8 }),
-        safe('/usage/tokens', { days: 7, limit: 20 }),
-        safe('/hitl/pending', { pageSize: 1 }),
-        safe('/projects/dashboard-summary', { fact_limit: 8 })
-    ]);
-    return dashboardSnapshot({
-        agentTasks, vulnStats, pendingVulnStats, vulnList, batchQueues, monitorStats, tokenUsage,
-        hitlPending, projectSummary
-    });
+function SectionState({ section, emptyTitle, emptyDescription, onRetry, children }) {
+  if (!section || section.status === 'loading') return <SkeletonRows rows={4} />;
+  if (section.status === 'error') {
+    return <Empty icon="alert" title="该分区暂不可用"
+      description={`数据加载失败：${section.error}。其余分区不受影响。`}
+      action={onRetry ? (
+        <Button size="sm" icon="refresh" onClick={onRetry}>重试该分区</Button>
+      ) : null} />;
+  }
+  if (children === null) return <Empty title={emptyTitle || '暂无数据'} description={emptyDescription} />;
+  return children;
 }
 
-async function loadCapabilities() {
-    const [knowledgeStats, skillsStats, roles, agents, externalMcp, webshell, c2Listeners, c2Sessions, toolsConfig] = await Promise.all([
-        safe('/knowledge/stats'),
-        safe('/skills/stats'),
-        safe('/roles'),
-        safe('/multi-agent/markdown-agents'),
-        safe('/external-mcp/stats'),
-        safe('/webshell/connections'),
-        safe('/c2/listeners'),
-        safe('/c2/sessions', { limit: 200 }),
-        safe('/config/tools', { page: 1, page_size: 1, include_external: false })
-    ]);
-    return dashboardSnapshot({ knowledgeStats, skillsStats, roles, agents, externalMcp, webshell, c2Listeners, c2Sessions, toolsConfig });
+function Kpi({ label, value, sub, scope, icon, tone, onClick, loading }) {
+  return (
+    <button type="button" className="stat" onClick={onClick} aria-label={`${label}，点击查看详情`}>
+      <span className="stat-label">{icon ? <Icon name={icon} size={15} /> : null}{label}</span>
+      <span className="stat-value" style={tone ? { color: `var(--${tone})` } : undefined}>
+        {loading ? '…' : value}
+      </span>
+      <span className="stat-sub">{loading ? '正在刷新…' : sub || ''}</span>
+      {scope ? <span className="stat-scope">{scope}</span> : null}
+    </button>
+  );
 }
 
-function dashboardSnapshot(sources) {
-    return {
-        ...sources,
-        unavailableCount: Object.values(sources).filter(value => value == null).length,
-        sourceCount: Object.keys(sources).length,
-        loadedAt: new Date().toISOString()
-    };
-}
-
-function getList(value, ...keys) {
-    if (Array.isArray(value)) return value;
-    for (const key of keys) {
-        if (Array.isArray(value?.[key])) return value[key];
-    }
-    return null;
-}
-
-function countList(value, ...keys) {
-    return getList(value, ...keys)?.length ?? null;
-}
-
-function DashboardEmpty({ loading, unavailable, title, description }) {
-    const t = useT();
-    return (
-        <Empty
-            className="dashboard-empty"
-            title={loading ? t('dashboard.cards.loading') : unavailable ? t('dashboard.cards.unavailable') : title}
-            description={loading ? t('dashboard.cards.wait') : unavailable ? t('dashboard.cards.failed') : description}
-        />
-    );
-}
-
-function RecentVulnerabilities({ data, loading, onOpen }) {
-    const t = useT();
-    const list = getList(data, 'vulnerabilities');
-    return (
-        <List
-            className="dashboard-list dashboard-feed"
-            loading={loading}
-            dataSource={list || []}
-            emptyContent={<DashboardEmpty loading={loading} unavailable={list === null} title={t('dashboard.cards.noIssues')} description={t('dashboard.cards.issuesHint')} />}
-            renderItem={item => (
-                <List.Item
-                    key={item.id}
-                    main={(
-                        <div className="dashboard-record">
-                            <Button theme="borderless" className="dashboard-record-link" onClick={() => onOpen(item.id)}>
-                                {item.title || item.name || t('dashboard.cards.untitledIssue')}
-                            </Button>
-                            <Text type="tertiary" size="small" className="dashboard-meta">
-                                {item.host || item.target || '—'} · {formatDateTime(item.created_at)}
-                            </Text>
-                        </div>
-                    )}
-                    extra={<SeverityTag severity={item.severity} />}
-                />
-            )}
-        />
-    );
-}
-
-function RecentFacts({ summary, loading, onOpen }) {
-    const t = useT();
-    const facts = getList(summary, 'recent_facts', 'facts');
-    return (
-        <List
-            className="dashboard-list dashboard-feed dashboard-facts"
-            split={false}
-            loading={loading}
-            dataSource={facts || []}
-            emptyContent={<DashboardEmpty loading={loading} unavailable={facts === null} title={t('dashboard.cards.noFacts')} description={t('dashboard.cards.factsHint')} />}
-            renderItem={(fact, index) => (
-                <List.Item
-                    key={fact.id || fact.key || fact.fact_key || index}
-                    main={(
-                        <div className="dashboard-record">
-                            <Text strong className="dashboard-fact-title">{fact.title || fact.summary || fact.key || fact.fact_key || fact.subject || t('dashboard.cards.fact')}</Text>
-                            <Text type="tertiary" size="small" className="dashboard-meta">
-                                {fact.project_name || fact.projectName || fact.value || '—'}
-                            </Text>
-                        </div>
-                    )}
-                    extra={(
-                        <Space spacing={8}>
-                            {fact.status && <Tag size="small">{fact.status}</Tag>}
-                            {fact.project_id && (
-                                <Button theme="borderless" icon={<IconArrowRight />} aria-label={t('dashboard.cards.viewProject')} onClick={() => onOpen(fact.project_id)} />
-                            )}
-                        </Space>
-                    )}
-                />
-            )}
-        />
-    );
+function RowLine({ title, meta, extra, onClick }) {
+  const body = (
+    <>
+      <span className="row-line-body">
+        <span className="row-line-title" title={title} style={{ display: 'block' }}>{title}</span>
+        {meta ? <span className="row-line-meta" title={meta} style={{ display: 'block' }}>{meta}</span> : null}
+      </span>
+      {extra}
+    </>
+  );
+  return onClick ? (
+    <button type="button" className="row-line" onClick={onClick}>{body}</button>
+  ) : <div className="row-line">{body}</div>;
 }
 
 export default function DashboardPage() {
-    const { lang, t } = useI18n();
-    const navigate = useNavigate();
-    const { data, loading, error, reload: reloadDashboard } = useResource(loadDashboard, []);
-    const capabilities = useResource(loadCapabilities, []);
-    const extra = capabilities.data;
-    const unavailableCount = (data?.unavailableCount ?? 0) + (extra?.unavailableCount ?? 0);
-    const loadedSourceCount = (data?.sourceCount ?? 0) + (extra?.sourceCount ?? 0);
-    const allUnavailable = loadedSourceCount > 0 && unavailableCount === loadedSourceCount;
-    function reload(options) {
-        reloadDashboard(options);
-        capabilities.reload(options);
-    }
-    useInterval(() => reload({ silent: true }), 60000);
+  const { hasPermission } = useAuth();
+  const [sections, setSections] = useState({});
+  const [refreshing, setRefreshing] = useState(false);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [updatedAt, setUpdatedAt] = useState(null);
+  const [, setNextRefreshAt] = useState(null);
+  const seqRef = useRef(0);
 
-    const metrics = useMemo(() => {
-        const compactNumber = new Intl.NumberFormat(lang, { notation: 'compact', maximumFractionDigits: 1 });
-        const runningAgents = countList(data?.agentTasks, 'tasks');
-        const tokenCount = asCount(data?.tokenUsage?.summary?.totalTokens);
-        const critical = severityCount(data?.vulnStats, 'critical');
-        const pendingHigh = severityCount(data?.pendingVulnStats, 'high');
-        const summary = data?.monitorStats?.summary;
-        const successCalls = asCount(summary?.successCalls);
-        const failedCalls = asCount(summary?.failedCalls);
-        const effective = successCalls === null || failedCalls === null ? null : successCalls + failedCalls;
-        const rate = effective > 0 ? successCalls / effective : null;
-        const batchRunning = asCount(data?.batchQueues?.total);
-        return [
-            {
-                id: 'tasks',
-                label: t('dashboard.runningConversations', null, '运行中任务'),
-                value: displayCount(runningAgents),
-                detail: t('dashboard.cards.running', { count: displayCount(batchRunning) }),
-                icon: <IconCheckList />,
-                onClick: () => navigate('/tasks')
-            },
-            {
-                id: 'vulnerabilities',
-                label: t('dashboard.vulnTotal', null, '漏洞总数'),
-                value: displayCount(data?.vulnStats?.total),
-                detail: t('dashboard.openHighCountLabel', { count: displayCount(pendingHigh) }, `待处理高危 ${displayCount(pendingHigh)}`),
-                tone: critical > 0 ? 'danger' : undefined,
-                icon: <IconShield />,
-                onClick: () => navigate('/vulnerabilities')
-            },
-            {
-                id: 'calls',
-                label: t('dashboard.toolCalls', null, '工具调用'),
-                value: displayCount(summary?.totalCalls),
-                detail: t('dashboard.cards.tools', { count: displayCount(summary?.toolCount) }),
-                icon: <IconTerminal />,
-                onClick: () => navigate('/mcp?tab=monitor')
-            },
-            {
-                id: 'rate',
-                label: t('dashboard.successRate', null, '执行成功率'),
-                value: rate === null ? '—' : formatPercent(rate),
-                detail: effective === null ? t('dashboard.cards.resultsUnavailable') : effective === 0 ? t('dashboard.cards.noCalls') : t('dashboard.cards.failures', { count: displayCount(failedCalls) }),
-                tone: rate !== null && rate < 0.8 ? 'warning' : undefined,
-                icon: <IconCheckCircleStroked />,
-                onClick: () => navigate('/mcp?tab=monitor')
-            },
-            {
-                id: 'tokens',
-                label: t('dashboard.tokenUsage', null, 'Token 用量（7 天）'),
-                value: tokenCount >= 1_000_000 ? compactNumber.format(tokenCount) : displayCount(tokenCount),
-                valueTitle: tokenCount >= 1_000_000 ? displayCount(tokenCount) : undefined,
-                detail: t('dashboard.cards.totalCalls', { count: displayCount(data?.tokenUsage?.summary?.modelCalls ?? data?.tokenUsage?.summary?.calls) }),
-                icon: <IconBolt />,
-                onClick: () => navigate('/settings?section=token-usage')
-            }
-        ].map(metric => ({ ...metric, loading, detail: loading ? t('dashboard.cards.refreshing') : metric.detail }));
-    }, [data, loading, navigate, t, lang]);
-
-    const alerts = useMemo(() => {
-        const list = [];
-        const critical = severityCount(data?.vulnStats, 'critical');
-        if (critical > 0) list.push({ id: 'critical', text: t('dashboard.cards.critical', { count: displayCount(critical) }), page: '/vulnerabilities' });
-        const pending = asCount(data?.hitlPending?.total);
-        if (pending > 0) list.push({ id: 'pending', text: t('dashboard.cards.pending', { count: displayCount(pending) }), page: '/security?tab=hitl' });
-        const failed = asCount(data?.monitorStats?.summary?.failedCalls);
-        if (failed > 0) list.push({ id: 'failed', text: t('dashboard.cards.toolFailures', { count: displayCount(failed) }), page: '/mcp?tab=monitor' });
-        const mcpTotal = asCount(extra?.externalMcp?.total);
-        const mcpConnected = asCount(extra?.externalMcp?.connected);
-        if (mcpTotal !== null && mcpConnected !== null && mcpTotal > mcpConnected) {
-            list.push({ id: 'mcp', text: t('dashboard.cards.offline', { count: displayCount(mcpTotal - mcpConnected) }), page: '/mcp?tab=management' });
+  const load = useCallback(async () => {
+    const seq = ++seqRef.current;
+    setRefreshing(true);
+    setSections(prev => {
+      const next = { ...prev };
+      for (const [key] of SECTIONS) {
+        if (!next[key] || next[key].status === 'error') next[key] = { status: 'loading' };
+      }
+      return next;
+    });
+    await Promise.all(SECTIONS.map(async ([key, fetcher]) => {
+      try {
+        const data = await fetcher();
+        if (seq === seqRef.current) {
+          // 知识库未启用是配置状态，不是加载失败：不计入失败分区
+          const disabled = key === 'knowledgeStats' && data?.enabled === false;
+          setSections(prev => ({ ...prev, [key]: disabled ? { status: 'disabled' } : { status: 'ok', data } }));
         }
-        return list;
-    }, [data, extra, t]);
+      } catch (err) {
+        if (seq === seqRef.current) {
+          const disabled = key === 'knowledgeStats' && isKnowledgeDisabledError(err);
+          setSections(prev => ({
+            ...prev,
+            [key]: disabled ? { status: 'disabled' } : { status: 'error', error: errorMessage(err, '请求失败') }
+          }));
+        }
+      }
+    }));
+    if (seq === seqRef.current) {
+      setRefreshing(false);
+      setUpdatedAt(new Date().toISOString());
+    }
+  }, []);
 
-    const capability = useMemo(() => [
-        { id: 'tools', label: t('dashboard.cards.toolLabel'), value: extra?.toolsConfig?.total, page: '/mcp?tab=management' },
-        { id: 'knowledge', label: t('knowledge.library.entries'), value: extra?.knowledgeStats?.total_items, page: '/knowledge?tab=management' },
-        { id: 'skills', label: t('nav.skills'), value: extra?.skillsStats?.total_skills, page: '/skills?tab=management' },
-        { id: 'roles', label: t('nav.roles'), value: countList(extra?.roles, 'roles'), page: '/roles-management' },
-        { id: 'agents', label: t('nav.agents'), value: countList(extra?.agents, 'agents'), page: '/agents?tab=catalog' },
-        { id: 'webshell', label: t('rbac.resourceTypes.webshell'), value: countList(extra?.webshell, 'connections'), page: '/webshell' },
-        { id: 'listeners', label: t('rbac.resourceTypes.c2_listener'), value: countList(extra?.c2Listeners, 'listeners'), page: '/c2?tab=listeners' },
-        { id: 'sessions', label: t('dashboard.cards.sessions'), value: countList(extra?.c2Sessions, 'sessions', 'items'), page: '/c2?tab=sessions' }
-    ], [extra, t]);
+  const loadSection = useCallback(async key => {
+    const entry = SECTIONS.find(([k]) => k === key);
+    if (!entry) return;
+    setSections(prev => ({ ...prev, [key]: { status: 'loading' } }));
+    try {
+      const data = await entry[1]();
+      const disabled = key === 'knowledgeStats' && data?.enabled === false;
+      setSections(prev => ({ ...prev, [key]: disabled ? { status: 'disabled' } : { status: 'ok', data } }));
+    } catch (err) {
+      const disabled = key === 'knowledgeStats' && isKnowledgeDisabledError(err);
+      setSections(prev => ({
+        ...prev,
+        [key]: disabled ? { status: 'disabled' } : { status: 'error', error: errorMessage(err, '请求失败') }
+      }));
+    }
+  }, []);
 
-    const lastUpdated = data?.loadedAt ? formatDateTime(data.loadedAt) : '—';
-    const openProject = id => navigate(`/projects?id=${encodeURIComponent(id)}`);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!autoRefresh) { setNextRefreshAt(null); return undefined; }
+    setNextRefreshAt(Date.now() + 60000);
+    const timer = setInterval(() => {
+      setNextRefreshAt(Date.now() + 60000);
+      load();
+    }, 60000);
+    return () => clearInterval(timer);
+  }, [autoRefresh, load]);
 
-    return (
-        <div className="dashboard-page" aria-busy={loading || capabilities.loading}>
-            <PageHeader
-                title={t('dashboard.title', null, '仪表盘')}
-                description={t('dashboard.cards.updated', { time: lastUpdated })}
-                extra={<>
-                    <Button icon={<IconRefresh />} onClick={() => reload()} loading={loading || capabilities.loading}>{t('common.refresh', null, '刷新')}</Button>
-                    <Button theme="solid" icon={<IconComment />} onClick={() => navigate('/chat')}>{t('dashboard.cards.chat')}</Button>
-                </>}
-            />
-            <StatGrid metrics={metrics} columns={5} />
+  const data = useCallback(
+    key => (sections[key]?.status === 'ok' ? sections[key].data : null), [sections]);
+  const isLoading = key => !sections[key] || sections[key].status === 'loading';
+  const failedCount = SECTIONS.filter(([key]) => sections[key]?.status === 'error').length;
+  const allFailed = failedCount === SECTIONS.length;
 
-            <ErrorBanner error={error || capabilities.error} onRetry={() => reload()} />
-            {unavailableCount > 0 && (
-                <Banner
-                    className="dashboard-notice"
-                    type="info"
-                    fullMode={false}
-                    closeIcon={null}
-                    title={allUnavailable ? t('dashboard.cards.unavailable') : t('dashboard.cards.partial')}
-                    description={allUnavailable
-                        ? t('dashboard.cards.networkError')
-                        : t('dashboard.cards.missing', { count: unavailableCount })}
-                />
-            )}
-            {alerts.length > 0 && (
-                <Banner
-                    className="dashboard-notice"
-                    type="warning"
-                    fullMode={false}
-                    closeIcon={null}
-                    description={(
-                        <Space wrap spacing={8}>
-                            <Text strong>{t('dashboard.cards.attention')}</Text>
-                            {alerts.map(item => (
-                                <Button key={item.id} theme="borderless" type="warning" icon={<IconArrowRight />} iconPosition="right" onClick={() => navigate(item.page)}>
-                                    {item.text}
-                                </Button>
-                            ))}
-                        </Space>
-                    )}
-                />
-            )}
+  const monitorSummary = data('monitorStats')?.summary || {};
+  const successCalls = asCount(monitorSummary.successCalls);
+  const failedCalls = asCount(monitorSummary.failedCalls);
+  const effectiveCalls = successCalls === null || failedCalls === null ? null : successCalls + failedCalls;
+  const successRate = effectiveCalls > 0 ? successCalls / effectiveCalls : null;
+  const critical = severityCount(data('vulnStats'), 'critical');
+  const pendingHigh = severityCount(data('openVulnStats'), 'high');
 
-            <div className="dashboard-grid">
-                <div className="dashboard-column">
-                    <VulnerabilityOverview
-                        stats={data?.vulnStats}
-                        pendingStats={data?.pendingVulnStats}
-                        latest={data?.vulnList?.vulnerabilities?.[0]?.created_at}
-                        loadedAt={data?.loadedAt}
-                        loading={loading}
-                    />
-                    <SectionCard
-                        title={t('dashboard.recentVulns', null, '最近漏洞')}
-                        extra={<Button theme="borderless" size="small" icon={<IconArrowRight />} iconPosition="right" onClick={() => navigate('/vulnerabilities')}>{t('dashboard.cards.viewAll')}</Button>}
-                    >
-                        <RecentVulnerabilities data={data?.vulnList} loading={loading} onOpen={id => navigate(`/vulnerabilities?id=${encodeURIComponent(id)}`)} />
-                    </SectionCard>
-                </div>
-                <div className="dashboard-column">
-                    <SectionCard
-                        title={t('dashboard.projects', null, '项目概览')}
-                        extra={<Button theme="borderless" size="small" icon={<IconArrowRight />} iconPosition="right" onClick={() => navigate('/projects')}>{t('dashboard.cards.allProjects')}</Button>}
-                    >
-                        <ProjectSummary summary={data?.projectSummary} loading={loading} onOpen={openProject} />
-                    </SectionCard>
-                    <SectionCard
-                        title={t('dashboard.toolsTop', null, '工具调用 Top')}
-                        extra={<Button theme="borderless" size="small" onClick={() => navigate('/mcp?tab=monitor')}>{t('dashboard.cards.monitor')}</Button>}
-                    >
-                        <TopTools data={data?.monitorStats} loading={loading} />
-                    </SectionCard>
-                    <SectionCard
-                        className="dashboard-capability-card"
-                        bodyClassName="dashboard-capability-body"
-                        title={t('dashboard.capability', null, '能力与运行态')}
-                    >
-                        <List
-                            className="dashboard-capabilities"
-                            split={false}
-                            dataSource={capability}
-                            renderItem={item => (
-                                <List.Item key={item.id}>
-                                    <Button block theme="borderless" type="tertiary" className="dashboard-capability" onClick={() => navigate(item.page)}>
-                                        <span>{item.label}</span>
-                                        <span className="dashboard-capability-value">{capabilities.loading ? '…' : displayCount(item.value)}</span>
-                                    </Button>
-                                </List.Item>
-                            )}
-                        />
-                    </SectionCard>
-                </div>
+  const alerts = useMemo(() => {
+    const list = [];
+    if (critical > 0) list.push({ id: 'critical', tone: 'danger', count: critical, headline: '严重漏洞待处理', dot: 'var(--sev-critical)', text: `严重漏洞 ${showCount(critical)} 个`, detail: '全部状态口径，点击查看待处理严重漏洞', go: () => navigate('vulnerabilities', { severity: 'critical', status: 'open' }) });
+    if (pendingHigh > 0) list.push({ id: 'high', tone: 'warning', count: pendingHigh, headline: '待处理高危漏洞', dot: 'var(--sev-high)', text: `待处理高危漏洞 ${showCount(pendingHigh)} 个`, detail: '状态为待处理的高危漏洞', go: () => navigate('vulnerabilities', { severity: 'high', status: 'open' }) });
+    const pending = asCount(data('hitlPending')?.total);
+    if (pending > 0) list.push({ id: 'hitl', tone: 'warning', count: pending, headline: '人工审核待审批', dot: 'var(--warning)', text: `人工审核待审批 ${showCount(pending)} 条`, detail: '工具调用等待人工决定', go: () => navigate('security', { tab: 'hitl' }) });
+    if (failedCalls > 0) list.push({ id: 'failed', tone: 'warning', count: failedCalls, headline: '工具调用失败', dot: 'var(--warning)', text: `工具调用失败 ${showCount(failedCalls)} 次`, detail: '监控接口累计口径', go: () => navigate('mcp', { tab: 'monitor' }) });
+    const mcpTotal = asCount(data('externalMcp')?.total);
+    const mcpConnected = asCount(data('externalMcp')?.connected);
+    if (mcpTotal !== null && mcpConnected !== null && mcpTotal > mcpConnected) {
+      list.push({ id: 'mcp', tone: 'info', count: mcpTotal - mcpConnected, headline: '外部 MCP 未连接', dot: 'var(--info)', text: `外部 MCP 有 ${showCount(mcpTotal - mcpConnected)} 个未连接`, detail: `已连接 ${showCount(mcpConnected)} / ${showCount(mcpTotal)}`, go: () => navigate('mcp', { tab: 'management' }) });
+    }
+    return list;
+  }, [data, critical, pendingHigh, failedCalls]);
+
+  const capabilities = [
+    { id: 'tools', label: '可用工具', value: data('toolsConfig')?.total, go: () => navigate('mcp', { tab: 'management' }) },
+    sections.knowledgeStats?.status === 'disabled'
+      ? { id: 'knowledge', label: '知识条目', valueText: '未启用', go: () => navigate('settings', { section: 'knowledge' }) }
+      : { id: 'knowledge', label: '知识条目', value: data('knowledgeStats')?.total_items ?? data('knowledgeStats')?.total, go: () => navigate('knowledge', { tab: 'management' }) },
+    { id: 'skills', label: '技能', value: data('skillsStats')?.total_skills, go: () => navigate('skills', { tab: 'management' }) },
+    { id: 'roles', label: '角色', value: countOf(data('roles'), 'roles'), go: () => navigate('roles-management') },
+    { id: 'agents', label: '智能体', value: countOf(data('agents'), 'agents'), go: () => navigate('agents', { tab: 'catalog' }) },
+    { id: 'webshell', label: 'WebShell 连接', value: countOf(data('webshell'), 'connections'), go: () => navigate('webshell') },
+    { id: 'listeners', label: 'C2 监听器', value: countOf(data('c2Listeners'), 'listeners'), go: () => navigate('c2', { tab: 'listeners' }) },
+    { id: 'sessions', label: 'C2 会话', value: countOf(data('c2Sessions'), 'sessions', 'items'), go: () => navigate('c2', { tab: 'sessions' }) }
+  ];
+
+  const vulnStats = data('vulnStats');
+  const severityRows = SEVERITIES.map(key => ({ key, label: severityMeta(key).label, count: severityCount(vulnStats, key) }));
+  const severityTotal = Math.max(asCount(vulnStats?.total) ?? 0, severityRows.reduce((s, r) => s + (r.count || 0), 0));
+  const byStatus = vulnStats?.by_status || {};
+  const statusRows = [['open', '待处理'], ['confirmed', '已确认'], ['fixed', '已修复'], ['ignored', '已忽略'], ['closed', '已关闭']]
+    .filter(([key]) => byStatus[key] !== undefined);
+  const recentVulns = listOf(data('vulnList'), 'vulnerabilities', 'items');
+  const projectSummary = data('projectSummary');
+  const projects = listOf(projectSummary, 'projects');
+  const facts = listOf(projectSummary, 'recent_facts', 'facts');
+  const totalsSource = projectSummary?.totals || projectSummary || {};
+  const toolRows = (listOf(data('monitorStats'), 'topTools', 'top_tools') || []).slice(0, 8).map(tool => ({
+    name: tool.name || tool.toolName || '未命名工具',
+    count: asCount(tool.count ?? tool.calls ?? tool.totalCalls)
+  }));
+  const toolMax = Math.max(...toolRows.map(t => t.count || 0), 1);
+
+  return (
+    <div className="dash" aria-busy={refreshing}>
+      <PageHeader title="仪表盘"
+        description={updatedAt
+          ? `最近更新：${formatTime(updatedAt)} · ${refreshing ? '正在刷新…' : autoRefresh ? '自动刷新已开启（每 60 秒）' : '自动刷新已暂停'}`
+          : '正在加载各分区数据…'}
+        actions={(
+          <>
+            <Switch checked={autoRefresh} onChange={setAutoRefresh} label="60 秒自动刷新" />
+            <Button icon="refresh" loading={refreshing} onClick={load}>刷新</Button>
+            <Button variant="primary" icon="chat" onClick={() => navigate('chat')}>开始对话</Button>
+          </>
+        )} />
+
+      {!hasPermission('dashboard:read') ? (
+        <Alert tone="warning">当前账号未开通仪表盘读取权限（dashboard:read），以下分区可能为空或加载失败。</Alert>
+      ) : null}
+      {failedCount > 0 ? (
+        <Alert tone={allFailed ? 'error' : 'warning'}
+          action={<Button size="sm" icon="refresh" onClick={load}>重试</Button>}>
+          {allFailed ? '全部数据分区加载失败，请检查网络或服务状态。'
+            : `有 ${failedCount} 个数据分区加载失败，其余分区正常展示。`}
+        </Alert>
+      ) : null}
+
+      <section className="dash-section" aria-label="需要关注">
+        <div className="dash-sec-head">
+          <h2>需要关注</h2>
+          <span className="hint">按严重度排序 · 点击直达处置页</span>
+        </div>
+        {alerts.length === 0
+          && ['vulnStats', 'openVulnStats', 'hitlPending', 'monitorStats', 'externalMcp']
+            .some(key => isLoading(key)) ? (
+            <div className="attn-empty" role="status" aria-busy="true">
+              <SkeletonRows rows={2} />
+              <span className="muted small">正在汇总需要关注的事项…</span>
             </div>
-            <SectionCard className="dashboard-facts-card" title={t('dashboard.recentFacts', null, '近期事实')}>
-                <RecentFacts summary={data?.projectSummary} loading={loading} onOpen={openProject} />
-            </SectionCard>
+          ) : alerts.length > 0 ? alerts.map(item => (
+          <button key={item.id} type="button" className="attn-row" onClick={item.go}
+            aria-label={`${item.text}，去处理`}>
+            <span className="attn-num" style={{ color: item.dot }}>{showCount(item.count)}</span>
+            <span className="attn-dot" style={{ background: item.dot }} aria-hidden="true" />
+            <span className="attn-body">
+              <b>{item.headline}</b>
+              {item.detail ? <span>{item.detail}</span> : null}
+            </span>
+            <span className="attn-go" aria-hidden="true">去处理 <Icon name="arrowRight" size={14} /></span>
+          </button>
+        )) : (
+          <p className="attn-empty" role="status">
+            {failedCount > 0
+              ? '暂未发现需要关注的事项；但有分区加载失败，结论可能不完整。'
+              : '暂无需要关注的事项：无严重/待处理高危漏洞、无待审批、无工具失败记录。'}
+          </p>
+        )}
+      </section>
+
+      <div className="dash-kpis">
+        <Kpi label="运行中任务" icon="checklist" loading={isLoading('agentTasks')}
+          value={showCount(countOf(data('agentTasks'), 'tasks'))}
+          sub={`批量队列运行中 ${showCount(data('batchQueues')?.total)} 个`}
+          scope="当前快照 · Agent 任务列表口径"
+          onClick={() => navigate('tasks')} />
+        <Kpi label="漏洞总数" icon="shield" loading={isLoading('vulnStats')}
+          value={showCount(vulnStats?.total)} tone={critical > 0 ? 'danger' : undefined}
+          sub={`待处理高危 ${showCount(pendingHigh)} 个`}
+          scope="全部状态累计 · 非时间窗"
+          onClick={() => navigate('vulnerabilities')} />
+        <Kpi label="工具调用" icon="terminal" loading={isLoading('monitorStats')}
+          value={showCount(monitorSummary.totalCalls)}
+          sub={`涉及 ${showCount(monitorSummary.toolCount)} 个工具`}
+          scope="监控接口累计口径"
+          onClick={() => navigate('mcp', { tab: 'monitor' })} />
+        <Kpi label="执行成功率" icon="check" loading={isLoading('monitorStats')}
+          value={successRate === null ? '—' : formatPercent(successRate, { ratio: true })}
+          tone={successRate !== null && successRate < 0.8 ? 'warning' : undefined}
+          sub={effectiveCalls === null ? '暂无调用结果数据' : effectiveCalls === 0 ? '暂无工具调用' : `失败 ${showCount(failedCalls)} 次`}
+          scope="成功 ÷（成功 + 失败）"
+          onClick={() => navigate('mcp', { tab: 'monitor' })} />
+        <Kpi label="Token 用量（7 天）" icon="bolt" loading={isLoading('tokenUsage')}
+          value={showCount(data('tokenUsage')?.summary?.totalTokens)}
+          sub={`模型调用 ${showCount(data('tokenUsage')?.summary?.modelCalls ?? data('tokenUsage')?.summary?.calls)} 次`}
+          scope="时间窗：近 7 天"
+          onClick={() => navigate('settings', { section: 'token-usage' })} />
+      </div>
+      <p className="dash-note">
+        说明：当前接口只提供当前值/累计值，无时间序列，故不展示趋势线与环比变化，避免误读。
+      </p>
+
+      <div className="dash-lower">
+        <div className="dash-col">
+          <Card title="漏洞严重度分布"
+            extra={<Button variant="text" size="sm" onClick={() => navigate('vulnerabilities', { status: 'open' })}>查看待处理 <Icon name="arrowRight" size={13} /></Button>}>
+            <SectionState section={sections.vulnStats} onRetry={() => loadSection('vulnStats')} emptyTitle="暂无漏洞统计"
+              emptyDescription="产生漏洞记录后，这里会展示严重度分布。">
+              {vulnStats && severityTotal === 0
+                ? <Empty title="暂无漏洞" description="当前没有漏洞记录，分布为空。" />
+                : vulnStats ? (
+                  <div>
+                    <div className="sev-stack" role="img"
+                      aria-label={`严重度分布：${severityRows.map(r => `${r.label} ${showCount(r.count)} 个`).join('，')}`}>
+                      {severityRows.filter(r => (r.count || 0) > 0).map(row => (
+                        <span key={row.key} title={`${row.label} ${showCount(row.count)} 个`}
+                          style={{ width: `max(4px, ${severityTotal ? (row.count / severityTotal) * 100 : 0}%)`, background: `var(--sev-${row.key})` }} />
+                      ))}
+                    </div>
+                    {severityRows.map(row => {
+                      const percent = sharePercent(row.count, severityTotal);
+                      const percentText = formatShare(row.count, severityTotal);
+                      return (
+                        <button key={row.key} type="button" className="dist-row"
+                          title={`查看${row.label}待处理漏洞`}
+                          aria-label={`${row.label} ${showCount(row.count)} 个，占 ${percentText}，查看待处理`}
+                          onClick={() => navigate('vulnerabilities', { severity: row.key, status: 'open' })}>
+                          <span className="dist-name">
+                            <i style={{ background: `var(--sev-${row.key})` }} aria-hidden="true" />
+                            {row.label}
+                          </span>
+                          <span className="dist-track" aria-hidden="true">
+                            <span className="dist-fill"
+                              style={{ display: 'block', width: percent ? `max(4px, ${percent}%)` : 0, background: `var(--sev-${row.key})` }} />
+                          </span>
+                          <span className="dist-val"><b>{showCount(row.count)}</b> · {percentText}</span>
+                        </button>
+                      );
+                    })}
+                    <p className="meta" style={{ marginTop: 8 }}>
+                      共 {showCount(severityTotal)} 个 · 点击行查看待处理
+                    </p>
+                    {statusRows.length > 0 ? (
+                      <div className="state-chips">
+                        {statusRows.map(([key, label]) => (
+                          <span key={key} className="state-chip">{label} <b>{showCount(byStatus[key])}</b></span>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+            </SectionState>
+          </Card>
+
+          <Card title="能力与运行态">
+            <div className="cap-grid">
+              {capabilities.map(item => (
+                <button key={item.id} type="button" className="cap-row" onClick={item.go}>
+                  <span className="cap-label">{item.label}</span>
+                  <span className="cap-value">{item.valueText || (refreshing && item.value === undefined ? '…' : showCount(item.value))}</span>
+                </button>
+              ))}
+            </div>
+            <p className="muted small" style={{ margin: '12px 0 0' }}>
+              外部 MCP 已连接 {showCount(data('externalMcp')?.connected)} / {showCount(data('externalMcp')?.total)}；
+              技能调用成功 {showCount(data('skillsStats')?.total_success)} / {showCount(data('skillsStats')?.total_calls)} 次。
+            </p>
+          </Card>
         </div>
-    );
-}
 
-function TopTools({ data, loading }) {
-    const t = useT();
-    const tools = getList(data, 'topTools');
-    const items = tools?.slice(0, 8).map(tool => ({
-        name: tool.name || tool.toolName || t('dashboard.cards.unnamedTool'),
-        count: asCount(tool.count ?? tool.calls ?? tool.totalCalls)
-    })) || [];
-    const max = Math.max(...items.map(tool => tool.count ?? 0), 1);
-    return (
-        <List
-            className="dashboard-list"
-            loading={loading}
-            dataSource={items}
-            emptyContent={<DashboardEmpty loading={loading} unavailable={tools === null} title={t('dashboard.cards.emptyTools')} description={t('dashboard.cards.toolHint')} />}
-            renderItem={(tool, index) => (
-                <List.Item key={`${tool.name}-${index}`} className="dashboard-tool-row">
-                    <Text type="tertiary" size="small" className="dashboard-tool-rank">{index + 1}</Text>
-                    <div className="dashboard-record">
-                        <div className="dashboard-tool-heading">
-                            <Text className="dashboard-tool-name" title={tool.name}>{tool.name}</Text>
-                            <Text type="secondary" size="small" className="dashboard-count">{t('dashboard.cards.callCount', { count: displayCount(tool.count) })}</Text>
-                        </div>
-                        {tool.count !== null && (
-                            <Progress percent={Math.round((tool.count / max) * 100)} showInfo={false} size="small" stroke="var(--semi-color-primary)" aria-label={t('dashboard.cards.callLabel', { name: tool.name })} aria-valuetext={t('dashboard.cards.callCount', { count: displayCount(tool.count) })} />
-                        )}
-                    </div>
-                </List.Item>
-            )}
-        />
-    );
-}
+        <div className="dash-col">
+          <Card title="最近漏洞"
+            extra={<Button variant="text" size="sm" onClick={() => navigate('vulnerabilities')}>查看全部 <Icon name="arrowRight" size={13} /></Button>}>
+            <SectionState section={sections.vulnList} onRetry={() => loadSection('vulnList')} emptyTitle="暂无漏洞记录"
+              emptyDescription="新发现的漏洞会出现在这里。">
+              {recentVulns?.length ? (
+                <div>
+                  {recentVulns.map(item => (
+                    <button key={item.id} type="button" className="row-line"
+                      onClick={() => navigate('vulnerabilities', { id: item.id })}>
+                      <SeverityTag severity={item.severity} />
+                      <span className="row-line-body">
+                        <span className="row-line-title" style={{ display: 'block' }}
+                          title={item.title || item.name || '未命名漏洞'}>
+                          {item.title || item.name || '未命名漏洞'}
+                        </span>
+                        <span className="row-line-meta mono" style={{ display: 'block' }}>
+                          {item.host || item.target || '—'}
+                        </span>
+                      </span>
+                      <span className="row-line-side">
+                        {item.status ? (
+                          <span className="row-line-state"
+                            style={{ color: `var(--${statusMeta(item.status).tone})` }}>
+                            {statusMeta(item.status).label}
+                          </span>
+                        ) : null}
+                        <span className="row-line-time" style={{ display: 'block' }}>
+                          {formatRelative(item.created_at)}
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </SectionState>
+          </Card>
 
-function ProjectSummary({ summary, loading, onOpen }) {
-    const t = useT();
-    const projects = getList(summary, 'projects');
-    const facts = getList(summary, 'recent_facts', 'facts');
-    const totalsSource = summary?.totals || summary;
-    const totals = [
-        [t('dashboard.cards.activeProjects'), totalsSource?.active_projects ?? totalsSource?.activeProjects],
-        [t('dashboard.cards.factCount'), totalsSource?.total_facts ?? totalsSource?.totalFacts],
-        [t('dashboard.cards.recent'), facts?.length]
-    ];
-    return (
-        <div>
-            <dl className="dashboard-project-totals">
-                {totals.map(([label, value]) => (
-                    <div key={label}>
-                        <dt>{label}</dt>
-                        <dd>{loading ? '…' : displayCount(value)}</dd>
+          <Card title="项目概览"
+            extra={<Button variant="text" size="sm" onClick={() => navigate('projects')}>全部项目 <Icon name="arrowRight" size={13} /></Button>}>
+            <SectionState section={sections.projectSummary} onRetry={() => loadSection('projectSummary')} emptyTitle="暂无项目"
+              emptyDescription="创建项目后，这里会展示项目与事实概览。">
+              {projectSummary ? (
+                <div>
+                  <div className="proj-totals">
+                    {[
+                      ['进行中项目', totalsSource.active_projects ?? totalsSource.activeProjects],
+                      ['事实总数', totalsSource.total_facts ?? totalsSource.totalFacts],
+                      ['近期事实', facts?.length]
+                    ].map(([label, value]) => (
+                      <div key={label}>
+                        <div className="pt-value">{showCount(value)}</div>
+                        <div className="pt-label">{label}</div>
+                      </div>
+                    ))}
+                  </div>
+                  {projects?.length ? projects.slice(0, 6).map(project => (
+                    <RowLine key={project.id} title={project.name || '未命名项目'}
+                      meta={`${statusMeta(project.status).label} · 更新于 ${formatRelative(project.updated_at)}`}
+                      extra={project.status ? <StatusTag status={project.status} /> : null}
+                      onClick={() => navigate('projects', { id: project.id })} />
+                  )) : <Empty title="暂无项目记录" description="项目摘要未返回项目列表。" />}
+                </div>
+              ) : null}
+            </SectionState>
+          </Card>
+
+          <Card title="工具调用 Top"
+            extra={<Button variant="text" size="sm" onClick={() => navigate('mcp', { tab: 'monitor' })}>调用监控 <Icon name="arrowRight" size={13} /></Button>}>
+            <SectionState section={sections.monitorStats} onRetry={() => loadSection('monitorStats')} emptyTitle="暂无工具调用"
+              emptyDescription="智能体调用工具后，这里会展示调用排行。">
+              {toolRows.length ? (
+                <div>
+                  {toolRows.map((tool, index) => (
+                    <div key={`${tool.name}-${index}`} className="tool-top-row">
+                      <span className="tool-top-rank">{index + 1}</span>
+                      <span style={{ minWidth: 0 }}>
+                        <span className="tool-top-name" title={tool.name}>{tool.name}</span>
+                        <span className="progress" style={{ display: 'block', marginTop: 5, height: 4 }}>
+                          <div style={{ width: tool.count ? `max(4px, ${((tool.count || 0) / toolMax) * 100}%)` : 0 }} />
+                        </span>
+                      </span>
+                      <span className="muted small">{showCount(tool.count)} 次</span>
                     </div>
+                  ))}
+                </div>
+              ) : null}
+            </SectionState>
+          </Card>
+        </div>
+      </div>
+
+      <section className="dash-section" style={{ borderTop: '1px solid var(--hairline-2)', paddingTop: 'var(--sp-6)' }}>
+        <Card title="活动流 · 近期事实" extra={<span className="muted small">项目事实沉淀 · 非实时事件流</span>}>
+          <SectionState section={sections.projectSummary} onRetry={() => loadSection('projectSummary')} emptyTitle="暂无近期事实"
+            emptyDescription="项目中沉淀的事实会出现在这里。">
+            {facts?.length ? (
+              <div>
+                {facts.map((fact, index) => (
+                  <RowLine key={fact.id || fact.fact_key || fact.key || index}
+                    title={fact.title || fact.summary || fact.fact_key || fact.key || fact.subject || '事实'}
+                    meta={[fact.project_name || fact.projectName || fact.value || '—',
+                      fact.created_at || fact.updated_at ? formatRelative(fact.created_at || fact.updated_at) : '']
+                      .filter(Boolean).join(' · ')}
+                    extra={(
+                      <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+                        {fact.status ? <StatusTag status={fact.status} /> : null}
+                        {fact.project_id ? (
+                          <Button variant="text" size="sm" onClick={() => navigate('projects', { id: fact.project_id })}>
+                            查看项目 <Icon name="arrowRight" size={13} />
+                          </Button>
+                        ) : null}
+                      </span>
+                    )} />
                 ))}
-            </dl>
-            <List
-                className="dashboard-list dashboard-feed"
-                loading={loading}
-                dataSource={projects?.slice(0, 6) || []}
-                emptyContent={(
-                    <DashboardEmpty
-                        loading={loading}
-                        unavailable={!summary}
-                        title={projects === null ? t('dashboard.cards.continue') : t('dashboard.cards.emptyProjects')}
-                        description={projects === null ? t('dashboard.cards.summaryHint') : t('dashboard.cards.projectHint')}
-                    />
-                )}
-                renderItem={project => (
-                    <List.Item
-                        key={project.id}
-                        main={(
-                            <div className="dashboard-record">
-                                <Button theme="borderless" className="dashboard-record-link" onClick={() => onOpen(project.id)}>{project.name || t('dashboard.cards.unnamedProject')}</Button>
-                                <Text type="tertiary" size="small" className="dashboard-meta">
-                                    {project.status || '—'} · {formatDateTime(project.updated_at)}
-                                </Text>
-                            </div>
-                        )}
-                    />
-                )}
-            />
-        </div>
-    );
+              </div>
+            ) : null}
+          </SectionState>
+        </Card>
+      </section>
+    </div>
+  );
 }

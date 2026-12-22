@@ -15,6 +15,7 @@ The only CyberStrikeAI runtime implementation lives in `rust/crates/agent-runtim
 - Persistent mission checkpoints save each worker and reviewer result so interruption before review does not rerun a completed worker.
 - Local security tool recipes under `tools/*.yaml` are loaded and executed by `agent-tool-recipes` without shell concatenation.
 - Asynchronous Runs persist to SQLite: status in `agent_async_runs` and events in `agent_run_events`, with `Idempotency-Key` replay and restart recovery.
+- Conversation process details persist to `process_details`: tool calls, results, thinking, planning, iterations, and HITL events survive refreshes; `include_process_details=summary` defers large payloads and fetches them on demand.
 - Product APIs: `GET/POST /api/runtime/missions`, `GET /api/runtime/missions/{mission_id}`, and `GET /api/runtime/evidence?missionId=...`.
 - Product UI: **Agents → Mission acceptance** lists mission checkpoints, independent review verdicts, and real tool evidence, and submits new acceptance missions.
 - Production observability: `GET /readyz` checks SQLite and `GET /metrics` exposes Prometheus metrics; `CSAI_METRICS_TOKEN` optionally protects the metrics endpoint. Scrape and alert examples live under `ops/prometheus/`.

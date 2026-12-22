@@ -1,0 +1,293 @@
+/* v3 第 2 批 B（能力与平台页）页面样式：仅 security / webshell / c2 /
+   chat-files / plugin-hub / mcp / knowledge / skills / agents /
+   roles-management / platform-rbac / settings / api-docs 引用，
+   根类 .pgb + .pgb-<page> 作用域，不改 tokens/base/共享组件。
+   语言与第 1 批一致：无框流式分区（留白/字阶/发丝线/暖灰底）、
+   筛选胶囊浅底、统计大数字竖发丝线、表格细线行、状态色点+文字；
+   终端/YAML/JSON 等功能容器保留深底或浅底圆角。 */
+
+/* ============ 通用：筛选胶囊浅底 ============ */
+.pgb .toolbar .input,
+.pgb .toolbar .select,
+.pgb .pgb-filters .input,
+.pgb .pgb-filters .select,
+.pgb .search-input .input,
+.pgb .card-head .select {
+  border-radius: var(--radius-pill);
+  padding-left: 16px;
+}
+.pgb .search-input svg { left: 14px; }
+.pgb .search-input .input { padding-left: 38px; }
+.pgb .search-clear { right: 8px; }
+
+/* 工具栏次级按钮：浅底胶囊（页头主操作区保持描边，与仪表盘一致） */
+.pgb .toolbar .btn:not(.btn-primary):not(.btn-danger):not(.btn-text),
+.pgb .card-head .btn:not(.btn-primary):not(.btn-danger):not(.btn-text),
+.pgb .dt-tool-btn {
+  border-color: transparent;
+  background: var(--surface-2);
+}
+.pgb .toolbar .btn:not(.btn-primary):not(.btn-danger):not(.btn-text):hover:not(:disabled),
+.pgb .card-head .btn:not(.btn-primary):not(.btn-danger):not(.btn-text):hover:not(:disabled),
+.pgb .dt-tool-btn:hover {
+  background: var(--surface-hover);
+}
+.pgb .toolbar .btn:not(.btn-primary):not(.btn-danger):not(.btn-text):active:not(:disabled),
+.pgb .card-head .btn:not(.btn-primary):not(.btn-danger):not(.btn-text):active:not(:disabled) {
+  background: var(--surface-active);
+}
+
+/* ============ 通用：分区节奏（显式 .pgb-sec 标记后置分区） ============ */
+.pgb .pgb-sec {
+  margin-top: 36px;
+  padding-top: 30px;
+  border-top: 1px solid var(--hairline-2);
+}
+.pgb .grid { row-gap: 36px; }
+.pgb .pgb-subsec {
+  margin-top: 28px;
+  padding-top: 22px;
+  border-top: 1px solid var(--hairline-2);
+}
+.pgb .pgb-subsec > h4 { margin-bottom: 10px; }
+
+/* 列表型结果（抽屉内检索命中/验收结论/搜索结果）：发丝线行，不套卡片 */
+.pgb .pgb-result {
+  padding: 18px 0;
+  border-top: 1px solid var(--hairline-2);
+}
+.pgb .pgb-result:first-of-type { border-top: 0; padding-top: 6px; }
+
+/* ============ 通用：统计带（大数字 + 竖发丝线 + 底发丝线收口） ============ */
+.pgb .grid-stats,
+.pgb .stats-grid {
+  padding: 2px 0 22px;
+  border-bottom: 1px solid var(--hairline-2);
+  margin-bottom: 28px;
+}
+.pgb .stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0;
+}
+.pgb .stats-grid > .stat + .stat {
+  border-left: 1px solid var(--hairline-2);
+  padding-left: var(--sp-6);
+}
+
+/* ============ 通用：表格细线行与左右齐边 ============ */
+.pgb .table td { padding-top: 9px; padding-bottom: 9px; }
+.pgb .table th:first-child,
+.pgb .table td:first-child { padding-left: 2px; }
+.pgb .table th:last-child,
+.pgb .table td:last-child { padding-right: 2px; }
+.pgb .dt-tools { padding-bottom: 12px; }
+
+/* ============ 通用：键值行发丝线 ============ */
+.pgb .kv { row-gap: 0; }
+.pgb .kv dt,
+.pgb .kv dd {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--hairline-2);
+}
+
+/* 表单宽度纪律：设置/策略类表单不横贯全屏 */
+.pgb .form-grid { max-width: 920px; }
+
+/* ============ security：待审批去色块，改发丝线行 ============ */
+.pgb-security .hitl-card {
+  background: transparent;
+  border-top: 1px solid var(--hairline-2);
+  border-bottom: 1px solid var(--hairline-2);
+  border-radius: 0;
+  padding: 20px 2px;
+  margin: 12px 0;
+}
+.pgb-security .hitl-card .input,
+.pgb-security .hitl-card .textarea { background: var(--surface-2); }
+.pgb-security .hitl-card .input:focus,
+.pgb-security .hitl-card .textarea:focus { background: var(--surface); }
+.pgb-security .field { max-width: 920px; }
+/* 纵向堆叠分区：发丝线 + 留白（替代 grid 行距） */
+.pgb-security .grid { row-gap: 0; }
+.pgb-security .grid > * + * {
+  margin-top: 36px;
+  padding-top: 30px;
+  border-top: 1px solid var(--hairline-2);
+}
+
+/* ============ webshell / c2 会话：双栏发丝线分隔，列表行齐边 ============ */
+.pgb .ws3-layout,
+.pgb .c2s-layout { gap: 0; }
+.pgb .ws3-layout > .card:first-child,
+.pgb .c2s-layout > .card:first-child {
+  padding-right: 24px;
+  border-right: 1px solid var(--hairline-2);
+}
+.pgb .ws3-layout > .card:last-child,
+.pgb .c2s-layout > .card:last-child {
+  padding-left: 28px;
+  min-width: 0;
+}
+.pgb .ws3-conn-item,
+.pgb .c2s-item {
+  padding: 12px 10px;
+  border-bottom: 1px solid var(--hairline-2);
+  border-radius: var(--radius-sm);
+}
+.pgb .ws3-conn-item:hover,
+.pgb .c2s-item:hover { background: var(--surface-2); }
+.pgb .ws3-conn-item.active,
+.pgb .c2s-item.active { background: var(--surface-hover); }
+@media (max-width: 900px) {
+  .pgb .ws3-layout > .card:first-child,
+  .pgb .c2s-layout > .card:first-child {
+    padding-right: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--hairline-2);
+    padding-bottom: 20px;
+    margin-bottom: 24px;
+  }
+  .pgb .ws3-layout > .card:last-child,
+  .pgb .c2s-layout > .card:last-child { padding-left: 0; }
+}
+
+/* c2 的 ResourcePage（共享组件，不改其源码）工具栏带旧版内边距，
+   在本页作用域内归零，使筛选行与表格/标题齐边。 */
+.pgb-c2 .card > div[style*="padding"] {
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+
+/* ============ chat-files：操作列密度，避免末列被裁 ============ */
+.pgb-chat-files .table th,
+.pgb-chat-files .table td { padding-left: 8px; padding-right: 8px; }
+.pgb-chat-files .table th:first-child,
+.pgb-chat-files .table td:first-child { padding-left: 2px; }
+.pgb-chat-files .table th:last-child,
+.pgb-chat-files .table td:last-child { padding-right: 2px; }
+.pgb-chat-files .row-actions .btn-text { padding: 2px 3px; }
+
+/* ============ plugin-hub：工作区 iframe 功能容器柔边 ============ */
+.pgb-plugin-hub .pgb-workspace-frame {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+}
+
+/* ============ mcp：趋势柱去描边、软填充 ============ */
+.pgb-mcp .grid-2 { column-gap: 56px; }
+.pgb-mcp .pgb-chart { padding: 2px 2px 0; }
+.pgb-mcp .pgb-bar {
+  border: 0;
+  border-radius: 4px 4px 0 0;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--brand) 20%, transparent);
+}
+
+/* skills 详情文件列表选中态：安静填充（同会话列表语言） */
+.pgb-skills .pgb-file-active {
+  background: var(--surface-hover);
+  color: var(--text);
+  font-weight: var(--fw-title);
+}
+
+/* ============ settings：分区导航去框、表单分组 ============ */
+.pgb-settings .settings-layout { gap: 40px; }
+/* 分区导航：暖灰底分区（同侧栏语言），无描边框 */
+.pgb-settings .settings-nav-card {
+  background: var(--sidebar-bg);
+  border-radius: var(--radius-xl);
+  padding: 10px;
+}
+.pgb-settings .settings-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  transition: background var(--dur-fast);
+}
+.pgb-settings .settings-nav-item:hover { background: var(--surface-hover); }
+.pgb-settings .settings-nav-item.active { background: var(--sidebar-active-bg); }
+.pgb-settings .settings-nav-item .nav-label { font-size: var(--fs-md); }
+.pgb-settings .settings-nav-item.active .nav-label {
+  font-weight: var(--fw-title);
+  color: var(--sidebar-active-text);
+}
+.pgb-settings .settings-nav-item .nav-dot { color: var(--brand); }
+.pgb-settings .field { max-width: 920px; }
+/* 分区内堆叠的设置组：发丝线 + 留白（并排卡片/结果行除外） */
+.pgb-settings .settings-layout > div .card:not(.stat):not(.pgb-result):not(.pgb-flex-card)
+  + .card:not(.stat):not(.pgb-result):not(.pgb-flex-card) {
+  margin-top: 36px;
+  padding-top: 30px;
+  border-top: 1px solid var(--hairline-2);
+}
+.pgb-settings .pgb-yaml {
+  background: var(--surface-2);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+}
+.pgb-settings .pgb-yaml:focus { background: var(--surface); }
+
+/* ============ api-docs：目录行线化、双栏发丝线 ============ */
+.pgb-api-docs .ad3-layout { gap: 0; }
+.pgb-api-docs .ad3-layout > .card:first-child {
+  padding-right: 24px;
+  border-right: 1px solid var(--hairline-2);
+}
+.pgb-api-docs .ad3-layout > :last-child {
+  padding-left: 32px;
+  min-width: 0;
+}
+.pgb-api-docs .ad3-op {
+  padding: 10px;
+  border-bottom: 1px solid var(--hairline-2);
+  border-radius: var(--radius-sm);
+}
+.pgb-api-docs .ad3-op:hover { background: var(--surface-2); }
+.pgb-api-docs .ad3-op.active { background: var(--surface-hover); }
+.pgb-api-docs .pgb-op-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 16px 10px 8px;
+  font: inherit;
+  font-weight: var(--fw-title);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+.pgb-api-docs .pgb-op-group:hover { background: var(--surface-2); }
+.pgb-api-docs .form-grid { max-width: 760px; }
+@media (max-width: 960px) {
+  .pgb-api-docs .ad3-layout > .card:first-child {
+    padding-right: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--hairline-2);
+    padding-bottom: 20px;
+    margin-bottom: 24px;
+  }
+  .pgb-api-docs .ad3-layout > :last-child { padding-left: 0; }
+}
+
+/* 表格粘性操作列：去阴影竖线（无横滚时是杂线） */
+.pgb .table .col-actions { box-shadow: none; }
+/* security：策略表单四列全宽，审批文本域收宽 */
+.pgb-security .form-grid { max-width: none; }
+.pgb-security .hitl-card .field { max-width: 920px; }

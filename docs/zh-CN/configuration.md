@@ -219,6 +219,20 @@ knowledge:
 
 启用后会注册知识库检索工具，并开放管理接口。详细说明见 [知识库](knowledge-base.md)。
 
+## 跨会话长期记忆
+
+```yaml
+memory:
+  enabled: false
+  team_id: default
+  max_atoms_per_run: 6
+  recall_top_k: 5
+  recall_max_chars: 1200
+  extraction_timeout_seconds: 60
+```
+
+默认关闭。开启后，每轮对话结束会异步从本轮消息抽取稳定记忆（复用当前对话所选模型通道，不引入外部服务），下轮对话按 `user` / `team` / `project` scope 召回并注入 system prompt。当前为 Phase 1 后端闭环：配置在启动时读取，修改后需重启；管理接口为 `GET /api/memory/status`、`GET /api/memory/atoms`、`DELETE /api/memory/atoms/{id}`，关闭时统一返回 503。
+
 ## 数据库
 
 ```yaml

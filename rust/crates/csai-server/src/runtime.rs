@@ -7,7 +7,7 @@ use std::time::Duration;
 use agent_builtin_tools::BuiltinToolset;
 use agent_core::{
     ContentPart, Message as AgentMessage, ModelSpec, RunEvent, RunRequest, SpecialistSpec,
-    StopReason, ToolCall, ToolSpec, Usage,
+    StopReason, ToolCall, ToolSpec, Usage, deduplicate_tool_specs, validate_tool_name,
 };
 use agent_provider::RoutingProvider;
 use agent_runtime::{
@@ -23,7 +23,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::config::{AiChannelConfig, AiReasoningConfig, AppConfig, OpenAiConfig};
+use crate::config::{
+    AiChannelConfig, AiReasoningConfig, AppConfig, LongTermMemoryConfig, OpenAiConfig,
+};
 use crate::db::{AgentRunRecord, Database, DatabaseError};
 
 #[derive(Clone)]
@@ -89,6 +91,7 @@ pub struct RuntimeService {
     default_channel: Option<(String, ConfiguredChannel)>,
     channels: BTreeMap<String, ConfiguredChannel>,
     config_document: Arc<RwLock<serde_yaml::Value>>,
+    memory_config: LongTermMemoryConfig,
     config_directory: PathBuf,
     workspace_root: PathBuf,
     tools: Vec<ToolSpec>,
@@ -414,6 +417,11 @@ impl RuntimeService {
         shared: Arc<crate::server::SharedState>,
     ) -> std::io::Result<Self> {
         let provider = Arc::new(RoutingProvider::new());
+        if config.memory.enabled
+            && let Err(error) = crate::long_term_memory::ensure_schema(&db).await
+        {
+            eprintln!("csai-server: long-term memory schema unavailable: {error}");
+        }
         let workspace = if config.agent.workspace_root_dir.trim().is_empty() {
             "tmp/rust-agent-workspace"
         } else {
@@ -429,7 +437,8 @@ impl RuntimeService {
             .source_path
             .as_deref()
             .and_then(std::path::Path::parent)
-            .unwrap_or_else(|| std::path::Path::new(""));
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
         let channels = configured_channels(config);
         let default_channel = default_channel(config, &channels);
         let tools_directory = if config.security.tools_dir.trim().is_empty() {
@@ -466,11 +475,34 @@ impl RuntimeService {
             tool_timeout,
         ));
         let mut tool_specs = builtin.specs;
-        tool_specs.extend(recipes.specs());
-        tool_specs.extend(crate::runtime_tools::RuntimeToolset::base_specs());
+        let base_specs = crate::runtime_tools::RuntimeToolset::base_specs();
+        let mut reserved_names = tool_specs
+            .iter()
+            .chain(base_specs.iter())
+            .map(|spec| spec.name.clone())
+            .collect::<HashSet<_>>();
+        tool_specs.extend(
+            recipes
+                .specs()
+                .into_iter()
+                .filter(|spec| reserved_names.insert(spec.name.clone())),
+        );
+        tool_specs.extend(base_specs);
+        tool_specs = deduplicate_tool_specs(tool_specs);
+        if let Some(invalid) = tool_specs
+            .iter()
+            .find_map(|spec| validate_tool_name(&spec.name).err())
+        {
+            return Err(std::io::Error::other(invalid));
+        }
         let model = configured_model(config);
         let mut child_tools = tool_specs.clone();
-        child_tools.push(agent_runtime::subagent_tool_spec());
+        if !child_tools
+            .iter()
+            .any(|spec| spec.name == agent_runtime::SUBAGENT_TOOL_NAME)
+        {
+            child_tools.push(agent_runtime::subagent_tool_spec());
+        }
         let runtime_slot = Arc::new(OnceLock::<agent_runtime::AgentRuntime>::new());
         let subagent = Arc::new(
             agent_runtime::SubagentTool::new(runtime_slot.clone(), model.clone())
@@ -556,6 +588,7 @@ impl RuntimeService {
             default_channel,
             channels,
             config_document,
+            memory_config: config.memory.clone(),
             config_directory: config_directory.to_path_buf(),
             workspace_root,
             tools: tool_specs,
@@ -611,7 +644,11 @@ impl RuntimeService {
     }
 
     fn role_config(&self, role_name: &str) -> Result<RoleRuntimeConfig, RuntimeServiceError> {
-        let role_name = role_name.trim();
+        // Legacy clients may send a JSON-quoted role name ("\"Web应用扫描\"");
+        // normalize before registry lookup so existing roles are not
+        // rejected as `role not found: "Web应用扫描"`.
+        let normalized = crate::roles::normalize_role_name(role_name);
+        let role_name = normalized.as_str();
         if role_name.is_empty() {
             return Ok(RoleRuntimeConfig::default());
         }
@@ -1324,10 +1361,10 @@ impl RuntimeService {
         let requested_role = request
             .role
             .as_deref()
-            .map(str::trim)
+            .map(crate::roles::normalize_role_name)
             .filter(|value| !value.is_empty());
         let role_name = requested_role
-            .map(str::to_owned)
+            .clone()
             .or_else(|| {
                 existing_conversation
                     .as_ref()
@@ -1346,6 +1383,7 @@ impl RuntimeService {
             role_config.prompt.as_deref(),
         )?;
         let model = self.select_model(&request)?;
+        let memory_model = model.clone();
         let user_content = message_with_attachments(&request.message, &request.attachments)?;
         let conversation = match existing_conversation {
             Some(conversation) => conversation,
@@ -1372,7 +1410,7 @@ impl RuntimeService {
             && role_name != conversation.role_name
         {
             self.db
-                .update_conversation_role(&conversation.id, role_name)
+                .update_conversation_role(&conversation.id, &role_name)
                 .await?;
         }
         let mut system_prompt = [role_config.prompt, orchestration_prompt]
@@ -1439,6 +1477,30 @@ impl RuntimeService {
                 system_prompt.push_str(&project_block);
             }
         }
+        if self.memory_config.enabled {
+            let memory_context = crate::long_term_memory::MemoryContext {
+                user_id: owner_user_id.to_owned(),
+                team_id: self.memory_config.team_id.clone(),
+                project_id: effective_project_id.clone(),
+            };
+            let memory_block = tokio::time::timeout(
+                Duration::from_millis(50),
+                crate::long_term_memory::recall_block(
+                    &self.db,
+                    &self.memory_config,
+                    &memory_context,
+                    &user_content,
+                ),
+            )
+            .await
+            .unwrap_or_default();
+            if !memory_block.trim().is_empty() {
+                if !system_prompt.is_empty() {
+                    system_prompt.push_str("\n\n");
+                }
+                system_prompt.push_str(&memory_block);
+            }
+        }
         let history = to_agent_history(&self.db.get_messages(&conversation.id).await?);
         let run_id = Uuid::new_v4().to_string();
         let stored_key = idempotency_key.unwrap_or(&run_id).to_owned();
@@ -1460,6 +1522,13 @@ impl RuntimeService {
             &role_name,
             role_config.tools.as_ref(),
         )?;
+        tools = deduplicate_tool_specs(tools);
+        if let Some(invalid) = tools
+            .iter()
+            .find_map(|spec| validate_tool_name(&spec.name).err())
+        {
+            return Err(RuntimeServiceError::InvalidRequest(invalid));
+        }
         if tools
             .iter()
             .any(|tool| tool.name == "record_vulnerability")
@@ -1552,6 +1621,10 @@ impl RuntimeService {
             .db
             .add_message(&conversation.id, "user", &user_content)
             .await?;
+        let assistant_placeholder = self
+            .db
+            .add_message(&conversation.id, "assistant", "")
+            .await?;
         let mut run_request =
             RunRequest::new(run_id.clone(), conversation.id.clone(), model, user_content)
                 .with_history(history)
@@ -1624,20 +1697,25 @@ impl RuntimeService {
                         .then_some(hitl.timeout_seconds.saturating_mul(1_000) as u64),
                 );
         }
-        self.db
+        if let Err(error) = self
+            .db
             .create_agent_run(&AgentRunRecord {
                 run_id: run_id.clone(),
                 user_id: owner_user_id.to_owned(),
                 idempotency_key: stored_key,
                 fingerprint,
                 conversation_id: conversation.id.clone(),
-                assistant_message_id: String::new(),
+                assistant_message_id: assistant_placeholder.id.clone(),
                 status: "running".into(),
                 result: serde_json::json!({}),
                 created_at: String::new(),
                 updated_at: String::new(),
             })
-            .await?;
+            .await
+        {
+            let _ = self.db.delete_message(&assistant_placeholder.id).await;
+            return Err(error.into());
+        }
         let RunHandle {
             events,
             control,
@@ -1672,8 +1750,11 @@ impl RuntimeService {
         let background_entry = entry.clone();
         let background_run_id = run_id.clone();
         let background_conversation_id = conversation.id.clone();
+        let background_assistant_message_id = assistant_placeholder.id.clone();
         let background_user_message = user_message.clone();
         let background_owner_user_id = owner_user_id.to_owned();
+        let background_project_id = effective_project_id.clone();
+        let background_memory_config = self.memory_config.clone();
         let background_workspace_root = self.workspace_root.clone();
         let background_script_review = self.operations_script_review_enabled();
         tokio::spawn(async move {
@@ -1683,6 +1764,7 @@ impl RuntimeService {
             let mut sequence = 0_u64;
             let mut tool_calls: HashMap<String, ToolCall> = HashMap::new();
             let mut running_tool_executions = Vec::new();
+            let mut turn_state = RuntimeTurnState::default();
             let run_result = loop {
                 tokio::select! {
                     event = events.recv(), if events_open => match event {
@@ -1691,11 +1773,13 @@ impl RuntimeService {
                                 &db,
                                 &background_owner_user_id,
                                 &background_conversation_id,
+                                &background_assistant_message_id,
                                 &background_workspace_root,
                                 background_script_review,
                                 &event,
                                 &mut tool_calls,
                                 &mut running_tool_executions,
+                                &mut turn_state,
                             )
                             .await;
                             sequence = sequence.saturating_add(1);
@@ -1719,11 +1803,13 @@ impl RuntimeService {
                     &db,
                     &background_owner_user_id,
                     &background_conversation_id,
+                        &background_assistant_message_id,
                     &background_workspace_root,
                     background_script_review,
                     &event,
                     &mut tool_calls,
                     &mut running_tool_executions,
+                        &mut turn_state,
                 )
                 .await;
                 sequence = sequence.saturating_add(1);
@@ -1739,35 +1825,51 @@ impl RuntimeService {
             let completion = if timed_out.load(Ordering::SeqCst) {
                 let error = "runtime timed out";
                 let _ = db
-                    .add_message(
-                        &background_conversation_id,
-                        "assistant",
+                    .update_message_content(
+                        &background_assistant_message_id,
                         &format!("Error: {error}"),
                     )
                     .await;
                 RunCompletion::TimedOut
             } else {
                 match run_result {
-                    Ok(Ok(outcome)) => match db
-                        .add_message(&background_conversation_id, "assistant", &outcome.response)
-                        .await
-                    {
-                        Ok(assistant_message) => RunCompletion::Completed(Box::new(ChatResponse {
-                            conversation_id: background_conversation_id.clone(),
-                            run_id: background_run_id.clone(),
-                            user_message: background_user_message.clone(),
-                            assistant_message,
-                            stop_reason: outcome.stop_reason,
-                            usage: outcome.usage,
-                        })),
-                        Err(error) => RunCompletion::Failed(error.to_string()),
-                    },
+                    Ok(Ok(outcome)) => {
+                        match db
+                            .update_message_content(
+                                &background_assistant_message_id,
+                                &outcome.response,
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                match db.get_message(&background_assistant_message_id).await {
+                                    Ok(Some(assistant_message)) => {
+                                        RunCompletion::Completed(Box::new(ChatResponse {
+                                            conversation_id: background_conversation_id.clone(),
+                                            run_id: background_run_id.clone(),
+                                            user_message: background_user_message.clone(),
+                                            assistant_message,
+                                            stop_reason: outcome.stop_reason,
+                                            usage: outcome.usage,
+                                        }))
+                                    }
+                                    Ok(None) => RunCompletion::Failed(
+                                        "assistant message missing after update".into(),
+                                    ),
+                                    Err(error) => RunCompletion::Failed(error.to_string()),
+                                }
+                            }
+                            Ok(false) => {
+                                RunCompletion::Failed("assistant message missing".into())
+                            }
+                            Err(error) => RunCompletion::Failed(error.to_string()),
+                        }
+                    }
                     Ok(Err(error)) => {
                         let message = error.to_string();
                         let _ = db
-                            .add_message(
-                                &background_conversation_id,
-                                "assistant",
+                            .update_message_content(
+                                &background_assistant_message_id,
                                 &format!("Error: {message}"),
                             )
                             .await;
@@ -1793,11 +1895,40 @@ impl RuntimeService {
             };
             let assistant_message_id = match &completion {
                 RunCompletion::Completed(response) => Some(response.assistant_message.id.as_str()),
-                _ => None,
+                _ => Some(background_assistant_message_id.as_str()),
             };
             let _ = db
                 .finish_agent_run(&background_run_id, status, &result, assistant_message_id)
                 .await;
+            if let RunCompletion::Completed(response) = &completion
+                && background_memory_config.enabled
+                && response.stop_reason != StopReason::Cancelled
+                && !response.assistant_message.content.trim().is_empty()
+            {
+                let memory_config = background_memory_config.clone();
+                let memory_context = crate::long_term_memory::MemoryContext {
+                    user_id: background_owner_user_id.clone(),
+                    team_id: memory_config.team_id.clone(),
+                    project_id: background_project_id.clone(),
+                };
+                let memory_db = db.clone();
+                let memory_model = memory_model.clone();
+                let conversation_id = background_conversation_id.clone();
+                let user_text = background_user_message.content.clone();
+                let assistant_text = response.assistant_message.content.clone();
+                tokio::spawn(async move {
+                    crate::long_term_memory::extract_and_store(
+                        memory_db,
+                        memory_model,
+                        memory_config,
+                        memory_context,
+                        conversation_id,
+                        user_text,
+                        assistant_text,
+                    )
+                    .await;
+                });
+            }
             let _ = completion_tx.send(Some(completion));
             background_entry.notify_finished();
         });
@@ -1966,11 +2097,13 @@ impl RuntimeService {
     }
 
     pub(crate) fn active_tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools
-            .iter()
-            .filter(|tool| self.internal_tool_enabled(&tool.name))
-            .cloned()
-            .collect()
+        deduplicate_tool_specs(
+            self.tools
+                .iter()
+                .filter(|tool| self.internal_tool_enabled(&tool.name))
+                .cloned()
+                .collect(),
+        )
     }
 
     pub(crate) async fn external_tool_entries(
@@ -2000,7 +2133,7 @@ impl RuntimeService {
                 }
             }
         }
-        specs
+        deduplicate_tool_specs(specs)
     }
 
     pub async fn execute_tool(
@@ -2065,22 +2198,183 @@ impl RuntimeService {
     }
 }
 
+#[derive(Default)]
+struct RuntimeTurnState {
+    current_turn: u32,
+    thinking: BTreeMap<u32, String>,
+    planning: BTreeMap<u32, String>,
+    last_planning: Option<(String, String)>,
+}
+
+async fn persist_process_detail(
+    db: &Database,
+    assistant_message_id: &str,
+    conversation_id: &str,
+    event_type: &str,
+    message: &str,
+    data: serde_json::Value,
+) -> Option<String> {
+    db.add_process_detail(
+        assistant_message_id,
+        conversation_id,
+        event_type,
+        message,
+        &data,
+    )
+    .await
+    .ok()
+}
+
+async fn flush_turn_details(
+    db: &Database,
+    assistant_message_id: &str,
+    conversation_id: &str,
+    turn_state: &mut RuntimeTurnState,
+    turn: u32,
+) {
+    if let Some(thinking) = turn_state.thinking.remove(&turn)
+        && !thinking.trim().is_empty()
+    {
+        persist_process_detail(
+            db,
+            assistant_message_id,
+            conversation_id,
+            "thinking",
+            thinking.trim(),
+            serde_json::json!({
+                "streamId": format!("turn-{turn}"),
+                "agentName": "main",
+                "agentScope": "main"
+            }),
+        )
+        .await;
+    }
+    if let Some(planning) = turn_state.planning.remove(&turn)
+        && !planning.trim().is_empty()
+    {
+        let content = planning.trim().to_owned();
+        if let Some(detail_id) = persist_process_detail(
+            db,
+            assistant_message_id,
+            conversation_id,
+            "planning",
+            &content,
+            serde_json::json!({
+                "source": "response_stream",
+                "agentName": "main",
+                "agentScope": "main"
+            }),
+        )
+        .await
+        {
+            turn_state.last_planning = Some((detail_id, content));
+        }
+    }
+}
+
+async fn flush_all_turn_details(
+    db: &Database,
+    assistant_message_id: &str,
+    conversation_id: &str,
+    turn_state: &mut RuntimeTurnState,
+) {
+    let turns = turn_state
+        .thinking
+        .keys()
+        .chain(turn_state.planning.keys())
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    for turn in turns {
+        flush_turn_details(
+            db,
+            assistant_message_id,
+            conversation_id,
+            turn_state,
+            turn,
+        )
+        .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn persist_runtime_tool_event(
     db: &Database,
     owner_user_id: &str,
     conversation_id: &str,
+    assistant_message_id: &str,
     workspace_root: &std::path::Path,
     script_review: bool,
     event: &RunEvent,
     tool_calls: &mut HashMap<String, ToolCall>,
     running_executions: &mut Vec<String>,
+    turn_state: &mut RuntimeTurnState,
 ) {
     match event {
+        RunEvent::TurnStarted { turn } => {
+            turn_state.current_turn = *turn;
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "iteration",
+                &format!("第 {turn} 轮迭代"),
+                serde_json::json!({
+                    "iteration": turn,
+                    "agentName": "main",
+                    "agentScope": "main"
+                }),
+            )
+            .await;
+        }
+        RunEvent::TextDelta { turn, text } => {
+            turn_state
+                .planning
+                .entry(*turn)
+                .or_default()
+                .push_str(text);
+        }
+        RunEvent::ThinkingDelta { turn, text } => {
+            turn_state
+                .thinking
+                .entry(*turn)
+                .or_default()
+                .push_str(text);
+        }
         RunEvent::ToolCallRequested { call } => {
             tool_calls.insert(call.id.clone(), call.clone());
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "tool_call",
+                "",
+                serde_json::json!({
+                    "toolName": call.name,
+                    "toolCallId": call.id,
+                    "agentName": "main",
+                    "agentScope": "main",
+                    "arguments": call.arguments,
+                    "argumentsObj": call.arguments
+                }),
+            )
+            .await;
         }
         RunEvent::ToolApprovalRequested { execution_id, call } => {
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "hitl_interrupt",
+                &format!("等待人工审批：{}", call.name),
+                serde_json::json!({
+                    "toolName": call.name,
+                    "toolCallId": call.id,
+                    "executionId": execution_id,
+                    "agentName": "main",
+                    "agentScope": "main"
+                }),
+            )
+            .await;
             let script_snapshot =
                 if script_review && matches!(call.name.as_str(), "execute" | "exec" | "shell") {
                     call.arguments
@@ -2115,6 +2409,24 @@ async fn persist_runtime_tool_event(
             approved,
             reason,
         } => {
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                if *approved {
+                    "hitl_resumed"
+                } else {
+                    "hitl_rejected"
+                },
+                reason.as_deref().unwrap_or_default(),
+                serde_json::json!({
+                    "executionId": execution_id,
+                    "approved": approved,
+                    "agentName": "main",
+                    "agentScope": "main"
+                }),
+            )
+            .await;
             let _ = db
                 .resolve_runtime_hitl_event(
                     execution_id,
@@ -2156,13 +2468,30 @@ async fn persist_runtime_tool_event(
         }
         RunEvent::ToolExecutionFinished { call_id, result }
         | RunEvent::ToolExecutionReused { call_id, result } => {
+            let call = tool_calls.get(call_id);
+            let tool_name = call
+                .map(|call| call.name.as_str())
+                .unwrap_or("unknown_tool");
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "tool_result",
+                &result.content,
+                serde_json::json!({
+                    "toolName": tool_name,
+                    "toolCallId": call_id,
+                    "agentName": "main",
+                    "agentScope": "main",
+                    "success": !result.is_error,
+                    "isError": result.is_error,
+                    "result": result.content
+                }),
+            )
+            .await;
             let Some(execution_id) = result.execution_id.as_deref() else {
                 return;
             };
-            let call = tool_calls.get(call_id);
-            let name = call
-                .map(|call| call.name.as_str())
-                .unwrap_or("unknown_tool");
             let arguments = call
                 .map(|call| call.arguments.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
@@ -2175,7 +2504,7 @@ async fn persist_runtime_tool_event(
             let _ = db
                 .finish_tool_execution(
                     execution_id,
-                    name,
+                    tool_name,
                     &arguments,
                     status,
                     &result.content,
@@ -2185,6 +2514,116 @@ async fn persist_runtime_tool_event(
                 )
                 .await;
             running_executions.retain(|item| item != execution_id);
+        }
+        RunEvent::ModelRetry {
+            attempt,
+            max_attempts,
+            delay_ms,
+            error,
+        } => {
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "agent_model_retry",
+                error,
+                serde_json::json!({
+                    "attempt": attempt,
+                    "maxAttempts": max_attempts,
+                    "delayMs": delay_ms
+                }),
+            )
+            .await;
+        }
+        RunEvent::ModelFailover {
+            from_model,
+            to_model,
+            reason,
+            ..
+        } => {
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "agent_model_failover",
+                reason,
+                serde_json::json!({
+                    "fromModel": from_model,
+                    "toModel": to_model
+                }),
+            )
+            .await;
+        }
+        RunEvent::StepBudgetWarning { remaining_turns } => {
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "step_budget_warning",
+                &format!("剩余 {remaining_turns} 轮步进预算"),
+                serde_json::json!({ "remainingTurns": remaining_turns }),
+            )
+            .await;
+        }
+        RunEvent::ContextCompacted {
+            original_messages,
+            compacted_messages,
+            ..
+        } => {
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "context_compacted",
+                &format!("上下文已压缩：{original_messages} → {compacted_messages}"),
+                serde_json::json!({
+                    "originalMessages": original_messages,
+                    "compactedMessages": compacted_messages
+                }),
+            )
+            .await;
+        }
+        RunEvent::TurnFinished { turn, .. } => {
+            flush_turn_details(
+                db,
+                assistant_message_id,
+                conversation_id,
+                turn_state,
+                *turn,
+            )
+            .await;
+        }
+        RunEvent::RunFinished { response, .. } => {
+            flush_all_turn_details(
+                db,
+                assistant_message_id,
+                conversation_id,
+                turn_state,
+            )
+            .await;
+            if let Some((detail_id, planning)) = turn_state.last_planning.take()
+                && planning.trim() == response.trim()
+            {
+                let _ = db.delete_process_detail(&detail_id).await;
+            }
+        }
+        RunEvent::RunFailed { error } => {
+            flush_all_turn_details(
+                db,
+                assistant_message_id,
+                conversation_id,
+                turn_state,
+            )
+            .await;
+            persist_process_detail(
+                db,
+                assistant_message_id,
+                conversation_id,
+                "error",
+                error,
+                serde_json::json!({}),
+            )
+            .await;
         }
         _ => {}
     }
@@ -2681,9 +3120,10 @@ mod tests {
 
     use super::{
         ChatAttachment, ChatReasoningRequest, ChatRequest, MultiAgentSettings,
-        VULNERABILITY_PERSISTENCE_PROTOCOL, add_orchestration_tools, apply_reasoning_settings,
-        apply_role_tool_allowlist, message_with_attachments, normalized_orchestration_mode,
-        orchestration_prompt, persist_runtime_tool_event, tool_search_always_visible,
+        RuntimeTurnState, VULNERABILITY_PERSISTENCE_PROTOCOL, add_orchestration_tools,
+        apply_reasoning_settings, apply_role_tool_allowlist, message_with_attachments,
+        normalized_orchestration_mode, orchestration_prompt, persist_runtime_tool_event,
+        tool_search_always_visible,
     };
     use crate::config::AiReasoningConfig;
     use crate::db::Database;
@@ -2985,8 +3425,27 @@ mod tests {
         let database = Database::connect(temp.path().join("runtime.db"))
             .await
             .expect("database");
+        database
+            .bootstrap_admin("owner", "hash", &[])
+            .await
+            .expect("owner");
+        let owner_id = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM rbac_users WHERE username = 'owner'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("owner id");
+        let conversation = database
+            .create_conversation(&owner_id, "runtime", "")
+            .await
+            .expect("conversation");
+        let assistant = database
+            .add_message(&conversation.id, "assistant", "")
+            .await
+            .expect("assistant placeholder");
         let mut calls = HashMap::new();
         let mut running = Vec::new();
+        let mut turn_state = RuntimeTurnState::default();
         let call = ToolCall {
             id: "call-1".into(),
             name: "recipe_echo".into(),
@@ -3001,19 +3460,22 @@ mod tests {
 
         persist_runtime_tool_event(
             &database,
-            "owner-1",
-            "conversation-1",
+            &owner_id,
+            &conversation.id,
+            &assistant.id,
             std::path::Path::new("."),
             false,
             &RunEvent::ToolCallRequested { call },
             &mut calls,
             &mut running,
+            &mut turn_state,
         )
         .await;
         persist_runtime_tool_event(
             &database,
-            "owner-1",
-            "conversation-1",
+            &owner_id,
+            &conversation.id,
+            &assistant.id,
             std::path::Path::new("."),
             false,
             &RunEvent::ToolExecutionStarted {
@@ -3023,6 +3485,7 @@ mod tests {
             },
             &mut calls,
             &mut running,
+            &mut turn_state,
         )
         .await;
         let started = sqlx::query_scalar::<_, String>(
@@ -3035,8 +3498,9 @@ mod tests {
 
         persist_runtime_tool_event(
             &database,
-            "owner-1",
-            "conversation-1",
+            &owner_id,
+            &conversation.id,
+            &assistant.id,
             std::path::Path::new("."),
             false,
             &RunEvent::ToolExecutionFinished {
@@ -3045,11 +3509,12 @@ mod tests {
             },
             &mut calls,
             &mut running,
+            &mut turn_state,
         )
         .await;
 
         let (executions, total) = database
-            .list_tool_executions("owner-1", "all", "", "", 10, 0)
+            .list_tool_executions(&owner_id, "all", "", "", 10, 0)
             .await
             .expect("list tool executions");
         assert_eq!(total, 1);
@@ -3073,8 +3538,9 @@ mod tests {
         };
         persist_runtime_tool_event(
             &database,
-            "owner-1",
-            "conversation-1",
+            &owner_id,
+            &conversation.id,
+            &assistant.id,
             std::path::Path::new("."),
             false,
             &RunEvent::ToolApprovalRequested {
@@ -3083,6 +3549,7 @@ mod tests {
             },
             &mut calls,
             &mut running,
+            &mut turn_state,
         )
         .await;
         let pending = database
@@ -3095,8 +3562,9 @@ mod tests {
 
         persist_runtime_tool_event(
             &database,
-            "owner-1",
-            "conversation-1",
+            &owner_id,
+            &conversation.id,
+            &assistant.id,
             std::path::Path::new("."),
             false,
             &RunEvent::ToolApprovalResolved {
@@ -3106,6 +3574,7 @@ mod tests {
             },
             &mut calls,
             &mut running,
+            &mut turn_state,
         )
         .await;
         let resolved = database

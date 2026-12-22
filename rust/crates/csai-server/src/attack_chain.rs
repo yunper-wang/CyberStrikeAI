@@ -369,9 +369,34 @@ async fn build_chain(state: &AppState, conversation_id: &str) -> Result<Value, A
         .map_err(DatabaseError::from)?;
     }
     transaction.commit().await.map_err(DatabaseError::from)?;
-    load_cached(state, conversation_id)
-        .await?
-        .ok_or_else(|| ApiError::Internal("attack chain cache could not be reloaded".into()))
+    // `load_cached` returns `None` when there are no cached node rows. That
+    // must stay distinct from a built chain for `get_attack_chain`: a
+    // conversation that was never built has no rows either, and returning an
+    // empty chain there would skip the first build for conversations that do
+    // have tool executions / vulnerabilities. Here, after a build, `None`
+    // with zero built nodes is the legitimate empty chain (new conversation
+    // with no tool executions and no vulnerabilities), not an error. `None`
+    // after building nodes is a real cache inconsistency and stays Internal.
+    // Database errors from `load_cached` still propagate via `?` above.
+    resolve_built_chain(load_cached(state, conversation_id).await?, nodes.len())
+}
+
+fn empty_chain() -> Value {
+    json!({
+        "nodes": [],
+        "edges": [],
+        "context_summaries": [],
+    })
+}
+
+fn resolve_built_chain(cached: Option<Value>, built_node_count: usize) -> Result<Value, ApiError> {
+    match cached {
+        Some(chain) => Ok(chain),
+        None if built_node_count == 0 => Ok(empty_chain()),
+        None => Err(ApiError::Internal(
+            "attack chain cache could not be reloaded".into(),
+        )),
+    }
 }
 
 pub async fn get_attack_chain(
@@ -405,4 +430,42 @@ pub async fn regenerate_attack_chain(
     )
     .await?;
     Ok(Json(build_chain(&state, &conversation_id).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_built_chain_is_not_an_error() {
+        // Regression: a conversation with no tool executions and no
+        // vulnerabilities builds zero nodes, so `load_cached` returns `None`
+        // after the cache rewrite. That must surface as an empty chain,
+        // not `ApiError::Internal`.
+        let chain = resolve_built_chain(None, 0).expect("empty chain must not error");
+        assert_eq!(chain, empty_chain());
+        assert_eq!(chain["nodes"], json!([]));
+        assert_eq!(chain["edges"], json!([]));
+        assert_eq!(chain["context_summaries"], json!([]));
+    }
+
+    #[test]
+    fn built_chain_passes_through_cached_value() {
+        let cached = json!({
+            "nodes": [{"id": "tool:1"}],
+            "edges": [],
+            "context_summaries": [],
+        });
+        let chain = resolve_built_chain(Some(cached.clone()), 1)
+            .expect("cached chain must pass through");
+        assert_eq!(chain, cached);
+    }
+
+    #[test]
+    fn missing_cache_after_building_nodes_is_still_internal() {
+        // Nodes were built and committed but cannot be reloaded: a real
+        // inconsistency that must not be masked as an empty chain.
+        let result = resolve_built_chain(None, 1);
+        assert!(matches!(result, Err(ApiError::Internal(_))));
+    }
 }

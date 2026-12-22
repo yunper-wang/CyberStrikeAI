@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::sse::{SseDecoder, SseItem};
 use crate::{
     ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
-    response_timeout, send_request, stream_idle_timeout,
+    response_timeout, send_request, stream_idle_timeout, validated_tool_specs,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -427,13 +427,13 @@ fn build_request_body(request: &ModelRequest) -> Result<Value, ProviderError> {
     if let Some(temperature) = request.model.temperature {
         body.insert("temperature".into(), json!(temperature));
     }
-    if !request.tools.is_empty() {
+    let tools = validated_tool_specs(&request.tools)?;
+    if !tools.is_empty() {
         body.insert(
             "tools".into(),
             Value::Array(
-                request
-                    .tools
-                    .iter()
+                tools
+                    .into_iter()
                     .map(|tool| {
                         json!({
                             "name": tool.name,
@@ -641,12 +641,26 @@ mod tests {
                 Message::tool("call-1", "echo", "one", false),
                 Message::tool("call-2", "echo", "two", false),
             ],
-            tools: vec![ToolSpec {
-                name: "echo".into(),
-                description: "Echo".into(),
-                parameters: json!({ "type": "object" }),
-                output_schema: None,
-            }],
+            tools: vec![
+                ToolSpec {
+                    name: "echo".into(),
+                    description: "Echo".into(),
+                    parameters: json!({ "type": "object" }),
+                    output_schema: None,
+                },
+                ToolSpec {
+                    name: "other".into(),
+                    description: "Other".into(),
+                    parameters: json!({ "type": "object" }),
+                    output_schema: None,
+                },
+                ToolSpec {
+                    name: "echo".into(),
+                    description: "Duplicate".into(),
+                    parameters: json!({ "type": "object" }),
+                    output_schema: None,
+                },
+            ],
         };
         let body = build_request_body(&request).expect("body");
         assert_eq!(body["max_tokens"], 1024);
@@ -654,6 +668,7 @@ mod tests {
         assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
         assert_eq!(body["messages"][2]["role"], "user");
         assert_eq!(body["messages"][2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
     }
 

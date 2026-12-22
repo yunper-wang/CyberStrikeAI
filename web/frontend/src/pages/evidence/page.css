@@ -1,4 +1,0 @@
-.evidence-form { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
-.evidence-form > label { display: flex; flex-direction: column; gap: 6px; color: var(--semi-color-text-1); }
-.evidence-form .semi-select { width: 100%; }
-.evidence-form > .semi-button { align-self: flex-start; }

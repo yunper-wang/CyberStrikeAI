@@ -8,8 +8,9 @@ pub use deepseek::DeepSeekProvider;
 pub use openai::OpenAIProvider;
 
 use std::time::Duration;
+use std::collections::HashSet;
 
-use agent_core::{Message, ModelSpec, StopReason, ToolSpec, Usage};
+use agent_core::{Message, ModelSpec, StopReason, ToolSpec, Usage, validate_tool_name};
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream};
 use reqwest::RequestBuilder;
@@ -25,6 +26,8 @@ pub enum ProviderError {
     Transport(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
+    #[error("invalid provider request: {0}")]
+    InvalidRequest(String),
     #[error("provider {provider} HTTP {status}: {message}")]
     HttpStatus {
         provider: String,
@@ -52,7 +55,7 @@ impl ProviderError {
             Self::HttpStatus { status, .. } => {
                 matches!(*status, 408 | 425 | 429 | 500..=599)
             }
-            Self::Cancelled | Self::Unsupported(_) => false,
+            Self::Cancelled | Self::Unsupported(_) | Self::InvalidRequest(_) => false,
         }
     }
 }
@@ -87,6 +90,20 @@ pub enum ModelStreamEvent {
 }
 
 pub type ModelStream = BoxStream<'static, Result<ModelStreamEvent, ProviderError>>;
+
+pub(crate) fn validated_tool_specs(
+    tools: &[ToolSpec],
+) -> Result<Vec<&ToolSpec>, ProviderError> {
+    let mut seen = HashSet::new();
+    let mut validated = Vec::with_capacity(tools.len());
+    for tool in tools {
+        validate_tool_name(&tool.name).map_err(ProviderError::InvalidRequest)?;
+        if seen.insert(tool.name.as_str()) {
+            validated.push(tool);
+        }
+    }
+    Ok(validated)
+}
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {

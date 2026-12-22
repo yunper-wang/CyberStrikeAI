@@ -121,6 +121,39 @@ async fn tool_search_exposes_only_matching_tools_on_the_next_turn() {
 }
 
 #[tokio::test]
+async fn runtime_deduplicates_non_adjacent_tool_specs_before_provider_calls() {
+    let provider = Arc::new(RecordingScriptedProvider::new(vec![final_answer("done")]));
+    let runtime = AgentRuntime::new(
+        provider.clone(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let request = RunRequest::new("run-dedup", "conv-dedup", model(), "go").with_tools(vec![
+        tool_spec("echo", "first"),
+        tool_spec("other", "middle"),
+        tool_spec("echo", "duplicate"),
+    ]);
+
+    let RunHandle {
+        events,
+        control: _control,
+        join,
+    } = runtime.start(request);
+    collect_events(events).await;
+    join.await.expect("join").expect("run");
+
+    let tools = &provider.requests()[0].tools;
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["echo", "other"]
+    );
+    assert_eq!(tools[0].description, "first");
+}
+
+#[tokio::test]
 async fn codemode_runs_calls_in_order_and_returns_structured_results() {
     let executions = Arc::new(AtomicUsize::new(0));
     let executions_for_tool = executions.clone();

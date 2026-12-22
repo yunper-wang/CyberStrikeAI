@@ -1,94 +1,119 @@
-/**
- * 系统设置：Tabs 分区，每个分区自己取数、自己处理错误，互不影响。
- * 深链接 #/settings?section=token-usage（与旧页面一致）。
- */
-import { useMemo } from 'react';
-import { useOutletContext, useSearchParams } from 'react-router-dom';
-import { Tabs } from '@douyinfe/semi-ui';
-import { PageHeader } from '../../components/ui';
-import { useT } from '../../lib/i18n';
-import RobotAlerts from '../../components/RobotAlerts';
-import BasicSection from './sections/BasicSection';
-import ModelsSection from './sections/ModelsSection';
-import OperationsSection from './sections/OperationsSection';
-import BackupSection from './sections/BackupSection';
-import WebSearchSection from './sections/WebSearchSection';
-import KnowledgeSection from './sections/KnowledgeSection';
-import TokenUsageSection from './sections/TokenUsageSection';
-import StorageSection from './sections/StorageSection';
-import UpdateSection from './sections/UpdateSection';
-import AuditSection from './sections/AuditSection';
-import AppearanceSection from './sections/AppearanceSection';
-import './page.css';
+import { useState } from 'react';
+import { useQuery } from '../../lib/router.js';
+import { Card, Confirm, PageHeader } from '../../components/ui.jsx';
+import { settingsDirtyLabels } from './helpers.jsx';
+import { BasicSection, ModelsSection } from './basic-models.jsx';
+import {
+  BackupSection, KnowledgeConfigSection, OperationsSection, WebSearchSection
+} from './config-sections.jsx';
+import {
+  AlertsSection, AppearanceSection, StorageSection, TokenUsageSection
+} from './system-sections.jsx';
+import { UpdateSection } from './update-section.jsx';
+import { AuditSection } from './audit-section.jsx';
+import '../pages-b.css';
 
-const SECTION_KEYS = ['basic', 'models', 'web-search', 'operations', 'backup', 'knowledge', 'token-usage', 'storage', 'update', 'audit', 'alerts', 'appearance'];
+/**
+ * 系统设置：左侧分区导航 + ?section= 深链接。
+ * 分区顺序与旧页面一致；每个分区独立加载与报错。
+ */
+
+const SECTIONS = [
+  { id: 'basic', label: '基础配置', hint: '概览与 YAML' },
+  { id: 'models', label: '模型与工具', hint: '通道 / 视觉 / 工具' },
+  { id: 'web-search', label: '联网搜索', hint: '搜索服务商' },
+  { id: 'operations', label: '全局能力', hint: '证据与沙箱' },
+  { id: 'backup', label: '备份迁移', hint: '加密导出校验' },
+  { id: 'knowledge', label: '知识库', hint: '嵌入与检索' },
+  { id: 'token-usage', label: 'Token 用量', hint: '全局与会话' },
+  { id: 'storage', label: '存储清理', hint: '占用与策略' },
+  { id: 'update', label: '更新状态', hint: '检查与回滚' },
+  { id: 'audit', label: '审计日志', hint: '筛选与导出' },
+  { id: 'alerts', label: '机器人告警', hint: '绑定与订阅' },
+  { id: 'appearance', label: '外观', hint: '主题与语言' }
+];
 
 export default function SettingsPage() {
-    const t = useT();
-    const { mobile } = useOutletContext();
-    const [params, setParams] = useSearchParams();
+  const [query, patchQuery] = useQuery();
+  const section = SECTIONS.some(item => item.id === query.section)
+    ? query.section : 'basic';
 
-    const requested = params.get('section');
-    const activeKey = useMemo(
-        () => (SECTION_KEYS.includes(requested) ? requested : 'basic'),
-        [requested]
-    );
+  const [pendingNav, setPendingNav] = useState(null); // {next, extra, labels}
+  const go = (next, extra = {}) => {
+    if (next !== section) {
+      const labels = settingsDirtyLabels();
+      if (labels.length) { setPendingNav({ next, extra, labels }); return; }
+    }
+    patchQuery({ section: next, focus: null, ...extra });
+  };
 
-    const change = key => {
-        const next = new URLSearchParams(params);
-        next.set('section', key);
-        next.delete('focus');
-        setParams(next, { replace: true });
-    };
+  return (
+    <div className="pgb pgb-settings">
+      <PageHeader
+        title="系统设置"
+        description="模型通道、工具、知识库、存储、更新、审计与外观分区管理"
+      />
+      <div className="settings-layout" style={{
+        display: 'grid', gridTemplateColumns: 'minmax(170px, 220px) minmax(0, 1fr)',
+        gap: 40, alignItems: 'start'
+      }}>
+        <Card pad className="settings-nav-card" style={{ position: 'sticky', top: 'calc(var(--topbar-h, 54px) + 12px)', maxHeight: 'calc(100vh - var(--topbar-h, 54px) - 24px)', overflowY: 'auto' }}>
+          <nav aria-label="设置分区" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {SECTIONS.map(item => {
+              const active = item.id === section;
+              return (
+                <button key={item.id} type="button" onClick={() => go(item.id)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`settings-nav-item${active ? ' active' : ''}`}>
+                  <span className="nav-label">
+                    <span className="nav-dot" aria-hidden="true"
+                      style={{ display: 'inline-block', width: 14, visibility: active ? 'visible' : 'hidden' }}>●</span>
+                    {item.label}
+                  </span>
+                  <span className="muted small">{item.hint}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </Card>
 
-    return (
-        <div className="settings-page">
-            <PageHeader
-                title={t('settings.title', null, '系统设置')}
-                description={t('settings.pageDesc', null, '配置、模型探测、Token 用量、存储清理、审计日志与界面偏好；每个分区独立加载，单区失败不影响其他分区。')}
-            />
-            <Tabs
-                type="line"
-                tabPosition={mobile ? 'top' : 'left'}
-                collapsible={mobile}
-                lazyRender
-                activeKey={activeKey}
-                onChange={change}
-                className="settings-tabs"
-            >
-                <Tabs.TabPane itemKey="basic" tab={t('settings.nav.basic', null, '基础配置')}>
-                    <BasicSection active={activeKey === 'basic'} />
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="models" tab={t('settings.nav.models', null, '模型与工具')}>
-                    <ModelsSection />
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="web-search" tab={t('settings.nav.webSearch', null, '联网搜索')}>
-                    <WebSearchSection />
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="operations" tab={t('settings.nav.operations', null, '全局能力')}><OperationsSection /></Tabs.TabPane>
-                <Tabs.TabPane itemKey="backup" tab={t('settings.nav.backup', null, '备份迁移')}><BackupSection /></Tabs.TabPane>
-                <Tabs.TabPane itemKey="knowledge" tab={t('settings.nav.knowledge', null, '知识库')}>
-                    <KnowledgeSection />
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="token-usage" tab={t('settings.nav.tokenUsage', null, 'Token 用量')}>
-                    <TokenUsageSection />
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="storage" tab={t('settings.nav.storage', null, '存储清理')}>
-                    <StorageSection />
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="update" tab={t('settings.nav.update', null, '更新状态')}>
-                    <UpdateSection />
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="audit" tab={t('settings.nav.audit', null, '审计日志')}>
-                    <AuditSection />
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="alerts" tab={t('vulnerabilityPage.alertTitle')}>
-                    {activeKey === 'alerts' && <RobotAlerts />}
-                </Tabs.TabPane>
-                <Tabs.TabPane itemKey="appearance" tab={t('settings.nav.appearance', null, '外观')}>
-                    <AppearanceSection />
-                </Tabs.TabPane>
-            </Tabs>
+        <div style={{ minWidth: 0 }}>
+          {section === 'basic' ? (
+            <BasicSection onNavigate={(next, extra) => go(next, extra)} />
+          ) : null}
+          {section === 'models' ? <ModelsSection focus={query.focus} /> : null}
+          {section === 'web-search' ? <WebSearchSection /> : null}
+          {section === 'operations' ? <OperationsSection /> : null}
+          {section === 'backup' ? <BackupSection /> : null}
+          {section === 'knowledge' ? <KnowledgeConfigSection /> : null}
+          {section === 'token-usage' ? <TokenUsageSection /> : null}
+          {section === 'storage' ? <StorageSection /> : null}
+          {section === 'update' ? <UpdateSection /> : null}
+          {section === 'audit' ? <AuditSection /> : null}
+          {section === 'alerts' ? <AlertsSection /> : null}
+          {section === 'appearance' ? <AppearanceSection /> : null}
         </div>
-    );
+      </div>
+      <Confirm open={Boolean(pendingNav)} danger title="放弃未保存的修改？"
+        message={pendingNav
+          ? `${pendingNav.labels.join('、')}有未保存的修改，切换分区将丢失这些修改。确定切换吗？`
+          : ''}
+        confirmLabel="放弃修改并切换"
+        onCancel={() => setPendingNav(null)}
+        onConfirm={() => {
+          const { next, extra } = pendingNav;
+          setPendingNav(null);
+          patchQuery({ section: next, focus: null, ...extra });
+        }} />
+      <style>{`
+        @media (max-width: 760px) {
+          .settings-layout { grid-template-columns: minmax(0, 1fr) !important; }
+          .settings-layout > :first-child { position: static !important; max-height: none !important; overflow: visible !important; }
+          .settings-layout nav { flex-direction: row !important; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; }
+          .settings-layout nav button { width: auto !important; flex: none; white-space: nowrap; }
+          .settings-layout nav button .muted { display: none; }
+        }
+      `}</style>
+    </div>
+  );
 }

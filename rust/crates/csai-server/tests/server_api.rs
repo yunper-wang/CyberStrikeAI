@@ -9,6 +9,7 @@ use csai_server::{AppConfig, AppState, router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -34,6 +35,15 @@ async fn test_app() -> TestApp {
 }
 
 async fn test_app_with_channel(provider: &str, model: &str, base_url: &str) -> TestApp {
+    test_app_with_channel_and_extra_recipes(provider, model, base_url, &[]).await
+}
+
+async fn test_app_with_channel_and_extra_recipes(
+    provider: &str,
+    model: &str,
+    base_url: &str,
+    extra_recipes: &[(&str, &str)],
+) -> TestApp {
     let temp = tempfile::tempdir().expect("tempdir");
     let database_path = temp.path().join("conversations.db").display().to_string();
     let knowledge_path = temp.path().join("knowledge").display().to_string();
@@ -58,6 +68,9 @@ parameters:
 "#,
     )
     .expect("write recipe");
+    for (name, content) in extra_recipes {
+        std::fs::write(tools_path.join(name), content).expect("write extra recipe");
+    }
     let quoted_tools =
         serde_json::to_string(&tools_path.display().to_string()).expect("quoted tools path");
     let plugin_path = temp.path().join("plugins").display().to_string();
@@ -103,6 +116,29 @@ parameters:
         _temp: temp,
         router: router(state.clone()),
         state,
+    }
+}
+
+fn provider_tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .expect("provider tools array")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn assert_valid_unique_tool_names(names: &[String]) {
+    let mut seen = HashSet::new();
+    for name in names {
+        assert!(
+            agent_core::is_valid_tool_name(name),
+            "provider received invalid tool name: {name:?}"
+        );
+        assert!(
+            seen.insert(name.as_str()),
+            "provider received duplicate tool name: {name:?}"
+        );
     }
 }
 
@@ -796,6 +832,278 @@ async fn conversation_list_returns_project_groups_and_inherits_project_access() 
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn conversation_project_changes_sync_inherited_vulnerabilities() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, project_a) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({ "name": "Vulnerability sync A" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project_a}");
+    let project_a = project_a["id"].as_str().expect("project A id").to_owned();
+
+    let (status, project_b) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({ "name": "Vulnerability sync B" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project_b}");
+    let project_b = project_b["id"].as_str().expect("project B id").to_owned();
+
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "Project sync conversation" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id").to_owned();
+
+    let (status, inherited) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities",
+        Some(&token),
+        Some(json!({
+            "title": "Inherited vulnerability",
+            "severity": "high",
+            "conversation_id": conversation_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inherited}");
+    let inherited_id = inherited["id"]
+        .as_str()
+        .expect("inherited vulnerability id")
+        .to_owned();
+    assert!(inherited["project_id"].is_null(), "{inherited}");
+
+    let (status, manual) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities",
+        Some(&token),
+        Some(json!({
+            "title": "Manually assigned vulnerability",
+            "severity": "medium",
+            "conversation_id": conversation_id,
+            "project_id": project_b
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{manual}");
+    let manual_id = manual["id"]
+        .as_str()
+        .expect("manual vulnerability id")
+        .to_owned();
+    assert_eq!(manual["project_id"], project_b);
+
+    let (status, imported) = call(
+        &app,
+        Method::POST,
+        "/api/assets/import",
+        Some(&token),
+        Some(json!({
+            "assets": [{
+                "host": "sync.example.com",
+                "ip": "203.0.113.10"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    let asset_id = imported["applied_ids"][0]
+        .as_str()
+        .expect("imported asset id")
+        .to_owned();
+    sqlx::query("UPDATE assets SET last_scan_conversation_id = ? WHERE id = ?")
+        .bind(&conversation_id)
+        .bind(&asset_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("bind asset scan conversation");
+    sqlx::query(
+        "INSERT INTO vulnerability_cases(id, project_id, title, reason) VALUES('case-sync', ?, 'Case sync', 'test')",
+    )
+    .bind(&project_a)
+    .execute(app.state.db.pool())
+    .await
+    .expect("create vulnerability case");
+    sqlx::query("UPDATE vulnerabilities SET case_id = 'case-sync' WHERE id = ?")
+        .bind(&inherited_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("bind vulnerability case");
+
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/conversations/{conversation_id}/project"),
+        Some(&token),
+        Some(json!({ "projectId": project_a })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, inherited) = call(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities/{inherited_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inherited}");
+    assert_eq!(inherited["project_id"], project_a);
+    let asset_project: String =
+        sqlx::query_scalar("SELECT COALESCE(project_id, '') FROM assets WHERE id = ?")
+            .bind(&asset_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("asset project query");
+    assert_eq!(asset_project, project_a);
+    let case_id: Option<String> =
+        sqlx::query_scalar("SELECT case_id FROM vulnerabilities WHERE id = ?")
+            .bind(&inherited_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("vulnerability case query");
+    assert!(case_id.unwrap_or_default().is_empty());
+    let detach_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vulnerability_case_events WHERE case_id = 'case-sync' AND action = 'detach'",
+    )
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("case detach event query");
+    assert_eq!(detach_events, 1);
+    let (status, manual) = call(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities/{manual_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{manual}");
+    assert_eq!(manual["project_id"], project_b);
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities",
+        Some(&token),
+        Some(json!({
+            "title": "Late inherited vulnerability",
+            "severity": "low",
+            "conversation_id": conversation_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let late_id = created["id"]
+        .as_str()
+        .expect("late vulnerability id")
+        .to_owned();
+    assert_eq!(created["project_id"], project_a);
+
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/conversations/{conversation_id}/project"),
+        Some(&token),
+        Some(json!({ "projectId": project_b })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for id in [&inherited_id, &late_id] {
+        let (status, vulnerability) = call(
+            &app,
+            Method::GET,
+            &format!("/api/vulnerabilities/{id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{vulnerability}");
+        assert_eq!(vulnerability["project_id"], project_b, "{vulnerability}");
+    }
+
+    let (status, list) = call(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities?project_id={project_b}&limit=20"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["total"], 3, "{list}");
+
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/conversations/{conversation_id}/project"),
+        Some(&token),
+        Some(json!({ "projectId": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for id in [&inherited_id, &late_id] {
+        let (status, vulnerability) = call(
+            &app,
+            Method::GET,
+            &format!("/api/vulnerabilities/{id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{vulnerability}");
+        assert!(vulnerability["project_id"].is_null(), "{vulnerability}");
+    }
+    let (status, manual) = call(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities/{manual_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{manual}");
+    assert!(manual["project_id"].is_null(), "{manual}");
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        &format!("/api/projects/{project_a}/stats"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["vuln_count"], 0, "{stats}");
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        &format!("/api/projects/{project_b}/stats"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["vuln_count"], 0, "{stats}");
 }
 
 #[tokio::test]
@@ -9466,6 +9774,78 @@ async fn runtime_chat_honors_frontend_camel_case_fields() {
 }
 
 #[tokio::test]
+async fn runtime_provider_tool_catalog_is_valid_and_unique_with_recipe_shadowing() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("tool catalog mock listener");
+    let address = listener
+        .local_addr()
+        .expect("tool catalog mock address");
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(mock_single_reply_llm_handler),
+        )
+        .with_state((recorded.clone(), "tool catalog accepted"));
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("tool catalog mock server");
+    });
+
+    let duplicate_recipe = r#"name: "query_execution_result"
+command: "internal:query_execution_result"
+enabled: true
+short_description: "shadowing duplicate recipe"
+description: "shadowing duplicate recipe"
+parameters: []
+"#;
+    let app = test_app_with_channel_and_extra_recipes(
+        "openai",
+        "mock-model",
+        &format!("http://{address}/v1"),
+        &[("duplicate_query_execution_result.yaml", duplicate_recipe)],
+    )
+    .await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, response) = call(
+        &app,
+        Method::POST,
+        "/api/agent",
+        Some(&token),
+        Some(json!({ "message": "verify the tool catalog" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    let recorded = recorded.lock().expect("tool catalog mock lock");
+    assert_eq!(recorded.len(), 1);
+    let names = provider_tool_names(&recorded[0]);
+    assert_valid_unique_tool_names(&names);
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.as_str() == "query_execution_result")
+            .count(),
+        1
+    );
+    let query_tool = recorded[0]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["function"]["name"] == "query_execution_result")
+        .expect("query_execution_result");
+    assert!(
+        query_tool["function"]["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("stored output")),
+        "runtime tool spec must win over shadowing recipe: {query_tool}"
+    );
+}
+
+#[tokio::test]
 async fn runtime_chat_keeps_record_vulnerability_visible_and_persists_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -9532,7 +9912,9 @@ async fn runtime_chat_keeps_record_vulnerability_visible_and_persists_it() {
             .expect("tool catalog")
             .iter()
             .filter_map(|tool| tool["function"]["name"].as_str())
+            .map(str::to_owned)
             .collect::<Vec<_>>();
+        assert_valid_unique_tool_names(&tool_names);
         for expected in [
             "record_vulnerability",
             "write_todos",
@@ -9540,7 +9922,7 @@ async fn runtime_chat_keeps_record_vulnerability_visible_and_persists_it() {
             "tool_search",
         ] {
             assert!(
-                tool_names.contains(&expected),
+                tool_names.iter().any(|name| name == expected),
                 "{expected} must be sent to the model under tool_search: {tool_names:?}"
             );
         }
@@ -9550,6 +9932,9 @@ async fn runtime_chat_keeps_record_vulnerability_visible_and_persists_it() {
                 .contains("Verified vulnerability persistence protocol"),
             "the model must receive the mandatory persistence instruction"
         );
+        for request in recorded.iter().skip(1) {
+            assert_valid_unique_tool_names(&provider_tool_names(request));
+        }
     }
 
     let (status, listed) = call(
@@ -9662,6 +10047,83 @@ async fn plan_execute_persists_plan_board_and_finishes_only_through_exit() {
     assert_eq!(plan["tasks"][0]["subject"], "Inspect");
     assert_eq!(plan["tasks"][0]["status"], "completed");
     assert_eq!(plan["revision"], 1);
+
+    let (status, conversation) = call(
+        &app,
+        Method::GET,
+        &format!("/api/conversations/{conversation_id}?include_process_details=summary"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let assistant = conversation["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("assistant message");
+    let details = assistant["processDetails"]
+        .as_array()
+        .expect("persisted process details");
+    let tool_calls = details
+        .iter()
+        .filter(|detail| detail["eventType"] == "tool_call")
+        .filter_map(|detail| detail["data"]["toolName"].as_str())
+        .collect::<Vec<_>>();
+    assert!(tool_calls.contains(&"write_todos"), "{tool_calls:?}");
+    assert!(tool_calls.contains(&"exit"), "{tool_calls:?}");
+    assert!(
+        details
+            .iter()
+            .filter(|detail| detail["eventType"] == "tool_result")
+            .count()
+            >= 2
+    );
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail["eventType"] == "iteration")
+    );
+
+    sqlx::query("DELETE FROM process_details WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("clear persisted process details");
+    let (status, restored) = call(
+        &app,
+        Method::GET,
+        &format!("/api/conversations/{conversation_id}?include_process_details=summary"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    let restored_assistant = restored["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("assistant message");
+    let restored_details = restored_assistant["processDetails"]
+        .as_array()
+        .expect("synthesized process details");
+    assert!(
+        restored_details
+            .iter()
+            .any(|detail| detail["eventType"] == "tool_call"
+                && detail["data"]["toolName"] == "write_todos")
+    );
+    assert!(
+        restored_details.iter().all(|detail| {
+            detail
+                .pointer("/data/_payloadDeferred")
+                .and_then(Value::as_bool)
+                != Some(true)
+        }),
+        "synthesized details are not backed by rows and must not advertise deferred payloads"
+    );
 
     let recorded = recorded.lock().expect("orchestration mock lock");
     assert_eq!(recorded.len(), 2);
@@ -12072,4 +12534,39 @@ async fn asset_sync_promotes_project_targets_and_vulnerability_groups_filter_rec
     ] {
         assert!(options[key].is_array(), "missing plural option key {key}: {options}");
     }
+}
+
+#[tokio::test]
+async fn memory_endpoints_are_disabled_by_default() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    let (status, body) = call(&app, Method::GET, "/api/memory/status", Some(&token), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("memory.enabled")),
+        "{body}"
+    );
+
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/memory/atoms?projectId=phase1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/memory/atoms/atom-1?projectId=phase1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }

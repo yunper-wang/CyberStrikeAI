@@ -144,6 +144,63 @@ pub struct ProcessDetail {
     pub created_at: String,
 }
 
+impl ProcessDetail {
+    pub fn client_value(&self, summary: bool) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
+        if !summary {
+            return value;
+        }
+        let message_len = self.message.chars().count();
+        let event_type = self.event_type.as_str();
+        match event_type {
+            "thinking" | "reasoning_chain" => {
+                if message_len > 1200 {
+                    value["message"] = Value::String(String::new());
+                    if let Some(data) = value.get_mut("data").and_then(Value::as_object_mut) {
+                        data.insert("_payloadDeferred".into(), Value::Bool(true));
+                        data.insert("_textLength".into(), json!(message_len));
+                    }
+                }
+            }
+            "tool_call" => {
+                let args_len = value
+                    .pointer("/data/argumentsObj")
+                    .or_else(|| value.pointer("/data/arguments"))
+                    .map(|args| args.to_string().chars().count())
+                    .unwrap_or(0);
+                if args_len > 2000
+                    && let Some(data) = value.get_mut("data").and_then(Value::as_object_mut)
+                {
+                    data.remove("arguments");
+                    data.remove("argumentsObj");
+                    data.insert("_argsDeferred".into(), Value::Bool(true));
+                    data.insert("_hasPayload".into(), Value::Bool(true));
+                    data.insert("_textLength".into(), json!(args_len));
+                }
+            }
+            "tool_result" => {
+                let result_len = value
+                    .pointer("/data/result")
+                    .or_else(|| value.pointer("/data/resultPreview"))
+                    .map(|result| result.to_string().chars().count())
+                    .unwrap_or(message_len);
+                if result_len > 4000 {
+                    value["message"] = Value::String(String::new());
+                    if let Some(data) = value.get_mut("data").and_then(Value::as_object_mut) {
+                        data.remove("result");
+                        data.remove("resultPreview");
+                        data.insert("_payloadDeferred".into(), Value::Bool(true));
+                        data.insert("_hasPayload".into(), Value::Bool(true));
+                        data.insert("_textLength".into(), json!(result_len));
+                    }
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+}
+
 impl Database {
     pub async fn list_audit_logs(
         &self,
@@ -627,6 +684,90 @@ impl Database {
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(process_detail_from_row))
+    }
+
+    pub async fn add_process_detail(
+        &self,
+        message_id: &str,
+        conversation_id: &str,
+        event_type: &str,
+        message: &str,
+        data: &Value,
+    ) -> Result<String, DatabaseError> {
+        let serialized = serde_json::to_string(data).unwrap_or_else(|_| "{}".into());
+        let previous = sqlx::query(
+            r#"
+            SELECT id, event_type, COALESCE(message, '') AS message, COALESCE(data, '') AS data
+            FROM process_details
+            WHERE message_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(message_id)
+        .fetch_optional(self.pool())
+        .await?;
+        if let Some(row) = previous {
+            let same = row.get::<String, _>("event_type") == event_type
+                && row.get::<String, _>("message") == message
+                && row.get::<String, _>("data") == serialized;
+            if same {
+                return Ok(row.get("id"));
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = crate::db::sqlite_time_now();
+        sqlx::query(
+            r#"
+            INSERT INTO process_details
+                (id, message_id, conversation_id, event_type, message, data, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(message_id)
+        .bind(conversation_id)
+        .bind(event_type)
+        .bind(message)
+        .bind(serialized)
+        .bind(now)
+        .execute(self.pool())
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn delete_process_detail(&self, id: &str) -> Result<bool, DatabaseError> {
+        let result = sqlx::query("DELETE FROM process_details WHERE id = ?")
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn conversation_process_details(
+        &self,
+        conversation_id: &str,
+    ) -> Result<BTreeMap<String, Vec<ProcessDetail>>, DatabaseError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, message_id, conversation_id, event_type, message, data, created_at
+            FROM process_details
+            WHERE conversation_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            "#,
+        )
+        .bind(conversation_id)
+        .fetch_all(self.pool())
+        .await?;
+        let mut grouped: BTreeMap<String, Vec<ProcessDetail>> = BTreeMap::new();
+        for row in rows {
+            let detail = process_detail_from_row(row);
+            grouped
+                .entry(detail.message_id.clone())
+                .or_default()
+                .push(detail);
+        }
+        Ok(grouped)
     }
 
     pub async fn delete_conversation_turn(

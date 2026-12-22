@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, oneshot};
@@ -599,7 +600,34 @@ impl ExternalMcpManager {
 }
 
 pub(crate) fn exposed_tool_name(server: &str, tool: &str) -> String {
-    format!("mcp__{server}__{tool}")
+    let raw = format!("mcp__{server}__{tool}");
+    if !server.is_empty()
+        && !tool.is_empty()
+        && agent_core::is_valid_tool_name(&raw)
+    {
+        return raw;
+    }
+
+    let sanitize = |value: &str| {
+        value
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    };
+    let digest = hex::encode(Sha256::digest(format!("{server}\0{tool}").as_bytes()));
+    let suffix = format!("__{}", &digest[..12]);
+    let max_base_len = agent_core::MAX_TOOL_NAME_LEN.saturating_sub(suffix.len());
+    let mut base = format!("mcp__{}__{}", sanitize(server), sanitize(tool));
+    if base.len() > max_base_len {
+        base.truncate(max_base_len);
+    }
+    format!("{base}{suffix}")
 }
 
 pub(crate) fn connected_tool_spec(server: &str, tool: &McpTool) -> agent_core::ToolSpec {
@@ -1487,5 +1515,36 @@ for line in sys.stdin:
             .expect("second stdio call");
         assert_eq!(first["content"][0]["text"], second["content"][0]["text"]);
         client.close().await;
+    }
+
+    #[test]
+    fn exposed_mcp_tool_names_are_valid_stable_and_collision_resistant() {
+        assert_eq!(
+            exposed_tool_name("mock", "pid"),
+            "mcp__mock__pid"
+        );
+
+        let dotted = exposed_tool_name("mock", "a.b");
+        let slashed = exposed_tool_name("mock", "a/b");
+        let plain = exposed_tool_name("mock", "a_b");
+        assert!(agent_core::is_valid_tool_name(&dotted), "{dotted}");
+        assert!(agent_core::is_valid_tool_name(&slashed), "{slashed}");
+        assert!(agent_core::is_valid_tool_name(&plain), "{plain}");
+        assert_ne!(dotted, plain);
+        assert_ne!(dotted, slashed);
+        assert_eq!(dotted, exposed_tool_name("mock", "a.b"));
+
+        let long = exposed_tool_name(
+            "server-with-a-long-name",
+            &format!("tool-{}", "x".repeat(120)),
+        );
+        assert!(agent_core::is_valid_tool_name(&long), "{long}");
+        assert_eq!(long.len(), agent_core::MAX_TOOL_NAME_LEN);
+
+        let unicode_one = exposed_tool_name("服务", "工具");
+        let unicode_two = exposed_tool_name("服/务", "工/具");
+        assert!(agent_core::is_valid_tool_name(&unicode_one), "{unicode_one}");
+        assert!(agent_core::is_valid_tool_name(&unicode_two), "{unicode_two}");
+        assert_ne!(unicode_one, unicode_two);
     }
 }

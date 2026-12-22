@@ -17,9 +17,34 @@ pub struct AppConfig {
     pub security: SecurityConfig,
     pub vision: VisionConfig,
     pub knowledge: KnowledgeConfig,
+    pub memory: LongTermMemoryConfig,
     pub agent_runtime: AgentRuntimeConfig,
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LongTermMemoryConfig {
+    pub enabled: bool,
+    pub team_id: String,
+    pub max_atoms_per_run: usize,
+    pub recall_top_k: usize,
+    pub recall_max_chars: usize,
+    pub extraction_timeout_seconds: u64,
+}
+
+impl Default for LongTermMemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            team_id: "default".into(),
+            max_atoms_per_run: 6,
+            recall_top_k: 5,
+            recall_max_chars: 1200,
+            extraction_timeout_seconds: 60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

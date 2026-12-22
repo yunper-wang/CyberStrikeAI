@@ -15,6 +15,7 @@ CyberStrikeAI 的唯一运行时实现位于 `rust/crates/agent-runtime`，并�
 - Mission checkpoint 持久化：每轮保存 Worker 与 Reviewer 结果，中断恢复不会重跑已完成 Worker。
 - `tools/*.yaml` 本地安全工具配方通过 `agent-tool-recipes` 加载并直接执行，不经过 shell 拼接。
 - 异步 Run 持久化到 SQLite：状态写入 `agent_async_runs`，事件写入 `agent_run_events`；支持 `Idempotency-Key` 重放与重启恢复。
+- 对话过程详情持久化到 `process_details`：工具调用、工具结果、思考、规划、迭代与 HITL 事件在刷新后仍按时间线展示；`include_process_details=summary` 返回延迟加载摘要，展开时再读取完整参数与结果。
 - 产品 API：`GET/POST /api/runtime/missions`、`GET /api/runtime/missions/{mission_id}`、`GET /api/runtime/evidence?missionId=...`。
 - 产品前端：`智能体 → 任务验收` 展示 Mission 列表、持久化 checkpoint、独立复核 verdict 和真实工具证据，并支持提交新的验收 Mission。
 - 生产观测：`GET /readyz` 检查 SQLite，`GET /metrics` 输出 Prometheus 指标；可选 `CSAI_METRICS_TOKEN` 保护指标端口。抓取与告警示例位于 `ops/prometheus/`。

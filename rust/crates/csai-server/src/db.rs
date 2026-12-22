@@ -349,6 +349,19 @@ impl Database {
         .bind(now)
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            r#"
+            UPDATE messages
+            SET content = 'Error: server restarted before completion'
+            WHERE content = ''
+              AND id IN (
+                  SELECT assistant_message_id FROM agent_async_runs
+                  WHERE status = 'interrupted' AND assistant_message_id <> ''
+              )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -691,6 +704,32 @@ impl Database {
             .filter_map(|row| {
                 let raw: String = row.get("event_json");
                 serde_json::from_str(&raw).ok()
+            })
+            .collect())
+    }
+
+    pub async fn assistant_run_events(
+        &self,
+        assistant_message_id: &str,
+    ) -> Result<Vec<(i64, Value, String)>, DatabaseError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT e.seq, e.event_json, e.created_at
+            FROM agent_run_events e
+            JOIN agent_async_runs r ON r.run_id = e.run_id
+            WHERE r.assistant_message_id = ?
+            ORDER BY r.created_at ASC, e.seq ASC
+            "#,
+        )
+        .bind(assistant_message_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let raw: String = row.get("event_json");
+                let value = serde_json::from_str(&raw).ok()?;
+                Some((row.get("seq"), value, row.get("created_at")))
             })
             .collect())
     }
@@ -1240,6 +1279,80 @@ impl Database {
         })
     }
 
+    pub async fn get_message(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<Message>, DatabaseError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, conversation_id, role, content,
+                   COALESCE(reasoning_content, '') AS reasoning_content,
+                   mcp_execution_ids, created_at, updated_at
+            FROM messages WHERE id = ?
+            "#,
+        )
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| Message {
+            id: row.get("id"),
+            conversation_id: row.get("conversation_id"),
+            role: row.get("role"),
+            content: row.get("content"),
+            reasoning_content: non_empty(row.get::<String, _>("reasoning_content")),
+            mcp_execution_ids: row
+                .get::<Option<String>, _>("mcp_execution_ids")
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+        }))
+    }
+
+    pub async fn update_message_content(
+        &self,
+        message_id: &str,
+        content: &str,
+    ) -> Result<bool, DatabaseError> {
+        let now = sqlite_time_now();
+        let mut transaction = self.pool.begin().await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE messages
+            SET content = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(content)
+        .bind(&now)
+        .bind(message_id)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() > 0 {
+            sqlx::query(
+                r#"
+                UPDATE conversations
+                SET updated_at = ?
+                WHERE id = (SELECT conversation_id FROM messages WHERE id = ?)
+                "#,
+            )
+            .bind(&now)
+            .bind(message_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn delete_message(&self, message_id: &str) -> Result<bool, DatabaseError> {
+        let result = sqlx::query("DELETE FROM messages WHERE id = ?")
+            .bind(message_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn update_title(&self, id: &str, title: &str) -> Result<bool, DatabaseError> {
         let now = sqlite_time_now();
         let result = sqlx::query("UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?")
@@ -1276,18 +1389,110 @@ impl Database {
     }
 
     pub async fn set_project(&self, id: &str, project_id: &str) -> Result<bool, DatabaseError> {
+        let project_id = project_id.trim();
         if !project_id.is_empty() {
             self.validate_active_project(project_id).await?;
         }
+        let now = sqlite_time_now();
+        let mut transaction = self.pool.begin().await?;
+        let previous = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT project_id FROM conversations WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(previous) = previous else {
+            return Ok(false);
+        };
+        let previous_project_id = previous.unwrap_or_default();
         let result = sqlx::query(
             "UPDATE conversations SET project_id = NULLIF(?, ''), updated_at = ? WHERE id = ?",
         )
         .bind(project_id)
-        .bind(sqlite_time_now())
+        .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        if previous_project_id != project_id {
+            if previous_project_id.is_empty() && !project_id.is_empty() {
+                sqlx::query(
+                    r#"
+                    UPDATE assets
+                    SET project_id = ?, updated_at = ?
+                    WHERE last_scan_conversation_id = ?
+                      AND COALESCE(project_id, '') = ''
+                      AND manually_unbound = 0
+                      AND NOT EXISTS (
+                          SELECT 1 FROM asset_suppressions s
+                          WHERE s.dedup_key = assets.dedup_key
+                            AND s.scope_project_id = ?
+                      )
+                    "#,
+                )
+                .bind(project_id)
+                .bind(&now)
+                .bind(id)
+                .bind(project_id)
+                .execute(&mut *transaction)
+                .await?;
+            }
+            let vulnerability_ids = sqlx::query_scalar::<_, String>(
+                r#"
+                SELECT id FROM vulnerabilities
+                WHERE conversation_id = ? AND COALESCE(project_id, '') = ?
+                "#,
+            )
+            .bind(id)
+            .bind(&previous_project_id)
+            .fetch_all(&mut *transaction)
+            .await?;
+            for vulnerability_id in &vulnerability_ids {
+                let relation = sqlx::query(
+                    "SELECT COALESCE(project_id, ''), COALESCE(case_id, '') FROM vulnerabilities WHERE id = ?",
+                )
+                .bind(vulnerability_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+                let vulnerability_project: String = relation.get(0);
+                let case_id: String = relation.get(1);
+                if !case_id.is_empty() && vulnerability_project != project_id {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO vulnerability_case_events
+                            (case_id, action, actor, reason, finding_ids)
+                        VALUES (?, 'detach', 'system', '项目归属变更', ?)
+                        "#,
+                    )
+                    .bind(&case_id)
+                    .bind(serde_json::json!([vulnerability_id]).to_string())
+                    .execute(&mut *transaction)
+                    .await?;
+                    sqlx::query("UPDATE vulnerabilities SET case_id = NULL WHERE id = ?")
+                        .bind(vulnerability_id)
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+            }
+            if !vulnerability_ids.is_empty() {
+                sqlx::query(
+                    r#"
+                    UPDATE vulnerabilities
+                    SET project_id = NULLIF(?, '')
+                    WHERE conversation_id = ? AND COALESCE(project_id, '') = ?
+                    "#,
+                )
+                .bind(project_id)
+                .bind(id)
+                .bind(&previous_project_id)
+                .execute(&mut *transaction)
+                .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(true)
     }
 
     pub async fn delete_conversation(&self, id: &str) -> Result<bool, DatabaseError> {

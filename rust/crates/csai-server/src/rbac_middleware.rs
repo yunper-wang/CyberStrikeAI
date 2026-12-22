@@ -207,6 +207,8 @@ pub(crate) fn permission_for_request(method: &Method, matched_path: &str) -> Opt
         _ if path.starts_with("/attack-chain") => crud_permission(method, "attackchain"),
         "/knowledge/search" => "knowledge:read",
         _ if path.starts_with("/knowledge") => crud_permission(method, "knowledge"),
+        "/memory/atoms/{id}" if *method == Method::DELETE => "knowledge:write",
+        _ if path.starts_with("/memory") => "knowledge:read",
         _ if path.starts_with("/vulnerabilities") => crud_permission(method, "vulnerability"),
         "/assets/batch-delete" | "/assets/merge" => "asset:delete",
         _ if path.starts_with("/assets") => crud_permission(method, "asset"),

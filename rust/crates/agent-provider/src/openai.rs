@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::sse::{SseDecoder, SseItem};
 use crate::{
     ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
-    response_timeout, send_request, stream_idle_timeout,
+    response_timeout, send_request, stream_idle_timeout, validated_tool_specs,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -392,13 +392,13 @@ fn build_request_body(request: &ModelRequest) -> Result<Value, ProviderError> {
     if let Some(temperature) = request.model.temperature {
         body.insert("temperature".into(), json!(temperature));
     }
-    if !request.tools.is_empty() {
+    let tools = validated_tool_specs(&request.tools)?;
+    if !tools.is_empty() {
         body.insert(
             "tools".into(),
             Value::Array(
-                request
-                    .tools
-                    .iter()
+                tools
+                    .into_iter()
                     .map(|tool| {
                         json!({
                             "type": "function",
@@ -630,5 +630,49 @@ mod tests {
             body["messages"][0]["content"][1]["image_url"]["url"],
             "data:image/png;base64,YWJj"
         );
+    }
+
+    #[test]
+    fn deduplicates_non_adjacent_tool_names_before_sending() {
+        let spec = |name: &str| ToolSpec {
+            name: name.into(),
+            description: format!("{name} tool"),
+            parameters: json!({ "type": "object" }),
+            output_schema: None,
+        };
+        let request = ModelRequest {
+            model: ModelSpec::new("openai", "mock-model"),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: vec![spec("alpha"), spec("beta"), spec("alpha")],
+        };
+
+        let body = build_request_body(&request).expect("body");
+        let names = body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn rejects_invalid_tool_names_before_http_transport() {
+        let request = ModelRequest {
+            model: ModelSpec::new("openai", "mock-model"),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: vec![ToolSpec {
+                name: "invalid.tool".into(),
+                description: String::new(),
+                parameters: json!({ "type": "object" }),
+                output_schema: None,
+            }],
+        };
+
+        let error = build_request_body(&request).expect_err("invalid tool name");
+        assert!(matches!(error, ProviderError::InvalidRequest(_)));
+        assert!(!error.is_retryable());
     }
 }

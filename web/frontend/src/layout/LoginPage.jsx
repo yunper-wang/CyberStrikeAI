@@ -1,81 +1,120 @@
 import { useState } from 'react';
-import { Banner, Button, Card, Form, Typography } from '@douyinfe/semi-ui';
-import { IconArticle, IconBranch, IconBriefcase, IconLock, IconShield, IconUser } from '@douyinfe/semi-icons';
-import { useAuth } from '../lib/auth';
-import { useT } from '../lib/i18n';
-import { errorMessage } from '../lib/http';
+import { useAuth } from '../lib/auth.jsx';
+import { errorMessage } from '../lib/http.js';
+import { THEME_OPTIONS, useTheme } from '../lib/theme.js';
+import { Icon } from '../components/icons.jsx';
+import { Alert, Button, Field, Input } from '../components/ui.jsx';
 
-const { Title, Text, Paragraph } = Typography;
+export function BrandMark({ size = 20 }) {
+  return <Icon name="shield" size={size} strokeWidth={2} />;
+}
 
+const LOGIN_POINTS = [
+  { icon: 'target', text: '深度测评与攻击链可视化' },
+  { icon: 'shield', text: '人机协同审批，敏感操作可控' },
+  { icon: 'checklist', text: '批量任务与工作流编排' }
+];
+
+/**
+ * 登录页 v3：左暖灰品牌区 + 右无框表单，靠留白与字阶。品牌标识为文字/SVG，不依赖 logo 图片。
+ * 主题三态在表单区右上角可切换，默认浅色，偏好与登录后共用 cyberstrike-theme。
+ */
 export default function LoginPage() {
-    const { login } = useAuth();
-    const t = useT();
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState('');
+  const { login } = useAuth();
+  const { preference, setPreference } = useTheme();
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [error, setError] = useState('');
+  const [errorField, setErrorField] = useState(null); // 'username' | 'password' | 'both'
+  const [loading, setLoading] = useState(false);
 
-    async function submit(values) {
-        setLoading(true);
-        setError('');
-        try {
-            await login(values.username, values.password);
-        } catch (err) {
-            setError(errorMessage(err, t('login.loginFailed', null, '登录失败')));
-        } finally {
-            setLoading(false);
-        }
+  const submit = async e => {
+    e.preventDefault();
+    if (!username.trim() || !password) {
+      setError(!username.trim() ? '请输入用户名' : '请输入密码');
+      setErrorField(!username.trim() ? 'username' : 'password');
+      return;
     }
+    setLoading(true);
+    setError('');
+    setErrorField(null);
+    try {
+      await login(username, password);
+    } catch (err) {
+      setError(errorMessage(err, '登录失败，请检查用户名和密码'));
+      setErrorField('both');
+    } finally {
+      setLoading(false);
+    }
+  };
 
-    return (
-        <main className="cs-login-page">
-            <section className="cs-login-story">
-                <div className="cs-login-brand">
-                    <img src="/static/logo.png" alt="" className="cs-login-logo" />
-                    <span className="cs-brand-name">CyberStrike<span>AI</span></span>
-                </div>
-                <div className="cs-login-intro">
-                    <span className="cs-login-emblem" aria-hidden="true"><IconShield size="extra-large" /></span>
-                    <Title heading={1} className="cs-login-headline">{t('login.headline', null, '让每一次探索，都有据可循。')}</Title>
-                    <Paragraph type="tertiary">{t('login.intro', null, '从目标梳理到证据归档，在一个工作台中完成你的安全研究。')}</Paragraph>
-                    <div className="cs-login-features">
-                        <div className="cs-login-feature"><IconBriefcase size="large" /><div><strong>{t('login.projectTitle', null, '围绕项目协作')}</strong>{t('login.projectHint', null, '跨会话共享目标、上下文与研究进展')}</div></div>
-                        <div className="cs-login-feature"><IconBranch size="large" /><div><strong>{t('login.assessmentTitle', null, '让探索持续推进')}</strong>{t('login.assessmentHint', null, '规划、执行与人工复核，始终保持可控')}</div></div>
-                        <div className="cs-login-feature"><IconArticle size="large" /><div><strong>{t('login.evidenceTitle', null, '以证据支撑结论')}</strong>{t('login.evidenceHint', null, '保留发现、来源与验收记录')}</div></div>
-                    </div>
-                </div>
-                <Text type="tertiary" size="small">{t('login.platformTagline', null, 'AI 驱动的安全研究工作台')}</Text>
-            </section>
-            <section className="cs-login-form-panel">
-                <Card className="cs-login-card" bordered={false}>
-                    <Title heading={2} className="cs-login-form-heading">{t('login.welcome', null, '欢迎回来')}</Title>
-                    <Text type="tertiary">{t('login.welcomeHint', null, '登录你的安全工作台，继续探索。')}</Text>
-                    <Form onSubmit={submit} className="cs-login-form">
-                        {error && <Banner type="danger" description={error} closeIcon={null} className="cs-error-banner" />}
-                        <Form.Input
-                            field="username"
-                            label={t('login.usernameLabel', null, '用户名')}
-                            prefix={<IconUser />}
-                            placeholder={t('login.usernamePlaceholder', null, '请输入用户名')}
-                            size="large"
-                            autoComplete="username"
-                            rules={[{ required: true, message: t('login.usernameRequired', null, '请输入用户名') }]}
-                        />
-                        <Form.Input
-                            field="password"
-                            label={t('login.passwordLabel', null, '密码')}
-                            prefix={<IconLock />}
-                            type="password"
-                            size="large"
-                            autoComplete="current-password"
-                            placeholder={t('login.passwordPlaceholder', null, '请输入密码')}
-                            rules={[{ required: true, message: t('login.passwordRequired', null, '请输入密码') }]}
-                        />
-                        <Button htmlType="submit" theme="solid" type="primary" size="large" block loading={loading}>
-                            {t('login.submit', null, '登录')}
-                        </Button>
-                    </Form>
-                    <Text type="tertiary" className="cs-login-note">{t('login.authorizedOnly', null, '仅在明确授权的范围内开展安全测试')}</Text>
-                </Card>
-            </section>
-        </main>
-    );
+  return (
+    <div className="login-page">
+      <section className="login-brand" aria-label="平台介绍">
+        <div className="brand-row">
+          <span className="brand-mark"><BrandMark size={17} /></span>
+          <span>CyberStrikeAI<span className="brand-sub">安全作业平台</span></span>
+        </div>
+        <div className="login-hero">
+          <h1>让每一次攻防作业，<br />都有据可查</h1>
+          <p>资产、漏洞、任务与智能体协同的统一安全作业平台，从测评到修复全程留痕。</p>
+          <ul className="login-points">
+            {LOGIN_POINTS.map(point => (
+              <li key={point.text}>
+                <span className="login-point-icon"><Icon name={point.icon} size={18} /></span>
+                {point.text}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
+      <section className="login-form-side">
+        <div className="login-theme" role="group" aria-label="主题">
+          {THEME_OPTIONS.map(option => (
+            <button key={option.value} type="button"
+              aria-pressed={preference === option.value}
+              onClick={() => setPreference(option.value)}>
+              <Icon name={option.icon} size={14} />{option.label}
+            </button>
+          ))}
+        </div>
+        <form className="login-card" onSubmit={submit} aria-labelledby="login-title">
+          <h2 id="login-title">登录</h2>
+          <p className="login-sub">使用平台账号继续</p>
+          {error ? (
+            <div id="login-error"><Alert tone="error">{error}</Alert></div>
+          ) : null}
+          <Field label="用户名" required inputId="login-username">
+            <Input value={username} autoFocus autoComplete="username"
+              placeholder="请输入用户名"
+              invalid={errorField === 'username' || errorField === 'both'}
+              aria-describedby={error ? 'login-error' : undefined}
+              onChange={e => setUsername(e.target.value)} />
+          </Field>
+          <Field label="密码" required inputId="login-password">
+            <div className="login-password">
+              <Input type={showPassword ? 'text' : 'password'} value={password}
+                autoComplete="current-password"
+                placeholder="请输入密码"
+                invalid={errorField === 'password' || errorField === 'both'}
+                aria-describedby={error ? 'login-error' : undefined}
+                onChange={e => setPassword(e.target.value)} />
+              <button type="button" className="login-password-toggle"
+                aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                aria-pressed={showPassword}
+                onClick={() => setShowPassword(v => !v)}>
+                <Icon name={showPassword ? 'eyeOff' : 'eye'} size={17} />
+              </button>
+            </div>
+          </Field>
+          <Button variant="primary" type="submit" loading={loading}
+            disabled={!username.trim() || !password}>
+            {loading ? '登录中…' : '登录'}
+          </Button>
+        </form>
+      </section>
+    </div>
+  );
 }

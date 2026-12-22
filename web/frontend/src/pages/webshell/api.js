@@ -1,89 +1,101 @@
+import { api } from '../../lib/http.js';
+
 /**
- * WebShell 页面接口封装：连接管理、状态持久化、命令执行、文件操作与 AI 历史。
- * 所有请求走统一 http 层，不直接使用 fetch。
+ * WebShell 接口封装（按 API 契约盘点 §3 /webshell 9 端点 + §5/§6.2 新写）。
+ * 连接对象字段为驼峰（cmdParam），exec/file 请求体为蛇形（cmd_param），逐端点照抄不全局转换。
  */
-import { api } from '../../lib/http';
 
-/** 后端返回口令时使用的掩码，回写时原样提交表示“保持原口令”。 */
-export const MASKED_SECRET = '********';
+const enc = encodeURIComponent;
 
-export function listConnections(query) {
-    return api.get('/webshell/connections', query);
+export const TYPE_OPTIONS = [
+  { value: 'php', label: 'PHP' },
+  { value: 'asp', label: 'ASP' },
+  { value: 'aspx', label: 'ASPX' },
+  { value: 'jsp', label: 'JSP' },
+  { value: 'custom', label: '自定义' }
+];
+export const METHOD_OPTIONS = [
+  { value: 'post', label: 'POST' },
+  { value: 'get', label: 'GET' }
+];
+export const ENCODING_OPTIONS = [
+  { value: 'auto', label: '自动检测' },
+  { value: 'utf-8', label: 'UTF-8' },
+  { value: 'gbk', label: 'GBK（中文 Windows）' },
+  { value: 'gb18030', label: 'GB18030' }
+];
+export const OS_OPTIONS = [
+  { value: 'auto', label: '自动（按 Shell 类型推断）' },
+  { value: 'linux', label: 'Linux / Unix' },
+  { value: 'windows', label: 'Windows' }
+];
+
+export function typeLabel(type) {
+  return TYPE_OPTIONS.find(o => o.value === type)?.label || type || '—';
 }
 
-export function createConnection(body) {
-    return api.post('/webshell/connections', body);
+/** 列表响应兼容：裸数组（旧前端消费）/ {connections,total}（fixtures）。 */
+export async function listConnections() {
+  const payload = await api.get('/webshell/connections');
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.connections)) return payload.connections;
+  if (Array.isArray(payload?.items)) return payload.items;
+  return [];
 }
 
-export function updateConnection(id, body) {
-    return api.put(`/webshell/connections/${encodeURIComponent(id)}`, body);
+export const createConnection = body => api.post('/webshell/connections', body);
+export const updateConnection = (id, body) => api.put(`/webshell/connections/${enc(id)}`, body);
+export const deleteConnection = id => api.del(`/webshell/connections/${enc(id)}`);
+
+/** connection state 为不透明对象：读出后整体保留，写回时只覆盖已知键，未知键透传。 */
+export const getConnectionState = id => api.get(`/webshell/connections/${enc(id)}/state`);
+export const saveConnectionState = (id, state) =>
+  api.put(`/webshell/connections/${enc(id)}/state`, { state });
+
+export const listAiConversations = id =>
+  api.get(`/webshell/connections/${enc(id)}/ai-conversations`);
+
+/** exec/file 每次全量上送连接参数（后端无状态执行）。 */
+function connectionParams(connection) {
+  return {
+    connection_id: connection.id,
+    url: connection.url,
+    type: connection.type || 'php',
+    method: String(connection.method || 'post').toLowerCase(),
+    cmd_param: connection.cmdParam || connection.cmd_param || '',
+    encoding: connection.encoding || 'auto',
+    os: connection.os || 'auto'
+  };
 }
 
-export function deleteConnection(id) {
-    return api.del(`/webshell/connections/${encodeURIComponent(id)}`);
+export function execCommand(connection, command) {
+  return api.post('/webshell/exec', { ...connectionParams(connection), command });
 }
 
-export function getConnectionState(id) {
-    return api.get(`/webshell/connections/${encodeURIComponent(id)}/state`);
+/** action 枚举（盘点 §5）：list / read / write / delete / mkdir / rename。 */
+export function fileOp(connection, { action, path, targetPath, content, chunkIndex }) {
+  const body = { ...connectionParams(connection), action };
+  if (path !== undefined) body.path = path;
+  if (targetPath !== undefined) body.target_path = targetPath;
+  if (content !== undefined) body.content = content;
+  if (chunkIndex !== undefined) body.chunk_index = chunkIndex;
+  return api.post('/webshell/file', body);
 }
 
-export function saveConnectionState(id, state) {
-    return api.put(`/webshell/connections/${encodeURIComponent(id)}/state`, { state });
-}
-
-export function execCommand({ connection, command }) {
-    return api.post('/webshell/exec', {
-        connection_id: connection.id,
-        url: connection.url,
-        type: connection.type || 'php',
-        method: (connection.method || 'post').toLowerCase(),
-        cmd_param: connection.cmdParam || '',
-        encoding: connection.encoding || 'auto',
-        os: connection.os || 'auto',
-        command
-    });
-}
-
-export function fileOp({ connection, action, path, targetPath, content, chunkIndex }) {
-    const body = {
-        connection_id: connection.id,
-        url: connection.url,
-        type: connection.type || 'php',
-        method: (connection.method || 'post').toLowerCase(),
-        cmd_param: connection.cmdParam || '',
-        encoding: connection.encoding || 'auto',
-        os: connection.os || 'auto',
-        action
-    };
-    if (path !== undefined) body.path = path;
-    if (targetPath !== undefined) body.target_path = targetPath;
-    if (content !== undefined) body.content = content;
-    if (chunkIndex !== undefined) body.chunk_index = chunkIndex;
-    return api.post('/webshell/file', body);
-}
-
-export function listAiConversations(id) {
-    return api.get(`/webshell/connections/${encodeURIComponent(id)}/ai-conversations`);
-}
-
-export async function listProjects() {
-    try {
-        const payload = await api.get('/projects', { limit: 200 });
-        return Array.isArray(payload?.projects) ? payload.projects : [];
-    } catch (error) {
-        return [];
-    }
-}
-
-/** 探活令牌：随机串，避免固定回显被外层包装误判。 */
-export function probeToken() {
-    return `__CSAI_PROBE_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}__`;
-}
-
-/** 通过一次 echo 判定连接是否可用。 */
+/** 探活：echo 随机令牌并在输出中核对，避免固定回显误判。 */
 export async function probeConnection(connection) {
-    const token = probeToken();
-    const result = await execCommand({ connection, command: `echo ${token}` });
-    const ok = Boolean(result?.ok) && String(result?.output || '').includes(token);
-    return { ok, output: result?.output || '', error: result?.error || '' };
+  const token = `__CSAI_PROBE_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}__`;
+  const result = await execCommand(connection, `echo ${token}`);
+  const ok = Boolean(result?.ok) && String(result?.output || '').includes(token);
+  return { ok, output: result?.output || '', error: result?.error || '' };
+}
+
+/** 所属项目下拉（容错：失败返回空，不阻断连接管理）。 */
+export async function listProjects() {
+  try {
+    const payload = await api.get('/projects', { limit: 200 });
+    return Array.isArray(payload?.projects) ? payload.projects : [];
+  } catch {
+    return [];
+  }
 }

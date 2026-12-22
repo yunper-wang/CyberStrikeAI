@@ -1135,6 +1135,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/knowledge/search", post(search_knowledge))
         .route("/api/knowledge/stats", get(knowledge_stats))
+        .route("/api/memory/status", get(memory_status))
+        .route("/api/memory/atoms", get(list_memory_atoms))
+        .route(
+            "/api/memory/atoms/{id}",
+            axum::routing::delete(delete_memory_atom),
+        )
         .route("/api/hitl/pending", get(list_hitl_pending))
         .route(
             "/api/hitl/logs",
@@ -1263,6 +1269,8 @@ mod conversations_audit;
 use conversations_audit::*;
 mod knowledge_hitl;
 use knowledge_hitl::*;
+mod memory;
+use memory::*;
 pub(crate) mod batch;
 use batch::*;
 pub use batch::{run_batch_scheduler_tick, start_batch_scheduler};

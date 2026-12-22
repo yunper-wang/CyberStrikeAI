@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::sse::{SseDecoder, SseItem};
 use crate::{
     ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
-    response_timeout, send_request, stream_idle_timeout,
+    response_timeout, send_request, stream_idle_timeout, validated_tool_specs,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
@@ -427,10 +427,10 @@ fn build_request_body(request: &ModelRequest) -> Result<Value, ProviderError> {
         );
     }
 
-    if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
-            .tools
-            .iter()
+    let validated_tools = validated_tool_specs(&request.tools)?;
+    if !validated_tools.is_empty() {
+        let tools: Vec<Value> = validated_tools
+            .into_iter()
             .map(|tool| {
                 json!({
                     "type": "function",
@@ -675,12 +675,26 @@ mod tests {
                 assistant,
                 Message::tool("call-1", "echo", "hi", false),
             ],
-            tools: vec![ToolSpec {
-                name: "echo".into(),
-                description: "Echo text".into(),
-                parameters: json!({ "type": "object" }),
-                output_schema: None,
-            }],
+            tools: vec![
+                ToolSpec {
+                    name: "echo".into(),
+                    description: "Echo text".into(),
+                    parameters: json!({ "type": "object" }),
+                    output_schema: None,
+                },
+                ToolSpec {
+                    name: "other".into(),
+                    description: "Other tool".into(),
+                    parameters: json!({ "type": "object" }),
+                    output_schema: None,
+                },
+                ToolSpec {
+                    name: "echo".into(),
+                    description: "Duplicate echo".into(),
+                    parameters: json!({ "type": "object" }),
+                    output_schema: None,
+                },
+            ],
         };
 
         let body = build_request_body(&request).expect("request body");
@@ -696,6 +710,7 @@ mod tests {
         );
         assert_eq!(body["messages"][3]["tool_call_id"], "call-1");
         assert_eq!(body["tools"][0]["function"]["name"], "echo");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
     }
 
     #[test]

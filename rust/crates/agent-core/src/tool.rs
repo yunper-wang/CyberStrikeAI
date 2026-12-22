@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
@@ -12,6 +13,33 @@ fn default_parameters() -> Value {
         "type": "object",
         "properties": {}
     })
+}
+
+pub const MAX_TOOL_NAME_LEN: usize = 64;
+
+pub fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TOOL_NAME_LEN
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub fn validate_tool_name(name: &str) -> Result<(), String> {
+    if is_valid_tool_name(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid tool name {name:?}: expected 1-{MAX_TOOL_NAME_LEN} ASCII letters, digits, '_' or '-'"
+    ))
+}
+
+pub fn deduplicate_tool_specs(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    let mut seen = HashSet::new();
+    tools
+        .into_iter()
+        .filter(|tool| seen.insert(tool.name.clone()))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,5 +167,45 @@ impl ApprovalDecision {
             reason: None,
             arguments: Some(arguments),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            parameters: serde_json::json!({ "type": "object" }),
+            output_schema: None,
+        }
+    }
+
+    #[test]
+    fn validates_provider_safe_tool_names() {
+        let too_long = "a".repeat(MAX_TOOL_NAME_LEN + 1);
+        for name in ["read_file", "TaskCreate", "mcp__server__tool-1", "a"] {
+            assert!(validate_tool_name(name).is_ok(), "{name} must be valid");
+        }
+        for name in ["", "bad.name", "bad name", "工具", too_long.as_str()] {
+            assert!(
+                validate_tool_name(name).is_err(),
+                "{name:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn deduplicates_non_adjacent_tool_specs_by_name() {
+        let tools = deduplicate_tool_specs(vec![spec("alpha"), spec("beta"), spec("alpha")]);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
     }
 }

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use agent_core::{
     ApprovalDecision, ContentPart, Message, RunEvent, RunRequest, RuntimeError, StopReason,
-    ToolCall, ToolContext, ToolResult, ToolSpec, Usage,
+    ToolCall, ToolContext, ToolResult, ToolSpec, Usage, deduplicate_tool_specs,
+    validate_tool_name,
 };
 use agent_provider::{ModelProvider, ModelRequest, ModelStreamEvent, ProviderError, ToolCallDelta};
 use agent_session::SessionStore;
@@ -135,7 +136,7 @@ impl AgentRuntime {
 
     async fn run(
         &self,
-        request: RunRequest,
+        mut request: RunRequest,
         mut commands: mpsc::UnboundedReceiver<RunCommand>,
         cancel: CancellationToken,
         events: mpsc::Sender<RunEvent>,
@@ -154,6 +155,14 @@ impl AgentRuntime {
             return Err(RuntimeError::InvalidRequest(
                 "model.model must not be empty".into(),
             ));
+        }
+        request.tools = deduplicate_tool_specs(std::mem::take(&mut request.tools));
+        if let Some(invalid) = request
+            .tools
+            .iter()
+            .find_map(|tool| validate_tool_name(&tool.name).err())
+        {
+            return Err(RuntimeError::InvalidRequest(invalid));
         }
 
         let _guard = tokio::select! {

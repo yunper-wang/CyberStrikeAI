@@ -59,7 +59,7 @@ impl RuntimeToolset {
     }
 
     pub async fn external_specs(&self) -> Vec<ToolSpec> {
-        self.external_mcp.connected_specs().await
+        agent_core::deduplicate_tool_specs(self.external_mcp.connected_specs().await)
     }
 
     pub(crate) async fn external_entries(&self) -> Vec<(String, crate::external_mcp::McpTool)> {
@@ -132,6 +132,9 @@ impl RuntimeToolset {
                     Ok(result) => result,
                     Err(error) => ToolResult::error(error),
                 }
+            }
+            _ if self.builtin.contains(&call.name) => {
+                self.builtin.execute(call, context).await
             }
             _ if self.recipes.contains(&call.name) => {
                 match ToolExecutor::execute(self.recipes.as_ref(), call, context).await {

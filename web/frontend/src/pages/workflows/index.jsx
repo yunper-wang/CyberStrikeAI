@@ -1,320 +1,368 @@
-/** 工作流：列表、统计、新建/编辑/删除、详情抽屉、运行历史与包导入导出。 */
-import { useCallback, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
-import { Button, Input, Space, Switch, Tabs, Tag, Typography } from '@douyinfe/semi-ui';
-import { IconPlus, IconRefresh, IconSearch } from '@douyinfe/semi-icons';
-import { api, downloadFile } from '../../lib/http';
-import { useT } from '../../lib/i18n';
-import { useAuth } from '../../lib/auth';
-import { useDebounced, useResource } from '../../components/hooks';
+import { useMemo, useState } from 'react';
+import { api, downloadFile, errorMessage } from '../../lib/http.js';
+import { useAuth } from '../../lib/auth.jsx';
+import { useQuery } from '../../lib/router.js';
+import { formatNumber, formatTime } from '../../lib/format.js';
 import {
-    DataTable, ErrorBanner, PageHeader, SectionCard, StatGrid, confirmAction, toastError, toastSuccess
-} from '../../components/ui';
-import { formatDateTime } from '../../lib/format';
-import WorkflowFormModal from './workflow-form';
-import WorkflowDetailDrawer from './workflow-detail';
-import RunsPanel from './runs-panel';
-import PackageImportModal from './package-import';
-import WorkflowAiModal from './ai-draft-modal';
-import { graphSummary, errText, errorProp } from './helpers';
-import './page.css';
+  Alert, Button, Card, Confirm, Drawer, Empty, ErrorState, JsonView,
+  PageHeader, SearchInput, Select, SkeletonRows, Stat, Table, Tabs, Tag,
+  Toolbar, useToast
+} from '../../components/ui.jsx';
+import { graphSummary, listOf, nodeTypeLabel, useResource } from './shared.jsx';
+import WorkflowForm, { AiDraftDrawer, PackageImportDrawer } from './form.jsx';
+import WorkflowRuns from './runs.jsx';
 
-const { Text } = Typography;
-
-async function loadWorkflows() {
-    const [list, pending] = await Promise.all([
-        api.get('/workflows', { includeDisabled: 'true' }),
-        api.get('/workflows/runs/pending').catch(() => null)
-    ]);
-    return {
-        workflows: Array.isArray(list?.workflows) ? list.workflows : [],
-        pendingRuns: Array.isArray(pending?.runs) ? pending.runs : []
-    };
-}
+/**
+ * 工作流管理：列表/详情/新建编辑（结构化 + JSON）/AI 草稿/包导入导出/删除；
+ * 运行页签为待审批运行与回放审批（无发起运行端点，见 runs.jsx 说明）。
+ * 深链接：?tab=list|runs&id=<工作流>&run=<运行>
+ */
+const enc = encodeURIComponent;
 
 export default function WorkflowsPage() {
-    const t = useT();
-    const { hasPermission } = useAuth();
-    const canWrite = hasPermission('workflow:write');
-    const canDelete = hasPermission('workflow:delete');
-    const canExecute = hasPermission('workflow:execute');
+  const [query, patch] = useQuery();
+  const tab = query.tab === 'runs' ? 'runs' : 'list';
+  return (
+    <div className="pg-workflows">
+      <style>{`.pg-workflows .toolbar{row-gap:8px}.pg-workflows .toolbar .select,.pg-workflows .toolbar>.input{border-radius:var(--radius-pill);min-height:34px;padding-left:14px}.pg-workflows .toolbar .select{padding-right:28px;min-width:132px}.pg-workflows .toolbar .search-input{flex:0 1 320px}.pg-workflows .toolbar .search-input .input{border-radius:var(--radius-pill);min-height:34px}.pg-workflows .toolbar .btn:not(.btn-primary):not(.btn-danger):not(.btn-text){border-color:transparent;background:var(--surface-2)}.pg-workflows .toolbar .btn:not(.btn-primary):not(.btn-danger):not(.btn-text):hover:not(:disabled){background:var(--surface-hover)}.pg-workflows .grid-stats{padding-bottom:18px;border-bottom:1px solid var(--hairline-2);margin-bottom:22px!important}.pg-workflows .stat-value,.pg-workflows .table td{font-variant-numeric:tabular-nums}.pg-workflows .card-head{padding-bottom:10px}.pg-workflows h4{font-size:14px}.pg-workflows .kv{row-gap:10px}.pg-workflows .tabs{margin-bottom:20px}.pg-workflows details>summary{padding:4px 0}.pg-workflows details>summary:hover{color:var(--brand)}.pg-workflows .table .input,.pg-workflows .table .select{min-height:32px;border-radius:8px}.pg-workflows .sheet-body .toolbar .select{min-width:0}`}</style>
+      <PageHeader title="工作流"
+        description="以节点图编排工具、Agent 与人工审批；运行由对话或角色绑定触发，在此观测与审批。" />
+      <Tabs ariaLabel="工作流页签"
+        tabs={[{ key: 'list', label: '工作流' }, { key: 'runs', label: '运行与审批' }]}
+        value={tab}
+        onChange={key => patch({ tab: key === 'list' ? null : key })} />
+      <div style={{ marginTop: 16 }}>
+        {tab === 'runs'
+          ? <WorkflowRuns runId={(query.run || '').trim()} patch={patch} />
+          : <WorkflowList query={query} patch={patch} />}
+      </div>
+    </div>
+  );
+}
 
-    const [params, setParams] = useSearchParams();
-    const selectedId = params.get('id') || '';
-    const tab = params.get('tab') || 'list';
+function WorkflowList({ query, patch }) {
+  const toast = useToast();
+  const { hasPermission } = useAuth();
+  const canWrite = hasPermission('workflow:write');
+  const canDelete = hasPermission('workflow:delete');
+  const [keyword, setKeyword] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [formState, setFormState] = useState(null);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [confirm, setConfirm] = useState(null);
+  const [confirmLoading, setConfirmLoading] = useState(false);
+  const detailId = (query.id || '').trim();
 
-    const [search, setSearch] = useState('');
-    const debounced = useDebounced(search, 250);
-    const [includeDisabled, setIncludeDisabled] = useState(true);
-    const [formState, setFormState] = useState({ visible: false, workflow: null, draft: null });
-    const [aiVisible, setAiVisible] = useState(false);
-    const [importVisible, setImportVisible] = useState(false);
-    const [rev, setRev] = useState(0);
-
-    const overview = useResource(loadWorkflows, [rev]);
-    const workflows = overview.data?.workflows || [];
-    const pendingRuns = overview.data?.pendingRuns || [];
-
-    const navigate = useCallback((nextId, nextTab) => {
-        const next = new URLSearchParams(params);
-        if (nextId) next.set('id', nextId);
-        else next.delete('id');
-        if (nextTab) next.set('tab', nextTab);
-        else next.delete('tab');
-        if (nextTab && nextTab !== 'runs') next.delete('run');
-        setParams(next, { replace: Boolean(nextId) });
-    }, [params, setParams]);
-
-    const refresh = () => setRev(value => value + 1);
-
-    const filtered = useMemo(() => {
-        const keyword = debounced.trim().toLowerCase();
-        return workflows.filter(item => {
-            if (!includeDisabled && item.enabled === false) return false;
-            if (!keyword) return true;
-            return [item.id, item.name, item.description].join(' ').toLowerCase().includes(keyword);
-        });
-    }, [workflows, debounced, includeDisabled]);
-
-    const invalidCount = workflows.filter(item => Boolean(item.validation_error)).length;
-    const enabledCount = workflows.filter(item => item.enabled).length;
-
-    const metrics = [
-        { id: 'total', label: t('workflows.processLibrary', null, '工作流列表'), value: workflows.length, loading: overview.loading },
-        { id: 'enabled', label: t('workflows.statusEnabled', null, '启用'), value: enabledCount, tone: 'success', loading: overview.loading },
-        {
-            id: 'invalid',
-            label: t('workflows.statusInvalid', null, '校验未通过'),
-            value: invalidCount,
-            tone: invalidCount ? 'danger' : undefined,
-            loading: overview.loading
-        },
-        {
-            id: 'pending',
-            label: t('workflows.runsPending', null, '待审批运行'),
-            value: pendingRuns.length,
-            tone: pendingRuns.length ? 'warning' : undefined,
-            loading: overview.loading
-        }
-    ];
-
-    const exportPackage = async (record) => {
-        try {
-            await downloadFile(`/workflows/${encodeURIComponent(record.id)}/package`, { filename: `${record.id}.csapkg.zip` });
-            toastSuccess(t('workflows.package.export', null, '导出'));
-        } catch (error) {
-            toastError(errText(error, t('workflows.package.errors.exportFailed', null, '导出失败，请稍后重试。')));
-        }
-    };
-
-    const removeWorkflow = (record) => confirmAction({
-        title: t('workflows.deleteWorkflow', null, '删除工作流'),
-        content: t('workflows.confirmDelete', { id: record.id }, `确定删除工作流 ${record.id}？`),
-        okText: t('common.delete', null, '删除'),
-        onOk: async () => {
-            try {
-                await api.del(`/workflows/${encodeURIComponent(record.id)}`);
-                toastSuccess(t('workflows.deleted', null, '工作流已删除'));
-                if (selectedId === record.id) navigate(undefined, tab);
-                refresh();
-            } catch (error) {
-                toastError(errText(error, t('workflows.deleteFailed', null, '删除工作流失败')));
-            }
-        }
+  const listRes = useResource(() => api.get('/workflows', { includeDisabled: true }), []);
+  const workflows = listOf(listRes.data, 'workflows');
+  const rows = useMemo(() => {
+    const needle = keyword.trim().toLowerCase();
+    return workflows.filter(w => {
+      if (statusFilter === 'enabled' && w.enabled === false) return false;
+      if (statusFilter === 'disabled' && w.enabled !== false) return false;
+      if (statusFilter === 'invalid' && !w.validation_error) return false;
+      return !needle || [w.id, w.name, w.description]
+        .some(v => String(v || '').toLowerCase().includes(needle));
     });
+  }, [workflows, keyword, statusFilter]);
+  const hasFilter = Boolean(keyword.trim()) || statusFilter !== 'all';
+  const clearFilters = () => { setKeyword(''); setStatusFilter('all'); };
+  const enabledCount = workflows.filter(w => w.enabled !== false).length;
+  const invalidCount = workflows.filter(w => w.validation_error).length;
 
-    const columns = [
-        {
-            title: t('workflows.metaName', null, '名称'),
-            dataIndex: 'name',
-            render: (value, record) => {
-                const summary = graphSummary(record.graph_json);
-                return (
-                    <button
-                        type="button"
-                        className="workflow-name-button"
-                        onClick={() => navigate(record.id, 'list')}
-                        title={record.id}
-                    >
-                        <span className="workflow-name-text">{value || t('workflows.untitled', null, '未命名工作流')}</span>
-                        <span className="workflow-name-sub">
-                            <code>{record.id}</code>
-                            {' · '}
-                            {summary.error ? t('workflows.invalidGraph') : t('workflows.summaryCounts', { nodes: summary.nodes.length, edges: summary.edges.length })}
-                        </span>
-                    </button>
-                );
-            }
-        },
-        {
-            title: t('projects.status', null, '状态'),
-            dataIndex: 'enabled',
-            width: 150,
-            render: (value, record) => (
-                <Space spacing={4} wrap>
-                    <Tag size="small" color={value ? 'green' : 'grey'}>
-                        {value ? t('workflows.statusEnabled', null, '启用') : t('workflows.statusDisabled', null, '禁用')}
-                    </Tag>
-                    {record.validation_error
-                        ? <Tag size="small" color="red">{t('workflows.statusInvalid', null, '校验未通过')}</Tag>
-                        : null}
-                </Space>
-            )
-        },
-        {
-            title: t('common.tableVersion'),
-            dataIndex: 'version',
-            width: 80,
-            render: value => <Text size="small">v{value ?? 0}</Text>
-        },
-        {
-            title: t('projects.updated', null, '更新'),
-            dataIndex: 'updated_at',
-            width: 165,
-            render: value => <Text type="tertiary" size="small">{formatDateTime(value)}</Text>
-        },
-        {
-            title: t('common.actions', null, '操作'),
-            dataIndex: 'id',
-            width: 260,
-            render: (value, record) => (
-                <Space spacing={2} wrap>
-                    <Button size="small" theme="borderless" onClick={() => navigate(record.id, 'list')}>
-                        {t('projects.details', null, '详情')}
-                    </Button>
-                    <Button
-                        size="small"
-                        theme="borderless"
-                        disabled={!canWrite}
-                        onClick={() => setFormState({ visible: true, workflow: record })}
-                    >
-                        {t('common.edit', null, '编辑')}
-                    </Button>
-                    <Button size="small" theme="borderless" onClick={() => exportPackage(record)}>
-                        {t('workflows.package.export', null, '导出')}
-                    </Button>
-                    <Button size="small" theme="borderless" type="danger" disabled={!canDelete} onClick={() => removeWorkflow(record)}>
-                        {t('common.delete', null, '删除')}
-                    </Button>
-                </Space>
-            )
-        }
-    ];
+  const exportPackage = async record => {
+    try {
+      await downloadFile(`/workflows/${enc(record.id)}/package`,
+        { filename: `${record.id}.csapkg.zip` });
+      toast.success('工作流包已导出');
+    } catch (err) {
+      toast.error(errorMessage(err, '导出工作流包失败'));
+    }
+  };
 
-    return (
-        <div className="workflow-page">
-            <PageHeader
-                title={t('workflows.title', null, '工作流')}
-                description={t('workflows.processLibraryHint', null, '工作流定义由节点与连线组成，可被角色或对话按需触发。')}
-                extra={(
-                    <Space>
-                        <Button icon={<IconRefresh />} theme="borderless" loading={overview.loading} onClick={refresh}>
-                            {t('common.refresh', null, '刷新')}
-                        </Button>
-                        <Button disabled={!canWrite} onClick={() => setAiVisible(true)}>
-                            {t('workflows.ai.open', null, '用自然语言创建')}
-                        </Button>
-                        <Button disabled={!canWrite} onClick={() => setImportVisible(true)}>
-                            {t('workflows.package.importLocal', null, '导入本地包')}
-                        </Button>
-                        <Button type="primary" icon={<IconPlus />} disabled={!canWrite} onClick={() => setFormState({ visible: true, workflow: null, draft: null })}>
-                            {t('workflows.newGraph', null, '新建工作流')}
-                        </Button>
-                    </Space>
-                )}
-            />
+  return (
+    <div>
+      <div className="grid grid-stats" style={{ marginBottom: 16 }}>
+        {[
+          ['all', '工作流总数', 'branch', workflows.length, undefined],
+          ['enabled', '已启用', 'check', enabledCount, enabledCount ? 'success' : undefined],
+          ['disabled', '已禁用', 'pause', workflows.length - enabledCount, undefined],
+          ['invalid', '校验异常', 'alert', invalidCount, invalidCount ? 'danger' : undefined]
+        ].map(([key, label, icon, value, tone]) => (
+          <button key={key} type="button" aria-pressed={statusFilter === key}
+            title={`按「${label}」筛选`}
+            onClick={() => setStatusFilter(key)}
+            style={{
+              background: 'none', border: 0, padding: 0, font: 'inherit',
+              textAlign: 'left', cursor: 'pointer',
+              outline: statusFilter === key ? '2px solid var(--brand)' : 'none',
+              outlineOffset: 4, borderRadius: 'var(--radius)'
+            }}>
+            <Stat label={label} icon={icon} value={formatNumber(value)} tone={tone} />
+          </button>
+        ))}
+      </div>
 
-            <ErrorBanner error={errorProp(overview.error)} onRetry={refresh} />
-            <StatGrid metrics={metrics} columns={4} />
-
-            <Tabs
-                type="line"
-                activeKey={tab}
-                onChange={key => navigate(undefined, key)}
-                tabList={[
-                    { itemKey: 'list', tab: t('workflows.processLibrary', null, '工作流列表') },
-                    { itemKey: 'runs', tab: t('workflows.runsPending', null, '运行历史') }
-                ]}
-                className="workflow-tabs"
-            />
-
-            {tab === 'runs' ? (
-                <RunsPanel canExecute={canExecute} />
-            ) : (
-                <SectionCard
-                    title={t('workflows.processLibrary', null, '工作流列表')}
-                    description={t('workflows.metaIdHint', null, '创建后不可修改，用于 API 与角色绑定')}
-                    extra={<Text type="tertiary" size="small">{filtered.length} / {workflows.length}</Text>}
-                >
-                    <div className="workflow-toolbar">
-                        <Input
-                            prefix={<IconSearch />}
-                            value={search}
-                            showClear
-                            placeholder={t('workflows.searchPlaceholder', null, '搜索工作流…')}
-                            onChange={value => setSearch(value)}
-                            style={{ width: 260 }}
-                        />
-                        <Space spacing={6}>
-                            <Switch checked={includeDisabled} onChange={setIncludeDisabled} size="small" />
-                            <Text size="small">{t('workflows.showDisabled')}</Text>
-                        </Space>
-                    </div>
-                    <DataTable
-                        columns={columns}
-                        dataSource={filtered}
-                        rowKey="id"
-                        loading={overview.loading}
-                        pagination={{ pageSize: 10 }}
-                        emptyText={t('workflows.emptyList', null, '暂无工作流')}
-                    />
-                </SectionCard>
-            )}
-
-            <WorkflowFormModal
-                visible={formState.visible}
-                workflow={formState.workflow}
-                draft={formState.draft}
-                onCancel={() => setFormState({ visible: false, workflow: null, draft: null })}
-                onSaved={saved => {
-                    setFormState({ visible: false, workflow: null, draft: null });
-                    refresh();
-                    if (saved?.id) navigate(saved.id, 'list');
-                }}
-            />
-
-            <WorkflowAiModal
-                visible={aiVisible}
-                onCancel={() => setAiVisible(false)}
-                onApply={result => {
-                    setAiVisible(false);
-                    setFormState({ visible: true, workflow: null, draft: result });
-                    toastSuccess(t('workflows.ai.applied', null, '已生成工作流草稿，请检查后保存。'));
-                }}
-            />
-
-            <WorkflowDetailDrawer
-                workflowId={selectedId}
-                visible={Boolean(selectedId)}
-                canWrite={canWrite}
-                canDelete={canDelete}
-                onClose={() => navigate(undefined, tab)}
-                onEdit={workflow => {
-                    if (!workflow) return;
-                    navigate(undefined, tab);
-                    setFormState({ visible: true, workflow });
-                }}
-                onDeleted={() => {
-                    navigate(undefined, tab);
-                    refresh();
-                }}
-            />
-
-            <PackageImportModal
-                visible={importVisible}
-                onCancel={() => setImportVisible(false)}
-                onImported={() => refresh()}
-            />
+      <Card title="工作流列表" extra={canWrite ? (
+        <Toolbar>
+          <Button size="sm" onClick={() => setAiOpen(true)}>AI 草稿</Button>
+          <Button size="sm" icon="upload" onClick={() => setImportOpen(true)}>导入包</Button>
+          <Button variant="primary" size="sm" icon="plus"
+            onClick={() => setFormState({})}>新建工作流</Button>
+        </Toolbar>
+      ) : null}>
+        <div>
+          <Toolbar>
+            <SearchInput value={keyword} placeholder="搜索名称 / ID / 描述…"
+              onChange={setKeyword} />
+            <Select value={statusFilter} aria-label="工作流状态"
+              options={[
+                { value: 'all', label: '全部状态' },
+                { value: 'enabled', label: '已启用' },
+                { value: 'disabled', label: '已禁用' },
+                { value: 'invalid', label: '校验异常' }
+              ]}
+              onChange={e => setStatusFilter(e.target.value)} />
+            {hasFilter ? (
+              <Button size="sm" variant="text" onClick={clearFilters}>清除筛选</Button>
+            ) : null}
+            <Toolbar.Spacer />
+            <Button icon="refresh" loading={listRes.loading}
+              onClick={() => listRes.reload()}>刷新</Button>
+          </Toolbar>
         </div>
-    );
+        {listRes.error && !listRes.loading ? (
+          <ErrorState error={listRes.error} onRetry={() => listRes.reload()} />
+        ) : (
+          <Table
+            columns={[
+              {
+                key: 'name', label: '工作流', ellipsis: true,
+                title: r => `${r.name || r.id}${r.description ? ` · ${r.description}` : ''}`,
+                sortValue: r => r.name || r.id,
+                render: r => {
+                  const summary = graphSummary(r.graph_json || r.graph);
+                  return (
+                    <span>
+                      <strong>{r.name || r.id}</strong>
+                      <div className="muted small ellipsis"
+                        title={`${r.id} · ${summary.nodes.length} 节点 / ${summary.edges.length} 连线${r.description ? ` · ${r.description}` : ''}`}>
+                        <span className="mono">{r.id}</span>
+                        {' '}· {summary.nodes.length} 节点 / {summary.edges.length} 连线
+                        {r.description ? ` · ${r.description}` : ''}
+                      </div>
+                    </span>
+                  );
+                }
+              },
+              {
+                key: 'enabled', label: '状态', width: 190,
+                render: r => (
+                  <span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+                    {r.enabled !== false
+                      ? <Tag tone="success" dot>已启用</Tag>
+                      : <Tag tone="neutral" dot>已禁用</Tag>}
+                    {r.validation_error ? <Tag tone="danger">校验异常</Tag> : null}
+                  </span>
+                )
+              },
+              {
+                key: 'version', label: '版本', width: 80, numeric: true,
+                sortValue: r => Number(r.version) || 0,
+                render: r => r.version ?? '—'
+              },
+              {
+                key: 'updated_at', label: '更新时间', width: 165,
+                sortValue: r => r.updated_at || r.created_at,
+                render: r => (
+                  <span title={formatTime(r.updated_at || r.created_at, { seconds: true })}>
+                    {formatTime(r.updated_at || r.created_at)}
+                  </span>
+                )
+              }
+            ]}
+            rows={rows} rowKey={r => r.id} loading={listRes.loading}
+            emptyTitle={hasFilter ? '没有符合条件的结果' : '暂无工作流'}
+            emptyDescription={hasFilter
+              ? '当前搜索/状态筛选下没有工作流。'
+              : '新建工作流、AI 生成草稿或导入 .csapkg.zip 包后会显示在这里。'}
+            emptyAction={hasFilter
+              ? <Button size="sm" onClick={clearFilters}>清除筛选</Button>
+              : canWrite ? (
+                <Button size="sm" variant="primary" icon="plus"
+                  onClick={() => setFormState({})}>新建工作流</Button>
+              ) : null}
+            onRowClick={r => patch({ id: r.id })}
+            actions={r => (
+              <>
+                <Button variant="text" size="sm" onClick={() => patch({ id: r.id })}>详情</Button>
+                {canWrite ? (
+                  <Button variant="text" size="sm"
+                    onClick={() => setFormState({ workflow: r })}>编辑</Button>
+                ) : null}
+                <Button variant="text" size="sm" onClick={() => exportPackage(r)}>导出包</Button>
+                {canDelete ? (
+                  <Button variant="text" size="sm" className="danger" onClick={() => setConfirm({
+                    title: '删除工作流', confirmLabel: '删除', danger: true,
+                    message: `确定删除工作流「${r.name || r.id}」吗？此操作不可恢复。`,
+                    run: async () => {
+                      await api.del(`/workflows/${enc(r.id)}`);
+                      toast.success('工作流已删除');
+                      if (detailId === r.id) patch({ id: null });
+                      listRes.reload(true);
+                    }
+                  })}>删除</Button>
+                ) : null}
+              </>
+            )}
+          />
+        )}
+      </Card>
+
+      {detailId ? (
+        <WorkflowDetail workflowId={detailId} canWrite={canWrite} canDelete={canDelete}
+          onClose={() => patch({ id: null })}
+          onEdit={workflow => setFormState({ workflow })}
+          onExport={exportPackage}
+          onDeleted={() => { patch({ id: null }); listRes.reload(true); }} />
+      ) : null}
+      {formState ? (
+        <WorkflowForm workflow={formState.workflow} draft={formState.draft}
+          onClose={() => setFormState(null)}
+          onSaved={() => { setFormState(null); listRes.reload(true); }} />
+      ) : null}
+      {aiOpen ? (
+        <AiDraftDrawer onClose={() => setAiOpen(false)}
+          onApply={draft => { setAiOpen(false); setFormState({ draft }); }} />
+      ) : null}
+      {importOpen ? (
+        <PackageImportDrawer onClose={() => setImportOpen(false)}
+          onImported={() => listRes.reload(true)} />
+      ) : null}
+      <Confirm open={Boolean(confirm)} title={confirm?.title} message={confirm?.message}
+        danger={confirm?.danger} confirmLabel={confirm?.confirmLabel}
+        loading={confirmLoading}
+        onConfirm={async () => {
+          setConfirmLoading(true);
+          try { await confirm.run(); setConfirm(null); }
+          catch (err) { toast.error(errorMessage(err)); }
+          finally { setConfirmLoading(false); }
+        }}
+        onCancel={() => setConfirm(null)} />
+    </div>
+  );
+}
+
+function WorkflowDetail({ workflowId, canWrite, canDelete, onClose, onEdit, onExport, onDeleted }) {
+  const toast = useToast();
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const detailRes = useResource(
+    () => api.get(`/workflows/${enc(workflowId)}`), [workflowId]);
+  const workflow = detailRes.data?.workflow || detailRes.data || null;
+  const summary = useMemo(
+    () => graphSummary(workflow?.graph_json || workflow?.graph), [workflow]);
+
+  return (
+    <Drawer open wide title="工作流详情" onClose={onClose}
+      footer={workflow ? (
+        <>
+          {canDelete ? (
+            <Button variant="danger" onClick={() => setConfirm(true)}>删除</Button>
+          ) : null}
+          <Toolbar.Spacer />
+          <Button onClick={onClose}>关闭</Button>
+          <Button onClick={() => onExport(workflow)}>导出包</Button>
+          {canWrite ? (
+            <Button variant="primary" onClick={() => onEdit(workflow)}>编辑</Button>
+          ) : null}
+        </>
+      ) : null}>
+      {detailRes.error && !detailRes.loading ? (
+        <ErrorState error={detailRes.error} onRetry={() => detailRes.reload()} />
+      ) : !workflow ? (
+        <SkeletonRows rows={6} />
+      ) : (
+        <div>
+          <h3 style={{ marginTop: 0 }}>{workflow.name || workflow.id}</h3>
+          <dl className="kv">
+            <dt>ID</dt><dd className="mono small">{workflow.id}</dd>
+            <dt>状态</dt>
+            <dd>{workflow.enabled !== false
+              ? <Tag tone="success" dot>已启用</Tag>
+              : <Tag tone="neutral" dot>已禁用</Tag>}</dd>
+            <dt>版本</dt><dd>{workflow.version ?? '—'}</dd>
+            <dt>描述</dt><dd>{workflow.description || '—'}</dd>
+            <dt>创建时间</dt><dd>{formatTime(workflow.created_at)}</dd>
+            <dt>更新时间</dt><dd>{formatTime(workflow.updated_at)}</dd>
+          </dl>
+          {workflow.validation_error ? (
+            <div style={{ margin: '12px 0' }}>
+              <Alert tone="error">校验异常：{String(workflow.validation_error)}</Alert>
+            </div>
+          ) : null}
+
+          <h4 style={{ margin: '20px 0 10px' }}>节点（{summary.nodes.length}）</h4>
+          {summary.nodes.length ? (
+            <Table sortable={false}
+              columns={[
+                {
+                  key: 'id', label: '节点 ID', ellipsis: true,
+                  title: r => r.id,
+                  render: r => <span className="mono small">{r.id}</span>
+                },
+                {
+                  key: 'type', label: '类型', width: 110,
+                  render: r => <Tag tone="info">{nodeTypeLabel(r.type)}</Tag>
+                },
+                {
+                  key: 'label', label: '标签', ellipsis: true,
+                  title: r => r.label || '', render: r => r.label || '—'
+                }
+              ]}
+              rows={summary.nodes} rowKey={r => r.id} loading={false}
+              emptyTitle="暂无节点"
+            />
+          ) : <Empty title="暂无节点" description="该工作流尚未定义图节点。" />}
+
+          <h4 style={{ margin: '20px 0 10px' }}>连线（{summary.edges.length}）</h4>
+          {summary.edges.length ? (
+            <ul className="small" style={{ paddingLeft: 18, margin: 0 }}>
+              {summary.edges.map((edge, i) => (
+                <li key={edge.id || i}>
+                  <span className="mono">{edge.source}</span> →{' '}
+                  <span className="mono">{edge.target}</span>
+                  {edge.label ? <span className="muted"> · {edge.label}</span> : null}
+                </li>
+              ))}
+            </ul>
+          ) : <p className="muted small">暂无连线。</p>}
+
+          <h4 style={{ margin: '20px 0 10px' }}>graph 原文</h4>
+          <JsonView value={summary.error
+            ? (workflow.graph_json || workflow.graph)
+            : { nodes: summary.nodes, edges: summary.edges }}
+            maxHeight={320} />
+        </div>
+      )}
+      <Confirm open={confirm} title="删除工作流" danger confirmLabel="删除"
+        loading={busy}
+        message={`确定删除工作流「${workflow?.name || workflowId}」吗？此操作不可恢复。`}
+        onConfirm={async () => {
+          setBusy(true);
+          try {
+            await api.del(`/workflows/${enc(workflowId)}`);
+            toast.success('工作流已删除');
+            onDeleted();
+          } catch (err) {
+            toast.error(errorMessage(err));
+          } finally {
+            setBusy(false);
+            setConfirm(false);
+          }
+        }}
+        onCancel={() => setConfirm(false)} />
+    </Drawer>
+  );
 }

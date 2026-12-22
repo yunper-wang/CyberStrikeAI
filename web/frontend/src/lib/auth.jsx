@@ -1,120 +1,127 @@
-/**
- * 会话与权限：Bearer 令牌保存在 localStorage（与历史版本同一存储键），
- * 启动时调用 /api/auth/validate 刷新角色与权限，401 时整体退出。
- */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, readStoredAuth, setAuthToken, writeStoredAuth } from './http';
-import { translate } from './messages.js';
+import {
+  api, readStoredAuth, setAuthToken, UNAUTHORIZED_EVENT, writeStoredAuth
+} from './http.js';
+
+/**
+ * 会话结构（本地存储键 cyberstrike-auth）：
+ * { token, expiresAt(ISO), appVersion, user, roles[], permissions[], scope }
+ * 后端字段 expires_at / app_version 在此归一，页面只见驼峰。
+ */
+function normalizeSession(payload, fallbackToken) {
+  if (!payload || typeof payload !== 'object') return null;
+  const token = payload.token || fallbackToken;
+  if (!token) return null;
+  return {
+    token,
+    expiresAt: payload.expiresAt || payload.expires_at || null,
+    appVersion: payload.appVersion || payload.app_version || null,
+    user: payload.user || null,
+    roles: Array.isArray(payload.roles) ? payload.roles : [],
+    permissions: Array.isArray(payload.permissions) ? payload.permissions : [],
+    scope: payload.scope ?? null
+  };
+}
 
 const AuthContext = createContext(null);
 
-function normalizeSession(raw, token) {
-    if (!raw) return null;
-    return {
-        token: token || raw.token,
-        expiresAt: raw.expires_at || raw.expiresAt || '',
-        appVersion: typeof raw.app_version === 'string' ? raw.app_version.trim() : '',
-        user: raw.user || null,
-        roles: Array.isArray(raw.roles) ? raw.roles : [],
-        permissions: Array.isArray(raw.permissions) ? raw.permissions : [],
-        scope: raw.scope || ''
-    };
-}
-
 export function AuthProvider({ children }) {
-    const stored = useRef(readStoredAuth()).current;
-    const [session, setSession] = useState(stored);
-    const [checking, setChecking] = useState(Boolean(stored));
+  const [session, setSession] = useState(() => readStoredAuth());
+  const [checking, setChecking] = useState(() => Boolean(readStoredAuth()));
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
 
-    useEffect(() => {
-        setAuthToken(stored?.token || null);
-        if (!stored?.token) { setChecking(false); return; }
-        let cancelled = false;
-        api.get('/auth/validate')
-            .then(payload => {
-                if (cancelled) return;
-                const next = normalizeSession(payload, stored.token);
-                setSession(next);
-                writeStoredAuth(next);
-            })
-            .catch(() => {
-                if (cancelled) return;
-                setSession(null);
-                writeStoredAuth(null);
-                setAuthToken(null);
-            })
-            .finally(() => { if (!cancelled) setChecking(false); });
-        return () => { cancelled = true; };
-    }, []);
+  const applySession = useCallback(next => {
+    setSession(next);
+    setAuthToken(next?.token || null);
+    writeStoredAuth(next);
+  }, []);
 
-    const clear = useCallback(() => {
-        setSession(null);
-        setAuthToken(null);
-        writeStoredAuth(null);
-    }, []);
+  const clearSession = useCallback(() => applySession(null), [applySession]);
 
-    useEffect(() => {
-        const onUnauthorized = () => clear();
-        window.addEventListener('csai:unauthorized', onUnauthorized);
-        return () => window.removeEventListener('csai:unauthorized', onUnauthorized);
-    }, [clear]);
+  // 启动时若有本地会话，立即校验并刷新 roles/permissions；失败清会话。
+  useEffect(() => {
+    const stored = readStoredAuth();
+    if (!stored) { setChecking(false); return; }
+    setAuthToken(stored.token);
+    let cancelled = false;
+    api.get('/auth/validate')
+      .then(payload => {
+        if (cancelled) return;
+        const next = normalizeSession(payload, stored.token);
+        if (next) applySession(next); else clearSession();
+      })
+      .catch(() => { if (!cancelled) clearSession(); })
+      .finally(() => { if (!cancelled) setChecking(false); });
+    return () => { cancelled = true; };
+  }, [applySession, clearSession]);
 
-    const login = useCallback(async (username, password) => {
-        const payload = await api.post('/auth/login', { username: String(username || '').trim(), password });
-        const next = normalizeSession(payload, payload?.token);
-        setAuthToken(next?.token || null);
-        writeStoredAuth(next);
-        setSession(next);
-        return next;
-    }, []);
+  // 任意请求 401 → 全局清会话，App 回登录页（无静默刷新）。
+  useEffect(() => {
+    const onUnauthorized = () => clearSession();
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, [clearSession]);
 
-    const logout = useCallback(async () => {
-        try {
-            await api.post('/auth/logout', {});
-        } catch (error) {
-            /* 令牌已失效也继续清理本地会话 */
-        }
-        clear();
-    }, [clear]);
+  const login = useCallback(async (username, password) => {
+    const payload = await api.post('/auth/login', { username: String(username || '').trim(), password });
+    const next = normalizeSession(payload);
+    if (!next) throw new Error('登录响应缺少令牌，请联系管理员');
+    applySession(next);
+    return next;
+  }, [applySession]);
 
-    const permissions = useMemo(() => new Set(session?.permissions || []), [session]);
-    const hasPermission = useCallback(permission => {
-        if (!permission) return true;
-        return String(permission).split(/\s+/).some(item => permissions.has(item));
-    }, [permissions]);
-    const hasAnyPermission = useCallback(list => {
-        const items = Array.isArray(list) ? list : String(list || '').split(/\s+/).filter(Boolean);
-        if (!items.length) return true;
-        return items.some(item => permissions.has(item));
-    }, [permissions]);
-    const refresh = useCallback(async () => {
-        if (!session?.token) return null;
-        const payload = await api.get('/auth/validate');
-        const next = normalizeSession(payload, session.token);
-        setSession(next);
-        writeStoredAuth(next);
-        return next;
-    }, [session?.token]);
+  const logout = useCallback(async () => {
+    try { await api.post('/auth/logout', {}); } catch { /* 失败也清本地会话 */ }
+    clearSession();
+  }, [clearSession]);
 
-    const value = useMemo(() => ({
-        session,
-        user: session?.user || null,
-        roles: session?.roles || [],
-        permissions,
-        hasPermission,
-        hasAnyPermission,
-        checking,
-        authenticated: Boolean(session?.token),
-        login,
-        logout,
-        refresh
-    }), [session, permissions, hasPermission, hasAnyPermission, checking, login, logout, refresh]);
+  const refresh = useCallback(async () => {
+    const current = sessionRef.current;
+    if (!current) return null;
+    const payload = await api.get('/auth/validate');
+    const next = normalizeSession(payload, current.token);
+    if (next) applySession(next);
+    return next;
+  }, [applySession]);
 
-    return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  /** 改密：字段为驼峰 oldPassword/newPassword（契约特例），前端校验 ≥8 位。 */
+  const changePassword = useCallback(async (oldPassword, newPassword) => {
+    await api.post('/auth/change-password', { oldPassword, newPassword });
+  }, []);
+
+  const value = useMemo(() => {
+    const permissions = new Set(session?.permissions || []);
+    // hasPermission('a b')：空格分隔、任一命中即真；空参为真（与旧契约一致）。
+    const hasPermission = (...keys) => {
+      const list = keys.flatMap(k => String(k || '').split(/\s+/)).filter(Boolean);
+      if (!list.length) return true;
+      return list.some(k => permissions.has(k));
+    };
+    const hasAnyPermission = list => hasPermission(...(Array.isArray(list) ? list : [list]));
+    return {
+      session,
+      user: session?.user || null,
+      roles: session?.roles || [],
+      permissions,
+      scope: session?.scope ?? null,
+      appVersion: session?.appVersion || null,
+      checking,
+      authenticated: Boolean(session?.token),
+      hasPermission,
+      hasAnyPermission,
+      login,
+      logout,
+      refresh,
+      changePassword
+    };
+  }, [session, checking, login, logout, refresh, changePassword]);
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth() {
-    const context = useContext(AuthContext);
-    if (!context) throw new Error(translate('auth.providerRequired', null, 'useAuth 必须在 AuthProvider 内使用'));
-    return context;
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth 必须在 AuthProvider 内使用');
+  return ctx;
 }

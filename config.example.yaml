@@ -518,6 +518,19 @@ knowledge:
     # Rust 索引器：逻辑分区标签列表，会写入向量表 sub_indexes，检索可用 sub_index_filter 过滤；无需求可 []
     sub_indexes: []
 # ============================================
+# 跨会话长期记忆（默认关闭）
+# ============================================
+# 开启后，Run 结束时会异步从本轮 user/assistant 消息抽取稳定记忆；
+# 下次对话会按 user/team/project scope 召回并注入 system prompt。
+# 抽取使用当前对话所选的模型通道，不额外引入外部服务。
+memory:
+  enabled: false
+  team_id: default # 单机部署的团队 scope；多租户可映射到实际 team_id
+  max_atoms_per_run: 6 # 每轮最多写入的记忆条数
+  recall_top_k: 5 # 每轮最多注入的记忆条数
+  recall_max_chars: 1200 # 注入记忆块的总字符预算
+  extraction_timeout_seconds: 60 # 异步抽取模型调用超时
+# ============================================
 # 机器人配置（企业微信、钉钉、飞书）
 # ============================================
 # 用于在手机端通过企业微信/钉钉/飞书与 CyberStrikeAI 对话，无需部署在服务器上也可使用

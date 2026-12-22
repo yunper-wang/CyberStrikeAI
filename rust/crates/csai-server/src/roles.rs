@@ -80,6 +80,25 @@ fn sanitize_file_name(name: &str) -> String {
     }
 }
 
+/// Normalize a role name coming from a client request.
+///
+/// Legacy frontends persisted the selected role with JSON encoding, so a
+/// stored value could be sent verbatim as `"Web应用扫描"` (including the
+/// surrounding quotes). The role registry keys are the bare names, so such
+/// requests failed with `role not found: "Web应用扫描"` even though the role
+/// exists. Decode a JSON-quoted string (or strip one pair of surrounding
+/// double quotes) and trim whitespace so legacy clients keep working.
+pub(crate) fn normalize_role_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(trimmed) {
+            return decoded.trim().to_owned();
+        }
+        return trimmed[1..trimmed.len() - 1].trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
 fn role_name(role: &Value, fallback: &str) -> String {
     role.get("name")
         .and_then(Value::as_str)
@@ -133,7 +152,10 @@ pub(crate) fn load_roles_at(
                     .entry("name".to_string())
                     .or_insert_with(|| json!(name));
             }
-            roles.insert(name, role);
+            roles.insert(name.clone(), role.clone());
+            // Keep the config mapping key reachable as an alias when it
+            // differs from the role's own `name` field.
+            roles.entry(key.trim().to_owned()).or_insert(role);
         }
     }
     for path in role_files(&roles_directory_at(config_directory, document)) {
@@ -153,9 +175,46 @@ pub(crate) fn load_roles_at(
                 .entry("name".to_string())
                 .or_insert_with(|| json!(name));
         }
-        roles.entry(name).or_insert(role);
+        roles.entry(name).or_insert_with(|| role.clone());
+        // Keep the file stem reachable as an alias when it differs from
+        // the role's own `name` field.
+        roles.entry(fallback.trim().to_owned()).or_insert(role);
     }
     roles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_role_name_decodes_legacy_json_quoted_value() {
+        assert_eq!(normalize_role_name("\"Web应用扫描\""), "Web应用扫描");
+        assert_eq!(normalize_role_name("  Web应用扫描  "), "Web应用扫描");
+        assert_eq!(normalize_role_name("\"默认\""), "默认");
+        assert_eq!(normalize_role_name(""), "");
+    }
+
+    #[test]
+    fn load_roles_at_finds_chinese_role_file_for_multi_agent_request() {
+        let root = std::env::temp_dir().join(format!(
+            "csai-roles-test-{}",
+            std::process::id()
+        ));
+        let roles_dir = root.join("roles");
+        std::fs::create_dir_all(&roles_dir).expect("create roles dir");
+        std::fs::write(
+            roles_dir.join("Web应用扫描.yaml"),
+            "name: Web应用扫描\ndescription: Web应用漏洞扫描专家\nuser_prompt: scan\nenabled: true\n",
+        )
+        .expect("write role file");
+        let document = serde_yaml::Value::Mapping(Default::default());
+        let roles = load_roles_at(&root, &document);
+        // Bare name (current clients) and legacy JSON-quoted name both hit.
+        assert!(roles.contains_key("Web应用扫描"));
+        assert!(roles.contains_key(&normalize_role_name("\"Web应用扫描\"")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 pub(crate) fn load_roles(

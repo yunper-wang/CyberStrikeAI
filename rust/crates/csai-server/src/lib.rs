@@ -24,6 +24,7 @@ pub mod external_mcp_manager;
 pub mod fofa;
 pub mod hitl;
 pub mod knowledge;
+pub mod long_term_memory;
 pub mod markdown_agents;
 pub mod metrics;
 pub mod modelmeta;

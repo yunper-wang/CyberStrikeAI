@@ -1,1098 +1,871 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    Banner, Button, Checkbox, Input, InputNumber, Radio, RadioGroup, Select, Space, Spin, Tabs, TabPane, Tag, TextArea, Typography
-} from '@douyinfe/semi-ui';
-import { IconBolt, IconCheckCircleStroked, IconExternalOpen, IconPlay, IconRefresh, IconStop } from '@douyinfe/semi-icons';
-import { useT } from '../../lib/i18n';
-import { CopyButton, Drawer, ErrorBanner, JsonViewer, KeyValueList, toastError, toastSuccess } from '../../components/ui';
+  Alert, Button, Checkbox, Drawer, Empty, ErrorState, Field, Input, JsonView,
+  Select, SkeletonRows, Tabs, Tag, Textarea, Toolbar, useToast
+} from '../../components/ui.jsx';
+import { formatTime } from '../../lib/format.js';
 import {
-    driverLabel, pluginApi, pluginErrorText, starterManifestTemplate, stateColor, stateLabel, streamPluginLogs
-} from './api';
+  driverLabel, pluginApi, pluginErrorText, pluginStateMeta, starterManifest,
+  streamPluginLogs
+} from './api.js';
 
-const { Text, Paragraph } = Typography;
+/**
+ * 能力平台抽屉组：安装计划确认 / Git 导入 / 新增市场条目 / 运行驱动探测 / 实例详情。
+ * 全部按盘点契约新写；错误统一经 pluginErrorText 中文映射（未知码保留原码）。
+ */
 
-export function PlanApprovalDrawer({
-    planResponse, reviewEntry, reviewError, onRetry, channels, visible, canUseAgent, onCancel, onConfirmed, onAskAgentDriverFix
-}) {
-    const t = useT();
-    const [autoBindLLM, setAutoBindLLM] = useState(true);
-    const [submitting, setSubmitting] = useState(false);
-    const [liveProbe, setLiveProbe] = useState(null);
-    const [reprobing, setReprobing] = useState(false);
+/* ================= 安装计划确认 ================= */
+export function PlanDrawer({ planState, channels, onClose, onConfirmed }) {
+  const toast = useToast();
+  const [autoBindLLM, setAutoBindLLM] = useState(true);
+  const [installing, setInstalling] = useState(false);
+  const response = planState?.response;
+  const plan = response?.plan;
+  const manifest = response?.manifest;
+  const probe = response?.driver_probe;
+  const driverUnavailable = Boolean(probe && !probe.available);
+  const llmDeclared = Boolean(manifest?.llm?.bindings?.length);
+  const canConfirm = Boolean(
+    plan?.id && response?.plan_digest && response?.can_confirm && !driverUnavailable);
+  const defaultChannel = (channels || []).find(ch => ch.is_default) || (channels || [])[0] || null;
+  const llmCompatible = !llmDeclared || !defaultChannel
+    || manifest.llm.bindings.some(b => b.protocol === defaultChannel.protocol);
 
-    useEffect(() => {
-        if (visible) {
-            setAutoBindLLM(true);
-            setLiveProbe(planResponse?.driver_probe || null);
-        }
-    }, [visible, planResponse?.plan?.id, planResponse?.driver_probe]);
+  const confirm = async () => {
+    setInstalling(true);
+    try {
+      const op = await pluginApi.install({
+        planId: plan.id,
+        planDigest: response.plan_digest,
+        autoBindLLM: llmDeclared ? autoBindLLM : undefined
+      });
+      toast.success('安装任务已提交');
+      onConfirmed(op);
+    } catch (err) {
+      toast.error(pluginErrorText(err, '提交安装失败'));
+    } finally {
+      setInstalling(false);
+    }
+  };
 
-    const plan = planResponse?.plan;
-    const manifest = planResponse?.manifest;
-    const artifact = plan?.artifact;
-    const effectiveProbe = liveProbe || planResponse?.driver_probe || null;
-    const driverUnavailable = Boolean(effectiveProbe && !effectiveProbe.available);
-    const canConfirm = Boolean(plan?.id && planResponse?.plan_digest && planResponse.can_confirm && !driverUnavailable);
-    const llmDeclared = Boolean(manifest?.llm?.bindings?.length);
-    const defaultChannel = useMemo(
-        () => (channels || []).find(ch => ch.is_default) || (channels || [])[0] || null,
-        [channels]
-    );
-    const matchingDefault = useMemo(() => {
-        if (!llmDeclared || !defaultChannel) return false;
-        return manifest.llm.bindings.some(b => b.protocol === defaultChannel.protocol);
-    }, [llmDeclared, defaultChannel, manifest]);
+  return (
+    <Drawer open={Boolean(planState)} wide title="确认安装计划" onClose={onClose}
+      footer={(
+        <>
+          <Button onClick={onClose} disabled={installing}>取消</Button>
+          <Button variant="primary" loading={installing} disabled={!canConfirm}
+            onClick={confirm}>确认安装</Button>
+        </>
+      )}>
+      {planState?.loading ? <SkeletonRows rows={6} />
+        : planState?.error ? (
+          <Alert tone="error">{pluginErrorText(planState.error, '生成安装计划失败')}</Alert>
+        ) : response ? (
+          <div>
+            {driverUnavailable ? (
+              <Alert tone="error">
+                <div>{pluginErrorText(probe.code, probe.guidance || '缺少所需运行驱动')}</div>
+                {probe.install_command ? (
+                  <pre className="code-block" style={{ marginTop: 8 }}>{probe.install_command}</pre>
+                ) : null}
+              </Alert>
+            ) : null}
+            {!response.can_confirm && !driverUnavailable ? (
+              <Alert tone="warning">当前计划不可确认安装（can_confirm=false），请核对下方计划详情或重新生成。</Alert>
+            ) : null}
+            <dl className="kv">
+              <div style={{ display: 'contents' }}>
+                <dt>插件</dt>
+                <dd>{manifest?.metadata?.title || plan?.plugin_id || planState.entry?.title || '—'}</dd>
+              </div>
+              <div style={{ display: 'contents' }}>
+                <dt>计划 ID</dt><dd className="mono">{plan?.id || '—'}</dd>
+              </div>
+              <div style={{ display: 'contents' }}>
+                <dt>运行驱动</dt><dd>{driverLabel(plan?.driver)}</dd>
+              </div>
+              <div style={{ display: 'contents' }}>
+                <dt>隔离档位</dt><dd>{plan?.isolation || 'standard'}</dd>
+              </div>
+              <div style={{ display: 'contents' }}>
+                <dt>驱动探测</dt>
+                <dd>{probe
+                  ? (probe.available
+                    ? <Tag tone="success" dot>可用</Tag>
+                    : <Tag tone="danger" dot>{probe.code || '不可用'}</Tag>)
+                  : '—'}</dd>
+              </div>
+            </dl>
 
-    const handleReprobe = async () => {
-        if (!plan || !artifact?.driver) return;
-        setReprobing(true);
-        try {
-            const res = await pluginApi.probes(plan.isolation || 'standard');
-            const isCompose = (manifest?.distribution || []).some(
-                d => d.type === artifact.driver && d.mode === 'compose'
-            );
-            const key = artifact.driver === 'container' && isCompose ? 'compose' : artifact.driver;
-            const nextProbe = res?.drivers?.[key] || res?.drivers?.[artifact.driver];
-            if (nextProbe) {
-                setLiveProbe(nextProbe);
-                if (nextProbe.available) {
-                    toastSuccess(t('pluginHub.driverNowReady', null, '运行驱动已就绪，可以继续一键安装'));
-                }
-            }
-        } catch (err) {
-            toastError(pluginErrorText(t, err));
-        } finally {
-            setReprobing(false);
-        }
-    };
+            {llmDeclared ? (
+              <div style={{ marginTop: 18 }}>
+                <Checkbox checked={autoBindLLM} onChange={setAutoBindLLM}
+                  label="自动绑定 CSAI 模型通道（复用平台模型设置）" />
+                {!llmCompatible ? (
+                  <Alert tone="warning">
+                    默认模型通道协议与插件声明不兼容，自动绑定可能失败；可先取消勾选，安装后在详情中手动绑定。
+                  </Alert>
+                ) : null}
+              </div>
+            ) : null}
 
-    const handleConfirm = async () => {
-        if (!canConfirm || submitting) return;
-        setSubmitting(true);
-        try {
-            const op = await pluginApi.install({
-                planId: plan.id,
-                planDigest: planResponse.plan_digest,
-                autoBindLLM: llmDeclared ? autoBindLLM : undefined
-            });
-            toastSuccess(t('pluginHub.installQueued', null, '安装任务已提交，正在后台准备并启动'));
-            onConfirmed?.(op);
-        } catch (err) {
-            toastError(pluginErrorText(t, err, t('pluginHub.installFailed', null, '提交安装失败')));
-        } finally {
-            setSubmitting(false);
-        }
-    };
-
-    return (
-        <Drawer
-            title={t('pluginHub.planApprovalTitle', null, '确认插件安装计划')}
-            visible={visible}
-            onCancel={onCancel}
-            width={680}
-            footer={
-                <Space>
-                    <Button onClick={onCancel}>{t('common.cancel', null, '取消')}</Button>
-                    <Button
-                        theme="solid"
-                        type="primary"
-                        loading={submitting}
-                        disabled={!canConfirm}
-                        onClick={handleConfirm}
-                    >
-                        {driverUnavailable
-                            ? t('pluginHub.driverMissingBtn', null, '缺少运行驱动，请先安装依赖')
-                            : t('pluginHub.confirmInstall', null, '确认并一键安装')}
-                    </Button>
-                </Space>
-            }
-        >
-            {reviewEntry && (
-                <div className="cs-ph-drawer-stack">
-                    <KeyValueList columns={2} items={[
-                        { label: t('pluginHub.pluginTitle', null, '插件应用'), value: reviewEntry.title || reviewEntry.id },
-                        { label: t('pluginHub.repository', null, '原作者仓库'), value: <span className="cs-ph-mono">{reviewEntry.repository}</span> }
-                    ]} />
-                    {reviewError ? (
-                        <ErrorBanner error={reviewError} onRetry={onRetry} />
-                    ) : (
-                        <div role="status">
-                            <Space><Spin size="small" />{t('pluginHub.preparingReview', null, '正在生成安装计划…')}</Space>
-                        </div>
-                    )}
-                </div>
-            )}
-            {plan && manifest && (
-                <div className="cs-ph-drawer-stack">
-                    {driverUnavailable && (
-                        <Banner
-                            type="danger"
-                            bordered
-                            closeIcon={null}
-                            title={t('pluginHub.driverMissingTitle', { driver: driverLabel(t, artifact?.driver) }, `当前宿主机缺少所需驱动：${driverLabel(t, artifact?.driver)}`)}
-                            description={
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
-                                    <Text size="small">
-                                        {pluginErrorText(t, effectiveProbe.code, effectiveProbe.guidance)}
-                                    </Text>
-                                    {effectiveProbe.install_command && (
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                            <code className="cs-ph-mono" style={{ fontSize: 12, padding: '4px 8px', borderRadius: 4, background: 'var(--semi-color-fill-1)', wordBreak: 'break-all' }}>
-                                                {effectiveProbe.install_command}
-                                            </code>
-                                            <CopyButton text={effectiveProbe.install_command} label={t('common.copy', null, '复制')} />
-                                        </div>
-                                    )}
-                                    <Space wrap>
-                                        {canUseAgent && onAskAgentDriverFix && (
-                                            <Button
-                                                size="small"
-                                                theme="solid"
-                                                type="primary"
-                                                icon={<IconBolt />}
-                                                onClick={() => onAskAgentDriverFix({
-                                                    driver: artifact?.driver,
-                                                    probe: effectiveProbe,
-                                                    hostOS: planResponse.host_os,
-                                                    hostArch: planResponse.host_arch,
-                                                    pluginTitle: manifest.metadata?.title || manifest.metadata?.id
-                                                })}
-                                            >
-                                                {t('pluginHub.askAgentInstallDriver', null, '交给 CSAI Agent 自动安装配置')}
-                                            </Button>
-                                        )}
-                                        {effectiveProbe.download_url && (
-                                            <Button
-                                                size="small"
-                                                icon={<IconExternalOpen />}
-                                                onClick={() => window.open(effectiveProbe.download_url, '_blank', 'noopener,noreferrer')}
-                                            >
-                                                {t('pluginHub.officialDownload', null, '官方下载')}
-                                            </Button>
-                                        )}
-                                        <Button size="small" icon={<IconRefresh />} loading={reprobing} onClick={handleReprobe}>
-                                            {t('pluginHub.recheckDriver', null, '重新检测')}
-                                        </Button>
-                                    </Space>
-                                </div>
-                            }
-                        />
-                    )}
-                    {!planResponse.can_confirm && (
-                        <Banner
-                            type="warning"
-                            bordered
-                            closeIcon={null}
-                            description={t('pluginHub.hostApprovalRequiredBanner', null, '当前宿主开启了 host_config_only 策略，需要先将下方 Manifest 与制品摘要写入 config.yaml 的 plugins.approved_artifacts 后方可安装。')}
-                        />
-                    )}
-                    <KeyValueList columns={2} items={[
-                        { label: t('pluginHub.pluginTitle', null, '插件名称'), value: `${manifest.metadata?.title || manifest.metadata?.id} (${manifest.metadata?.version || '—'})` },
-                        { label: t('pluginHub.repository', null, '原作者仓库'), value: <span className="cs-ph-mono">{manifest.metadata?.repository}</span> },
-                        { label: t('pluginHub.driver', null, '运行驱动'), value: driverLabel(t, artifact?.driver) },
-                        { label: t('pluginHub.isolation', null, '隔离档位'), value: plan.isolation },
-                        { label: t('pluginHub.platform', null, '目标平台'), value: `${plan.platform?.os}/${plan.platform?.arch}` },
-                        { label: t('pluginHub.approvalPolicy', null, '审批策略'), value: planResponse.approval_policy || 'admin_confirm' },
-                        { label: 'Manifest SHA-256', value: <span className="cs-ph-mono">{plan.manifestSha256}</span> },
-                        { label: t('pluginHub.artifactDigest', null, '锁定制品摘要'), value: <span className="cs-ph-mono">{planResponse.artifact_digest}</span> }
-                    ]} />
-
-                    {artifact?.driver === 'git' && (
-                        <KeyValueList columns={1} items={[
-                            { label: t('pluginHub.lockedCommit', null, '锁定 Git Commit'), value: <span className="cs-ph-mono">{artifact.commit} ({artifact.requestedRef})</span> }
-                        ]} />
-                    )}
-                    {artifact?.driver === 'release' && (
-                        <KeyValueList columns={1} items={[
-                            { label: t('pluginHub.lockedReleaseAsset', null, '锁定 Release 制品'), value: <span className="cs-ph-mono">{artifact.assetURL}</span> },
-                            { label: 'SHA-256', value: <span className="cs-ph-mono">{artifact.sha256} ({artifact.verification})</span> }
-                        ]} />
-                    )}
-                    {artifact?.driver === 'container' && Array.isArray(artifact.services) && (
-                        <div>
-                            <Text strong>{t('pluginHub.lockedImages', null, '锁定容器镜像 Digest')}</Text>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
-                                {artifact.services.map(svc => (
-                                    <div key={svc.name} className="cs-ph-probe-card">
-                                        <Space>
-                                            <Tag color="blue" size="small">{svc.name}</Tag>
-                                            <Text size="small" className="cs-ph-mono">{svc.requestedImage}</Text>
-                                        </Space>
-                                        <Text type="tertiary" size="small" className="cs-ph-mono">
-                                            {svc.repository}@{svc.manifestDigest}
-                                        </Text>
-                                    </div>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
-                    <div className="cs-ph-probe-card">
-                        <Text strong>{t('pluginHub.declaredPermissions', null, '声明权限摘要')}</Text>
-                        <Space wrap>
-                            <Tag color={manifest.permissions?.persistentData ? 'amber' : 'grey'}>
-                                {t('pluginHub.permPersistentData', null, '持久化数据卷')}: {manifest.permissions?.persistentData ? 'Yes' : 'No'}
-                            </Tag>
-                            <Tag color={manifest.permissions?.modelGateway ? 'blue' : 'grey'}>
-                                {t('pluginHub.permModelGateway', null, 'CSAI 模型网关')}: {manifest.permissions?.modelGateway ? 'Yes' : 'No'}
-                            </Tag>
-                            {(manifest.permissions?.egress || []).map(item => (
-                                <Tag key={item} color="purple">{item}</Tag>
-                            ))}
-                        </Space>
-                    </div>
-
-                    {llmDeclared && (
-                        <div className="cs-ph-probe-card">
-                            <Checkbox checked={autoBindLLM} onChange={e => setAutoBindLLM(Boolean(e.target.checked))}>
-                                {t('pluginHub.autoBindDefaultLLM', null, '安装时自动复用 CSAI 默认模型通道（开箱即用，不泄露真实上游 API Key）')}
-                            </Checkbox>
-                            {defaultChannel ? (
-                                <Text type="tertiary" size="small">
-                                    {matchingDefault
-                                        ? t('pluginHub.defaultChannelMatch', { name: `${defaultChannel.name} (${defaultChannel.model})` }, `当前默认通道：${defaultChannel.name} (${defaultChannel.model})，协议匹配，启动即自动注入。`)
-                                        : t('pluginHub.defaultChannelMismatch', { name: `${defaultChannel.name} (${defaultChannel.protocol})` }, `当前默认通道 ${defaultChannel.name} (${defaultChannel.protocol}) 与该插件声明协议不同，安装后可在插件设置中指定通道。`)}
-                                </Text>
-                            ) : (
-                                <Text type="tertiary" size="small">
-                                    {t('pluginHub.noDefaultChannelHint', null, '尚未在 CSAI 系统设置中配置模型通道，安装后可随时在插件详情中绑定模型。')}
-                                </Text>
-                            )}
-                        </div>
-                    )}
-
-                    <JsonViewer value={manifest} collapsed title="Manifest" />
-                </div>
-            )}
-        </Drawer>
-    );
+            {manifest ? (
+              <div style={{ marginTop: 18 }}>
+                <h4 style={{ marginBottom: 8 }}>Manifest</h4>
+                <JsonView value={manifest} maxHeight={320} />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+    </Drawer>
+  );
 }
 
-export function AddCatalogDrawer({ visible, onCancel, onSaved }) {
-    const t = useT();
-    const [repository, setRepository] = useState('');
-    const [revision, setRevision] = useState('');
-    const [id, setId] = useState('');
-    const [title, setTitle] = useState('');
-    const [summary, setSummary] = useState('');
-    const [manifestText, setManifestText] = useState('');
-    const [inspecting, setInspecting] = useState(false);
-    const [saving, setSaving] = useState(false);
+/* ================= Git 导入 ================= */
+export function ImportGitDrawer({ open, initialEntry, onClose, onPlanReady, onCatalogSaved }) {
+  const toast = useToast();
+  const [repository, setRepository] = useState('');
+  const [revision, setRevision] = useState('');
+  const [inspecting, setInspecting] = useState(false);
+  const [inspected, setInspected] = useState(null);
+  const [manifestText, setManifestText] = useState('');
+  const [driver, setDriver] = useState('auto');
+  const [isolation, setIsolation] = useState('standard');
+  const [planning, setPlanning] = useState(false);
+  const [savingCatalog, setSavingCatalog] = useState(false);
+  const [touched, setTouched] = useState(false);
+  const repoError = !repository.trim() ? 'GitHub 仓库地址为必填项。'
+    : !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/.test(repository.trim())
+      ? '仅支持公开的 GitHub HTTPS 仓库地址，示例：https://github.com/owner/repo' : '';
+  const manifestError = (() => {
+    if (!manifestText.trim()) return 'Manifest 草案不能为空。';
+    try {
+      const v = JSON.parse(manifestText);
+      return !v || typeof v !== 'object' || Array.isArray(v)
+        ? 'Manifest 草案必须是 JSON 对象。' : '';
+    } catch { return 'Manifest 草案需为合法 JSON 格式。'; }
+  })();
+  /* 探测后改仓库/版本：旧探测结果与据此生成的计划失效 */
+  const editRepo = value => {
+    setRepository(value);
+    if (inspected) { setInspected(null); setManifestText(''); }
+  };
+  const editRevision = value => {
+    setRevision(value);
+    if (inspected) { setInspected(null); setManifestText(''); }
+  };
 
-    useEffect(() => {
-        if (visible) {
-            setRepository('');
-            setRevision('');
-            setId('');
-            setTitle('');
-            setSummary('');
-            setManifestText('');
-        }
-    }, [visible]);
+  useEffect(() => {
+    if (open) {
+      setRepository(initialEntry?.repository || '');
+      setRevision(initialEntry?.revision || '');
+      setInspected(null);
+      setManifestText('');
+      setTouched(false);
+    }
+  }, [open, initialEntry]);
 
-    const inferFromRepo = repoValue => {
-        const cleaned = String(repoValue || '').trim().replace(/\.git$/i, '').replace(/\/+$/, '');
-        const seg = cleaned.split('/').pop() || '';
-        const slug = seg.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
-        return { seg, slug };
-    };
+  const inspect = async () => {
+    setTouched(true);
+    if (repoError) {
+      requestAnimationFrame(() =>
+        document.querySelector('[aria-invalid="true"]')?.focus?.());
+      return;
+    }
+    setInspecting(true);
+    setInspected(null);
+    try {
+      const res = await pluginApi.inspectGit(repository, revision);
+      setInspected(res);
+      if (res?.inspection?.manifest) {
+        setManifestText(JSON.stringify(res.inspection.manifest, null, 2));
+      } else {
+        setManifestText(starterManifest(res?.inspection));
+      }
+      toast.success('仓库只读探测完成');
+    } catch (err) {
+      toast.error(pluginErrorText(err, '探测仓库失败'));
+    } finally {
+      setInspecting(false);
+    }
+  };
 
-    const handleRepoChange = value => {
-        setRepository(value);
-        const { seg, slug } = inferFromRepo(value);
+  const generatePlan = async () => {
+    if (!inspected?.id) return;
+    setTouched(true);
+    if (manifestError) {
+      requestAnimationFrame(() =>
+        document.querySelector('[aria-invalid="true"]')?.focus?.());
+      return;
+    }
+    const parsed = JSON.parse(manifestText);
+    setPlanning(true);
+    try {
+      const planRes = await pluginApi.createPlan({
+        inspection_id: inspected.id, manifest: parsed, driver, isolation
+      });
+      onPlanReady(planRes);
+    } catch (err) {
+      toast.error(pluginErrorText(err, '生成锁定安装计划失败'));
+    } finally {
+      setPlanning(false);
+    }
+  };
+
+  const saveToCatalog = async () => {
+    if (!inspected?.inspection) return;
+    setSavingCatalog(true);
+    try {
+      await pluginApi.saveCatalog({
+        repository: inspected.inspection.repository || repository.trim(),
+        revision: revision.trim(),
+        manifest: manifestText.trim()
+      });
+      toast.success('已保存到能力市场');
+      onCatalogSaved();
+    } catch (err) {
+      toast.error(pluginErrorText(err, '保存到能力市场失败'));
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
+
+  const info = inspected?.inspection;
+
+  return (
+    <Drawer open={open} wide title="手工导入 Git 仓库插件" onClose={onClose}
+      footer={(
+        <>
+          <Button onClick={onClose}>取消</Button>
+          <Button loading={savingCatalog} disabled={!info || !manifestText.trim()}
+            onClick={saveToCatalog}>保存到能力市场</Button>
+          <Button variant="primary" loading={planning}
+            disabled={!inspected?.id || !manifestText.trim()}
+            onClick={generatePlan}>生成锁定安装计划</Button>
+        </>
+      )}>
+      <Field label="GitHub 仓库地址" required hint="仅支持公开的 GitHub HTTPS 仓库"
+        error={touched ? repoError || undefined : undefined}>
+        <Input value={repository} placeholder="https://github.com/owner/repo"
+          invalid={Boolean(touched && repoError)} onBlur={() => setTouched(true)}
+          onChange={e => editRepo(e.target.value)} />
+      </Field>
+      <Field label="版本（分支 / Tag / Commit，可选）"
+        hint={inspected ? '修改仓库或版本后需重新探测，旧计划将失效。' : undefined}>
+        <Input value={revision} placeholder="留空使用默认分支"
+          onChange={e => editRevision(e.target.value)} />
+      </Field>
+      <Button icon="search" loading={inspecting} onClick={inspect}>只读探测仓库</Button>
+
+      {info ? (
+        <div style={{ marginTop: 18 }}>
+          <Alert tone="success">
+            探测完成：{info.repository || repository}
+            {info.manifest ? '（仓库自带 Manifest）' : '（无 Manifest，已生成草案模板，请核对后修改）'}
+            {Array.isArray(info.candidates) && info.candidates.length
+              ? `；候选驱动：${info.candidates.join('、')}` : ''}
+          </Alert>
+          <div className="form-grid">
+            <Field label="运行驱动">
+              <Select value={driver} onChange={e => setDriver(e.target.value)}
+                options={[
+                  { value: 'auto', label: '自动择优' },
+                  { value: 'release', label: 'Release 预编译包' },
+                  { value: 'git', label: 'Git 源码构建' },
+                  { value: 'container', label: 'Docker / Compose 容器' }
+                ]} />
+            </Field>
+            <Field label="隔离档位">
+              <Select value={isolation} onChange={e => setIsolation(e.target.value)}
+                options={[
+                  { value: 'standard', label: 'standard（非 root 单机默认）' },
+                  { value: 'strict', label: 'strict（强制容器隔离）' }
+                ]} />
+            </Field>
+          </div>
+          <Field label="Manifest 草案（JSON）" required
+            error={touched ? manifestError || undefined : undefined}>
+            <Textarea code rows={16} value={manifestText}
+              invalid={Boolean(touched && manifestError)}
+              onBlur={() => setTouched(true)}
+              onChange={e => setManifestText(e.target.value)} />
+          </Field>
+        </div>
+      ) : null}
+    </Drawer>
+  );
+}
+
+/* ================= 新增市场条目 ================= */
+export function AddCatalogDrawer({ open, onClose, onSaved }) {
+  const toast = useToast();
+  const [repository, setRepository] = useState('');
+  const [revision, setRevision] = useState('');
+  const [id, setId] = useState('');
+  const [title, setTitle] = useState('');
+  const [summary, setSummary] = useState('');
+  const [manifestText, setManifestText] = useState('');
+  const [inspecting, setInspecting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [touched, setTouched] = useState(false);
+  const [probedRepo, setProbedRepo] = useState('');
+  const [manifestFromProbe, setManifestFromProbe] = useState(false);
+  const repoError = repository.trim()
+    && !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/.test(repository.trim())
+    ? '仅支持公开的 GitHub HTTPS 仓库地址。' : '';
+  const idError = id.trim() && !/^[a-z][a-z0-9-]*$/.test(id.trim())
+    ? '插件 ID 须以小写字母开头，仅含小写字母、数字和连字符。' : '';
+  const formError = !repository.trim() && !manifestText.trim()
+    ? '请填写 GitHub 仓库地址或提供 Manifest。' : '';
+
+  useEffect(() => {
+    if (open) {
+      setRepository(''); setRevision(''); setId(''); setTitle('');
+      setSummary(''); setManifestText(''); setTouched(false);
+      setProbedRepo(''); setManifestFromProbe(false);
+    }
+  }, [open]);
+
+  const inferFromRepo = value => {
+    const seg = String(value || '').replace(/\/+$/, '').split('/').pop() || '';
+    const slug = seg.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+    return { seg, slug };
+  };
+
+  const onRepoChange = value => {
+    setRepository(value);
+    /* 探测后改仓库：探测带出的 Manifest 失效，避免把 A 仓库的 Manifest 存到 B */
+    if (probedRepo && value.trim() !== probedRepo && manifestFromProbe) {
+      setManifestText('');
+      setManifestFromProbe(false);
+      toast.info('仓库已变更，探测带出的 Manifest 已失效，请重新探测或手动填写。');
+    }
+    const { seg, slug } = inferFromRepo(value);
+    if (!id && slug && /^[a-z]/.test(slug)) setId(slug);
+    if (!title && seg) setTitle(seg);
+  };
+
+  const probe = async () => {
+    setTouched(true);
+    if (!repository.trim() || repoError) {
+      requestAnimationFrame(() =>
+        document.querySelector('[aria-invalid="true"]')?.focus?.());
+      return;
+    }
+    setInspecting(true);
+    try {
+      const res = await pluginApi.inspectGit(repository, revision);
+      const info = res?.inspection;
+      setProbedRepo((info?.repository || repository).trim());
+      if (info?.repository) setRepository(info.repository);
+      if (info?.manifest) {
+        const m = info.manifest;
+        if (m.metadata?.id) setId(m.metadata.id);
+        if (m.metadata?.title) setTitle(m.metadata.title);
+        if (m.metadata?.summary) setSummary(m.metadata.summary);
+        setManifestText(JSON.stringify(m, null, 2));
+        setManifestFromProbe(true);
+        toast.success('已探测到仓库自带 Manifest，保存后支持一键安装');
+      } else {
+        const { seg, slug } = inferFromRepo(info?.repository || repository);
         if (!id && slug && /^[a-z]/.test(slug)) setId(slug);
         if (!title && seg) setTitle(seg);
-    };
+        toast.success('仓库只读探测完成，已自动填充基础信息');
+      }
+    } catch (err) {
+      toast.error(pluginErrorText(err, '探测仓库失败'));
+    } finally {
+      setInspecting(false);
+    }
+  };
 
-    const handleProbe = async () => {
-        if (!repository.trim()) return;
-        setInspecting(true);
-        try {
-            const res = await pluginApi.inspectGit(repository, revision);
-            const info = res?.inspection;
-            if (info?.repository) setRepository(info.repository);
-            if (info?.manifest) {
-                const m = info.manifest;
-                if (m.metadata?.id) setId(m.metadata.id);
-                if (m.metadata?.title) setTitle(m.metadata.title);
-                if (m.metadata?.summary) setSummary(m.metadata.summary);
-                setManifestText(JSON.stringify(m, null, 2));
-                toastSuccess(t('pluginHub.catalogProbeWithManifest', null, '已探测到仓库自带 Manifest，保存后支持一键安装'));
-            } else {
-                const { seg, slug } = inferFromRepo(info?.repository || repository);
-                if (!id && slug && /^[a-z]/.test(slug)) setId(slug);
-                if (!title && seg) setTitle(seg);
-                toastSuccess(t('pluginHub.catalogProbeSuccess', null, '仓库只读探测完成，已自动填充基础信息'));
-            }
-        } catch (err) {
-            toastError(pluginErrorText(t, err, t('pluginHub.inspectFailed', null, '探测仓库失败')));
-        } finally {
-            setInspecting(false);
-        }
-    };
+  const save = async () => {
+    setTouched(true);
+    if (formError || repoError || idError) {
+      requestAnimationFrame(() =>
+        document.querySelector('[aria-invalid="true"]')?.focus?.());
+      return;
+    }
+    setSaving(true);
+    try {
+      await pluginApi.saveCatalog({
+        id: id.trim(),
+        title: title.trim(),
+        repository: repository.trim(),
+        revision: revision.trim(),
+        summary: summary.trim(),
+        manifest: manifestText.trim()
+      });
+      toast.success('已保存到能力市场');
+      onSaved();
+    } catch (err) {
+      toast.error(pluginErrorText(err, '保存到能力市场失败'));
+    } finally {
+      setSaving(false);
+    }
+  };
 
-    const handleSave = async () => {
-        if (!repository.trim() && !manifestText.trim()) {
-            toastError(t('pluginHub.catalogRepoRequired', null, '请填写 GitHub 仓库地址或提供 Manifest'));
-            return;
-        }
-        setSaving(true);
-        try {
-            const res = await pluginApi.saveCatalog({
-                id: id.trim(),
-                title: title.trim(),
-                repository: repository.trim(),
-                revision: revision.trim(),
-                summary: summary.trim(),
-                manifest: manifestText.trim()
-            });
-            toastSuccess(t('pluginHub.catalogSaved', null, '已保存到能力市场'));
-            onSaved?.(res?.item);
-        } catch (err) {
-            toastError(pluginErrorText(t, err, t('pluginHub.catalogSaveFailed', null, '保存到能力市场失败')));
-        } finally {
-            setSaving(false);
-        }
-    };
+  return (
+    <Drawer open={open} wide title="新增能力市场插件" onClose={onClose}
+      footer={(
+        <>
+          <Button onClick={onClose} disabled={saving}>取消</Button>
+          <Button variant="primary" loading={saving} onClick={save}>保存到能力市场</Button>
+        </>
+      )}>
+      <p className="muted small" style={{ marginBottom: 14 }}>
+        将公开 GitHub 仓库收录到本机能力市场。留空 Manifest 将以「支持探测导入」模式展示；
+        提供合法 YAML/JSON Manifest 后将直接支持「一键下载安装」。
+      </p>
+      <Field label="GitHub 仓库地址"
+        error={touched ? repoError || formError || undefined : undefined}>
+        <span style={{ display: 'flex', gap: 8 }}>
+          <Input value={repository} placeholder="https://github.com/owner/repo"
+            invalid={Boolean(touched && (repoError || formError))}
+            onBlur={() => setTouched(true)}
+            onChange={e => onRepoChange(e.target.value)} />
+          <Button icon="search" loading={inspecting} onClick={probe}>探测</Button>
+        </span>
+      </Field>
+      <div className="form-grid">
+        <Field label="插件 ID" hint="小写字母开头，仅限小写字母、数字和连字符"
+          error={touched ? idError || undefined : undefined}>
+          <Input value={id} invalid={Boolean(touched && idError)}
+            onBlur={() => setTouched(true)}
+            onChange={e => setId(e.target.value)} />
+        </Field>
+        <Field label="标题">
+          <Input value={title} onChange={e => setTitle(e.target.value)} />
+        </Field>
+        <Field label="版本（分支 / Tag / Commit）">
+          <Input value={revision} onChange={e => setRevision(e.target.value)} />
+        </Field>
+      </div>
+      <Field label="简介">
+        <Textarea rows={3} value={summary} onChange={e => setSummary(e.target.value)} />
+      </Field>
+      <Field label="Manifest（YAML/JSON，可选）">
+        <Textarea code rows={10} value={manifestText}
+          onChange={e => { setManifestFromProbe(false); setManifestText(e.target.value); }} />
+      </Field>
+    </Drawer>
+  );
+}
 
-    return (
-        <Drawer
-            title={t('pluginHub.addCatalogTitle', null, '新增能力市场插件')}
-            visible={visible}
-            onCancel={onCancel}
-            width={680}
-            footer={
-                <Space>
-                    <Button onClick={onCancel}>{t('common.cancel', null, '取消')}</Button>
-                    <Button theme="solid" type="primary" loading={saving} onClick={handleSave}>
-                        {t('pluginHub.saveToMarket', null, '保存到能力市场')}
-                    </Button>
-                </Space>
-            }
-        >
-            <div className="cs-ph-drawer-stack">
-                <Paragraph type="tertiary" style={{ margin: 0 }}>
-                    {t('pluginHub.addCatalogDesc', null, '将公开 GitHub 仓库收录到本机能力市场。留空 Manifest 将以「支持探测导入」模式展示；提供合法 YAML/JSON Manifest 后将直接支持「一键下载安装」。')}
-                </Paragraph>
-                <Space style={{ width: '100%' }} align="end" wrap>
-                    <div style={{ flex: 2, minWidth: 260 }}>
-                        <Text strong size="small">{t('pluginHub.repositoryURL', null, 'GitHub 仓库地址')}</Text>
-                        <Input
-                            value={repository}
-                            onChange={handleRepoChange}
-                            placeholder="https://github.com/owner/repo"
-                            style={{ marginTop: 4 }}
-                        />
-                    </div>
-                    <div style={{ flex: 1, minWidth: 130 }}>
-                        <Text strong size="small">{t('pluginHub.revisionOptional', null, '分支 / Tag（可选）')}</Text>
-                        <Input
-                            value={revision}
-                            onChange={setRevision}
-                            placeholder="main / v1.0.0"
-                            style={{ marginTop: 4 }}
-                        />
-                    </div>
-                    <Button loading={inspecting} onClick={handleProbe} disabled={!repository.trim()}>
-                        {t('pluginHub.probeAndFill', null, '探测并自动填充')}
-                    </Button>
-                </Space>
+/* ================= 运行驱动探测 ================= */
+export function ProbesDrawer({ open, onClose }) {
+  const toast = useToast();
+  const [isolation, setIsolation] = useState('standard');
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
 
-                <Space style={{ width: '100%' }} wrap>
-                    <div style={{ flex: 1, minWidth: 220 }}>
-                        <Text strong size="small">{t('pluginHub.pluginId', null, '插件标识 ID')}</Text>
-                        <Input
-                            value={id}
-                            onChange={setId}
-                            placeholder="my-security-tool"
-                            style={{ marginTop: 4 }}
-                        />
-                    </div>
-                    <div style={{ flex: 1, minWidth: 220 }}>
-                        <Text strong size="small">{t('pluginHub.pluginTitle', null, '显示名称')}</Text>
-                        <Input
-                            value={title}
-                            onChange={setTitle}
-                            placeholder="My Security Tool"
-                            style={{ marginTop: 4 }}
-                        />
-                    </div>
-                </Space>
+  const load = useCallback(async target => {
+    setLoading(true);
+    try {
+      const res = await pluginApi.probes(target);
+      setData(res);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-                <div>
-                    <Text strong size="small">{t('pluginHub.catalogSummaryLabel', null, '功能简介')}</Text>
-                    <Input
-                        value={summary}
-                        onChange={setSummary}
-                        placeholder={t('pluginHub.catalogSummaryPlaceholder', null, '简述该开源安全工具的用途、架构或特性')}
-                        style={{ marginTop: 4 }}
-                    />
+  useEffect(() => { if (open) load(isolation); }, [open, isolation, load]);
+
+  const copyCommand = async command => {
+    try {
+      await navigator.clipboard.writeText(command);
+      toast.success('安装命令已复制');
+    } catch {
+      toast.error('复制失败，请手动复制');
+    }
+  };
+
+  return (
+    <Drawer open={open} wide title="运行驱动探测" onClose={onClose}>
+      <Toolbar>
+        <Select value={isolation} style={{ width: 260 }} aria-label="隔离档位"
+          onChange={e => setIsolation(e.target.value)}
+          options={[
+            { value: 'standard', label: 'standard（非 root 单机默认）' },
+            { value: 'strict', label: 'strict（强制容器隔离）' }
+          ]} />
+        <Toolbar.Spacer />
+        <Button icon="refresh" loading={loading} onClick={() => load(isolation)}>重新探测</Button>
+      </Toolbar>
+      {data?.os || data?.arch ? (
+        <p className="muted small" style={{ marginBottom: 12 }}>
+          宿主机：{data.os || '—'}/{data.arch || '—'}
+        </p>
+      ) : null}
+      {loading && !data ? <SkeletonRows rows={5} />
+        : error ? <ErrorState error={error} onRetry={() => load(isolation)} />
+          : data ? (
+            <div>
+              {Object.entries(data.drivers || {}).map(([name, probe]) => (
+                <div key={name} className="pgb-result">
+                  <Toolbar>
+                    <strong>{driverLabel(name)}</strong>
+                    <span className="mono muted small">{name}</span>
+                    <Toolbar.Spacer />
+                    {probe?.available
+                      ? <Tag tone="success" dot>可用</Tag>
+                      : <Tag tone="danger" dot>{probe?.code || '不可用'}</Tag>}
+                  </Toolbar>
+                  {!probe?.available && probe?.code ? (
+                    <p style={{ color: 'var(--danger)', marginTop: 6 }}>
+                      {pluginErrorText(probe.code, probe.guidance || '驱动不可用')}
+                    </p>
+                  ) : null}
+                  {probe?.guidance ? (
+                    <p className="muted small" style={{ marginTop: 4 }}>{probe.guidance}</p>
+                  ) : null}
+                  {probe?.install_command ? (
+                    <Toolbar>
+                      <pre className="code-block" style={{ flex: 1 }}>{probe.install_command}</pre>
+                      <Button size="sm" icon="copy"
+                        onClick={() => copyCommand(probe.install_command)}>复制</Button>
+                    </Toolbar>
+                  ) : null}
                 </div>
+              ))}
+              {!Object.keys(data.drivers || {}).length ? (
+                <Empty title="无驱动探测结果" description="后端未返回 drivers 字段。" />
+              ) : null}
+            </div>
+          ) : null}
+    </Drawer>
+  );
+}
 
+/* ================= 实例详情（概览/日志/LLM） ================= */
+export function DetailDrawer({ target, channels, canManage, onClose, onChanged }) {
+  const toast = useToast();
+  const installId = target?.id;
+  const [tab, setTab] = useState('overview');
+  const [detail, setDetail] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [logs, setLogs] = useState([]);
+  const [streaming, setStreaming] = useState(false);
+  const [logError, setLogError] = useState(null);
+  const [llmMode, setLlmMode] = useState('follow_default');
+  const [channelId, setChannelId] = useState('');
+  const [concurrency, setConcurrency] = useState(4);
+  const [rpm, setRpm] = useState(60);
+  const [tokenBudget, setTokenBudget] = useState(2000000);
+  const [savingLLM, setSavingLLM] = useState(false);
+  const [llmTouched, setLlmTouched] = useState(false);
+  const [restartBanner, setRestartBanner] = useState(false);
+  const logBoxRef = useRef(null);
+
+  useEffect(() => {
+    if (target) setTab(target.tab || 'overview');
+  }, [target]);
+
+  const loadDetail = useCallback(async () => {
+    if (!installId) return;
+    setLoading(true);
+    try {
+      const data = await pluginApi.getInstall(installId);
+      setDetail(data);
+      const first = Array.isArray(data?.llm_bindings) ? data.llm_bindings[0] : null;
+      if (first) {
+        setLlmMode(first.mode || 'follow_default');
+        setChannelId(first.channel_id || '');
+        setConcurrency(first.concurrency ?? first.limits?.concurrency ?? '');
+        setRpm(first.rpm ?? first.limits?.rpm ?? '');
+        setTokenBudget(first.token_budget ?? first.limits?.token_budget ?? '');
+      } else {
+        setLlmMode('follow_default');
+        setChannelId('');
+      }
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [installId]);
+
+  useEffect(() => { if (installId) loadDetail(); }, [installId, loadDetail]);
+
+  /* 日志：先分页拉历史，再以 next_cursor 续传 SSE */
+  useEffect(() => {
+    if (!installId || tab !== 'logs' || !canManage) return undefined;
+    let active = true;
+    let stop = null;
+    setLogs([]);
+    setLogError(null);
+    (async () => {
+      try {
+        const initial = await pluginApi.readLogs(installId, 0, 200);
+        if (!active) return;
+        setLogs(Array.isArray(initial?.items) ? initial.items : []);
+        setStreaming(true);
+        stop = streamPluginLogs(installId, {
+          after: initial?.next_cursor || 0,
+          onEntry: entry => {
+            if (active) setLogs(prev => [...prev.slice(-499), entry]);
+          },
+          onClose: () => { if (active) setStreaming(false); },
+          onError: err => {
+            if (active) {
+              setStreaming(false);
+              setLogError(err);
+            }
+          }
+        });
+      } catch (err) {
+        if (active) setLogError(err);
+      }
+    })();
+    return () => {
+      active = false;
+      stop?.();
+      setStreaming(false);
+    };
+  }, [installId, tab, canManage]);
+
+  useEffect(() => {
+    const el = logBoxRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [logs]);
+
+  const llmNumError = (value, label) => (
+    value === '' || value === null || value === undefined
+    || !Number.isInteger(Number(value)) || Number(value) < 1
+      ? `${label}须为不小于 1 的整数，不会自动改成默认值。` : '');
+  const concurrencyError = llmMode !== 'disabled' ? llmNumError(concurrency, '并发上限') : '';
+  const rpmError = llmMode !== 'disabled' ? llmNumError(rpm, 'RPM 上限') : '';
+  const budgetError = llmMode !== 'disabled' ? llmNumError(tokenBudget, 'Token 预算') : '';
+  const channelError = llmMode === 'channel' && !channelId ? '请选择模型通道。' : '';
+
+  const saveLLM = async () => {
+    setLlmTouched(true);
+    if (concurrencyError || rpmError || budgetError || channelError) {
+      requestAnimationFrame(() =>
+        document.querySelector('[aria-invalid="true"]')?.focus?.());
+      return;
+    }
+    setSavingLLM(true);
+    try {
+      const res = await pluginApi.patchLLM(installId, {
+        mode: llmMode,
+        channel_id: llmMode === 'channel' ? channelId : '',
+        limits: {
+          concurrency: Number(concurrency),
+          rpm: Number(rpm),
+          token_budget: Number(tokenBudget)
+        }
+      });
+      toast.success('模型通道绑定已更新');
+      setRestartBanner(Boolean(res?.restart_required));
+      loadDetail();
+      onChanged?.();
+    } catch (err) {
+      toast.error(pluginErrorText(err, '保存模型配置失败'));
+    } finally {
+      setSavingLLM(false);
+    }
+  };
+
+  const compatibleChannels = useMemo(() => {
+    const declared = new Set((detail?.llm_declared?.bindings || []).map(b => b.protocol));
+    return (channels || []).filter(ch => declared.size === 0 || declared.has(ch.protocol));
+  }, [detail, channels]);
+
+  const meta = pluginStateMeta(detail?.observed_state);
+
+  return (
+    <Drawer open={Boolean(target)} wide
+      title={detail ? (detail.title || detail.plugin_id || '插件详情') : '插件详情'}
+      onClose={onClose}>
+      {loading && !detail ? <SkeletonRows rows={6} />
+        : error && !detail ? <ErrorState error={error} onRetry={loadDetail} />
+          : detail ? (
+            <div>
+              <Tabs tabs={[
+                { key: 'overview', label: '概览' },
+                { key: 'logs', label: '运行日志' },
+                { key: 'llm', label: '模型配置' }
+              ]} value={tab} onChange={setTab} />
+
+              {tab === 'overview' ? (
                 <div>
-                    <Text strong size="small">{t('pluginHub.catalogManifestOptional', null, '插件 Manifest（可选，支持 YAML 或 JSON）')}</Text>
-                    <TextArea
-                        className="cs-ph-code-editor"
-                        value={manifestText}
-                        onChange={setManifestText}
-                        placeholder={t('pluginHub.catalogManifestPlaceholder', null, '可选：粘贴 csai-plugin.yaml 或 JSON 声明；点击上方「探测并自动填充」可自动抓取仓库根目录的 csai-plugin.yaml')}
-                        autosize={{ minRows: 8, maxRows: 18 }}
-                        style={{ marginTop: 4 }}
-                    />
+                  {(detail.observed_state === 'failed' || detail.observed_state === 'degraded')
+                    && detail.last_error_code ? (
+                      <Alert tone="error">
+                        {pluginErrorText(detail.last_error_code, '插件安装或运行异常')}
+                      </Alert>
+                    ) : null}
+                  <dl className="kv">
+                    <div style={{ display: 'contents' }}>
+                      <dt>实例 ID</dt><dd className="mono">{detail.id}</dd>
+                    </div>
+                    <div style={{ display: 'contents' }}>
+                      <dt>插件标识</dt><dd className="mono">{detail.plugin_id || '—'}</dd>
+                    </div>
+                    <div style={{ display: 'contents' }}>
+                      <dt>版本</dt><dd>{detail.version || '—'}</dd>
+                    </div>
+                    <div style={{ display: 'contents' }}>
+                      <dt>运行驱动</dt><dd>{driverLabel(detail.driver)}</dd>
+                    </div>
+                    <div style={{ display: 'contents' }}>
+                      <dt>运行状态</dt>
+                      <dd><Tag tone={meta.tone} dot>{meta.label}</Tag></dd>
+                    </div>
+                    <div style={{ display: 'contents' }}>
+                      <dt>代理隔离模式</dt><dd>{detail.proxy_mode || 'port'}</dd>
+                    </div>
+                    <div style={{ display: 'contents' }}>
+                      <dt>源码仓库</dt>
+                      <dd className="mono">{detail.repository || '—'}</dd>
+                    </div>
+                    <div style={{ display: 'contents' }}>
+                      <dt>最近错误</dt>
+                      <dd>{detail.last_error_code
+                        ? pluginErrorText(detail.last_error_code, detail.last_error_code)
+                        : '—'}</dd>
+                    </div>
+                    <div style={{ display: 'contents' }}>
+                      <dt>更新时间</dt>
+                      <dd>{formatTime(detail.updated_at, { seconds: true })}</dd>
+                    </div>
+                  </dl>
+                  {detail.summary ? (
+                    <p className="muted" title={detail.summary} style={{
+                      marginTop: 14, display: '-webkit-box', WebkitLineClamp: 3,
+                      WebkitBoxOrient: 'vertical', overflow: 'hidden'
+                    }}>{detail.summary}</p>
+                  ) : null}
+                  {detail.permissions ? (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 14 }}>
+                      <Tag>持久化数据卷：{detail.permissions.persistentData ? '是' : '否'}</Tag>
+                      <Tag>CSAI 模型网关：{detail.permissions.modelGateway ? '是' : '否'}</Tag>
+                      {(detail.permissions.egress || []).map(e => (
+                        <Tag key={e} tone="brand">{e}</Tag>
+                      ))}
+                    </div>
+                  ) : null}
+                  {detail.extensions?.capabilities?.length > 0 ? (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
+                      {detail.extensions.capabilities.map(cap => (
+                        <Tag key={String(cap)}>{String(cap)}</Tag>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div style={{ marginTop: 18 }}>
+                    <h4 style={{ marginBottom: 8 }}>原始数据</h4>
+                    <JsonView value={detail} maxHeight={300} />
+                  </div>
                 </div>
-            </div>
-        </Drawer>
-    );
-}
+              ) : null}
 
-export function ImportGitDrawer({ visible, initialEntry, onCancel, onPlanReady, onCatalogSaved }) {
-    const t = useT();
-    const [repository, setRepository] = useState('');
-    const [revision, setRevision] = useState('');
-    const [inspecting, setInspecting] = useState(false);
-    const [inspected, setInspected] = useState(null);
-    const [manifestText, setManifestText] = useState('');
-    const [driver, setDriver] = useState('auto');
-    const [isolation, setIsolation] = useState('standard');
-    const [planning, setPlanning] = useState(false);
-    const [savingCatalog, setSavingCatalog] = useState(false);
-
-    useEffect(() => {
-        if (visible && initialEntry?.repository) {
-            setRepository(initialEntry.repository);
-            setRevision(initialEntry.revision || '');
-            setInspected(null);
-            setManifestText('');
-        }
-    }, [visible, initialEntry]);
-
-    const handleInspect = async () => {
-        if (!repository.trim()) return;
-        setInspecting(true);
-        setInspected(null);
-        try {
-            const res = await pluginApi.inspectGit(repository, revision);
-            setInspected(res);
-            if (res?.inspection?.manifest) {
-                setManifestText(JSON.stringify(res.inspection.manifest, null, 2));
-            } else {
-                setManifestText(starterManifestTemplate(res?.inspection));
-            }
-            toastSuccess(t('pluginHub.inspectSucceeded', null, '仓库只读探测完成'));
-        } catch (err) {
-            toastError(pluginErrorText(t, err, t('pluginHub.inspectFailed', null, '探测仓库失败')));
-        } finally {
-            setInspecting(false);
-        }
-    };
-
-    const handleGeneratePlan = async () => {
-        if (!inspected?.id) return;
-        let parsedManifest;
-        try {
-            parsedManifest = JSON.parse(manifestText);
-        } catch {
-            toastError(t('pluginHub.manifestJsonInvalid', null, 'Manifest 草案需为合法 JSON 格式'));
-            return;
-        }
-        setPlanning(true);
-        try {
-            const planRes = await pluginApi.createPlan({
-                inspection_id: inspected.id,
-                manifest: parsedManifest,
-                driver,
-                isolation
-            });
-            onPlanReady?.(planRes);
-        } catch (err) {
-            toastError(pluginErrorText(t, err, t('pluginHub.createPlanFailed', null, '生成锁定安装计划失败')));
-        } finally {
-            setPlanning(false);
-        }
-    };
-
-    const handleSaveToCatalog = async () => {
-        if (!inspected?.inspection) return;
-        setSavingCatalog(true);
-        try {
-            await pluginApi.saveCatalog({
-                repository: inspected.inspection.repository || repository.trim(),
-                revision: revision.trim(),
-                manifest: manifestText.trim()
-            });
-            toastSuccess(t('pluginHub.catalogSaved', null, '已保存到能力市场'));
-            onCatalogSaved?.();
-        } catch (err) {
-            toastError(pluginErrorText(t, err, t('pluginHub.catalogSaveFailed', null, '保存到能力市场失败')));
-        } finally {
-            setSavingCatalog(false);
-        }
-    };
-
-    const info = inspected?.inspection;
-
-    return (
-        <Drawer
-            title={t('pluginHub.importTitle', null, '手工导入 Git 仓库插件')}
-            visible={visible}
-            onCancel={onCancel}
-            width={720}
-            footer={
-                <Space>
-                    <Button onClick={onCancel}>{t('common.cancel', null, '取消')}</Button>
-                    <Button
-                        loading={savingCatalog}
-                        disabled={!inspected?.inspection || !manifestText.trim()}
-                        onClick={handleSaveToCatalog}
-                    >
-                        {t('pluginHub.saveToMarket', null, '保存到能力市场')}
-                    </Button>
-                    <Button
-                        theme="solid"
-                        type="primary"
-                        loading={planning}
-                        disabled={!inspected?.id || !manifestText.trim()}
-                        onClick={handleGeneratePlan}
-                    >
-                        {t('pluginHub.generatePlan', null, '生成锁定安装计划')}
-                    </Button>
-                </Space>
-            }
-        >
-            <div className="cs-ph-drawer-stack">
-                <Paragraph type="tertiary" style={{ margin: 0 }}>
-                    {t('pluginHub.importDesc', null, '输入公开 GitHub HTTPS 仓库地址后，CSAI 会以只读方式解析 Commit、根目录 csai-plugin.yaml 及构建/容器线索，不会执行任何第三方代码。')}
-                </Paragraph>
-                <Space style={{ width: '100%' }} align="end" wrap>
-                    <div style={{ flex: 2, minWidth: 280 }}>
-                        <Text strong size="small">{t('pluginHub.repositoryURL', null, 'GitHub 仓库地址')}</Text>
-                        <Input
-                            value={repository}
-                            onChange={setRepository}
-                            placeholder="https://github.com/owner/repo"
-                            style={{ marginTop: 4 }}
-                        />
+              {tab === 'logs' ? (
+                !canManage ? (
+                  <Alert tone="warning">查看运行日志需要 plugins:manage 权限。</Alert>
+                ) : (
+                  <div>
+                    <Toolbar>
+                      <Tag tone={streaming ? 'success' : 'neutral'} dot>
+                        {streaming ? '日志实时流已连接' : '日志流未连接'}
+                      </Tag>
+                      <span className="muted small">共 {logs.length} 行（脱敏日志）</span>
+                      <Toolbar.Spacer />
+                      <Button size="sm" icon="copy" disabled={!logs.length}
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(
+                              logs.map(item => `[${item.created_at || ''}] ${item.line}`).join('\n'));
+                            toast.success('日志已复制');
+                          } catch {
+                            toast.error('复制失败');
+                          }
+                        }}>复制日志</Button>
+                    </Toolbar>
+                    {logError ? (
+                      <Alert tone="error">{pluginErrorText(logError, '日志加载失败')}</Alert>
+                    ) : null}
+                    <div ref={logBoxRef} className="json-view"
+                      style={{ maxHeight: '55vh', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                      {logs.length
+                        ? logs.map(item => `[${item.created_at || ''}] ${item.line}`).join('\n')
+                        : '暂无日志输出'}
                     </div>
-                    <div style={{ flex: 1, minWidth: 140 }}>
-                        <Text strong size="small">{t('pluginHub.revisionOptional', null, '分支 / Tag / Commit（可选）')}</Text>
-                        <Input
-                            value={revision}
-                            onChange={setRevision}
-                            placeholder="main / v1.0.0"
-                            style={{ marginTop: 4 }}
-                        />
+                  </div>
+                )
+              ) : null}
+
+              {tab === 'llm' ? (
+                <div>
+                  {restartBanner ? (
+                    <Alert tone="warning">模型配置已更新，需要重启插件后生效。</Alert>
+                  ) : null}
+                  <Field label="绑定模式">
+                    <Select value={llmMode} disabled={!canManage}
+                      onChange={e => setLlmMode(e.target.value)}
+                      options={[
+                        { value: 'follow_default', label: '跟随 CSAI 默认模型通道' },
+                        { value: 'channel', label: '指定 CSAI 模型通道' },
+                        { value: 'disabled', label: '关闭模型托管' }
+                      ]} />
+                  </Field>
+                  {llmMode === 'channel' ? (
+                    <Field label="模型通道" required
+                      error={llmTouched ? channelError || undefined : undefined}
+                      hint={compatibleChannels.length
+                        ? '仅列出与插件声明协议兼容的通道' : '暂无兼容通道，请先在系统设置中配置模型通道'}>
+                      <Select value={channelId} disabled={!canManage}
+                        invalid={Boolean(llmTouched && channelError)}
+                        placeholder="请选择通道"
+                        options={compatibleChannels.map(ch => ({
+                          value: ch.id,
+                          label: `${ch.name || ch.id}${ch.protocol ? `（${ch.protocol}）` : ''}${ch.is_default ? ' · 默认' : ''}`
+                        }))}
+                        onChange={e => setChannelId(e.target.value)} />
+                    </Field>
+                  ) : null}
+                  {llmMode !== 'disabled' ? (
+                    <div className="form-grid">
+                      <Field label="并发上限" required
+                        error={llmTouched ? concurrencyError || undefined : undefined}>
+                        <Input type="number" min="1" step="1" value={concurrency} disabled={!canManage}
+                          invalid={Boolean(llmTouched && concurrencyError)}
+                          onBlur={() => setLlmTouched(true)}
+                          onChange={e => setConcurrency(e.target.value)} />
+                      </Field>
+                      <Field label="RPM 上限" required
+                        error={llmTouched ? rpmError || undefined : undefined}>
+                        <Input type="number" min="1" step="1" value={rpm} disabled={!canManage}
+                          invalid={Boolean(llmTouched && rpmError)}
+                          onBlur={() => setLlmTouched(true)}
+                          onChange={e => setRpm(e.target.value)} />
+                      </Field>
+                      <Field label="Token 预算" required
+                        error={llmTouched ? budgetError || undefined : undefined}>
+                        <Input type="number" min="1" step="1" value={tokenBudget} disabled={!canManage}
+                          invalid={Boolean(llmTouched && budgetError)}
+                          onBlur={() => setLlmTouched(true)}
+                          onChange={e => setTokenBudget(e.target.value)} />
+                      </Field>
                     </div>
-                    <Button theme="solid" type="primary" loading={inspecting} onClick={handleInspect}>
-                        {t('pluginHub.inspectRepo', null, '只读探测')}
-                    </Button>
-                </Space>
-
-                {info && (
-                    <>
-                        <div className="cs-ph-probe-card">
-                            <KeyValueList columns={2} items={[
-                                { label: t('pluginHub.repository', null, '标准化仓库'), value: <span className="cs-ph-mono">{info.repository}</span> },
-                                { label: t('pluginHub.resolvedRef', null, '解析引用'), value: <span className="cs-ph-mono">{info.resolved_ref}</span> },
-                                { label: 'Commit', value: <span className="cs-ph-mono">{info.commit}</span> },
-                                { label: t('pluginHub.detectedCandidates', null, '候选驱动'), value: (info.candidates || []).map(c => <Tag key={c} size="small" style={{ marginInlineEnd: 4 }}>{c}</Tag>) }
-                            ]} />
-                            {info.evidence?.length > 0 && (
-                                <Space wrap style={{ marginTop: 6 }}>
-                                    <Text size="small" type="tertiary">{t('pluginHub.detectedFiles', null, '检测到文件')}:</Text>
-                                    {info.evidence.map(file => <Tag key={file} size="small" color="cyan">{file}</Tag>)}
-                                </Space>
-                            )}
-                            {info.release?.tag && (
-                                <Text size="small" type="tertiary">
-                                    Release {info.release.tag}: {(info.release.assets || []).slice(0, 6).join(', ') || '—'}
-                                </Text>
-                            )}
-                        </div>
-
-                        <Space wrap>
-                            <div>
-                                <Text strong size="small">{t('pluginHub.driver', null, '安装驱动')}</Text>
-                                <Select
-                                    value={driver}
-                                    onChange={setDriver}
-                                    style={{ width: 240, display: 'block', marginTop: 4 }}
-                                    optionList={[
-                                        { value: 'auto', label: driverLabel(t, 'auto') },
-                                        { value: 'release', label: driverLabel(t, 'release') },
-                                        { value: 'git', label: driverLabel(t, 'git') },
-                                        { value: 'container', label: driverLabel(t, 'container') }
-                                    ]}
-                                />
-                            </div>
-                            <div>
-                                <Text strong size="small">{t('pluginHub.isolation', null, '隔离档位')}</Text>
-                                <Select
-                                    value={isolation}
-                                    onChange={setIsolation}
-                                    style={{ width: 200, display: 'block', marginTop: 4 }}
-                                    optionList={[
-                                        { value: 'standard', label: t('pluginHub.isolationStandard', null, 'standard（非 root 单机默认）') },
-                                        { value: 'strict', label: t('pluginHub.isolationStrict', null, 'strict（强制容器隔离）') }
-                                    ]}
-                                />
-                            </div>
-                        </Space>
-
-                        <div>
-                            <Space style={{ justifyContent: 'space-between', width: '100%', marginBottom: 4 }}>
-                                <Text strong size="small">
-                                    {info.manifest
-                                        ? t('pluginHub.manifestFromRepo', null, '已从仓库读取 csai-plugin.yaml（可审阅）')
-                                        : t('pluginHub.manifestDraftLabel', null, '仓库无自带 Manifest，请编辑以下接入草案（JSON）')}
-                                </Text>
-                            </Space>
-                            <TextArea
-                                className="cs-ph-code-editor"
-                                value={manifestText}
-                                onChange={setManifestText}
-                                autosize={{ minRows: 12, maxRows: 22 }}
-                            />
-                        </div>
-                    </>
-                )}
+                  ) : null}
+                  <Button variant="primary" loading={savingLLM} disabled={!canManage}
+                    onClick={saveLLM}>保存模型配置</Button>
+                  {!canManage ? (
+                    <p className="muted small" style={{ marginTop: 10 }}>
+                      修改模型配置需要 plugins:manage 权限。
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
-        </Drawer>
-    );
-}
-
-export function PluginDetailDrawer({
-    installId, initialTab = 'overview', visible, canManage, canUseAgent, channels,
-    onCancel, onRestartRequested, onChanged, onAskAgentTroubleshoot
-}) {
-    const t = useT();
-    const [activeTab, setActiveTab] = useState(initialTab);
-    const [detail, setDetail] = useState(null);
-    const [loading, setLoading] = useState(false);
-
-    // LLM form state
-    const [llmMode, setLlmMode] = useState('follow_default');
-    const [channelId, setChannelId] = useState('');
-    const [concurrency, setConcurrency] = useState(4);
-    const [rpm, setRpm] = useState(60);
-    const [tokenBudget, setTokenBudget] = useState(2000000);
-    const [savingLLM, setSavingLLM] = useState(false);
-    const [restartBanner, setRestartBanner] = useState(false);
-
-    // Log stream state
-    const [logs, setLogs] = useState([]);
-    const [streaming, setStreaming] = useState(false);
-    const logBoxRef = useRef(null);
-    const abortRef = useRef(null);
-
-    useEffect(() => {
-        if (visible) setActiveTab(initialTab || 'overview');
-    }, [visible, initialTab, installId]);
-
-    const loadDetail = async () => {
-        if (!installId) return;
-        setLoading(true);
-        try {
-            const data = await pluginApi.getInstall(installId);
-            setDetail(data);
-            const first = Array.isArray(data?.llm_bindings) ? data.llm_bindings[0] : null;
-            if (first) {
-                setLlmMode(first.mode || 'follow_default');
-                setChannelId(first.channel_id || '');
-                setConcurrency(first.concurrency || 4);
-                setRpm(first.rpm || 60);
-                setTokenBudget(first.token_budget || 2000000);
-            } else {
-                setLlmMode('follow_default');
-                setChannelId('');
-            }
-            setRestartBanner(false);
-        } catch (err) {
-            toastError(pluginErrorText(t, err));
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    useEffect(() => {
-        if (visible && installId) loadDetail();
-    }, [visible, installId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-    useEffect(() => {
-        if (!visible || !installId || activeTab !== 'logs' || !canManage) {
-            abortRef.current?.();
-            abortRef.current = null;
-            setStreaming(false);
-            return undefined;
-        }
-        let active = true;
-        setLogs([]);
-        (async () => {
-            try {
-                const initial = await pluginApi.readLogs(installId, 0, 200);
-                if (!active) return;
-                const items = Array.isArray(initial?.items) ? initial.items : [];
-                setLogs(items);
-                setStreaming(true);
-                abortRef.current = streamPluginLogs(installId, {
-                    after: initial?.next_cursor || 0,
-                    onEntry: entry => {
-                        setLogs(prev => [...prev.slice(-499), entry]);
-                    },
-                    onClose: () => setStreaming(false),
-                    onError: () => setStreaming(false)
-                });
-            } catch (err) {
-                if (active) toastError(pluginErrorText(t, err));
-            }
-        })();
-        return () => {
-            active = false;
-            abortRef.current?.();
-            abortRef.current = null;
-            setStreaming(false);
-        };
-    }, [visible, installId, activeTab, canManage]); // eslint-disable-line react-hooks/exhaustive-deps
-
-    useEffect(() => {
-        if (logBoxRef.current) {
-            logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
-        }
-    }, [logs]);
-
-    const saveLLM = async () => {
-        if (!installId) return;
-        setSavingLLM(true);
-        try {
-            const body = {
-                mode: llmMode,
-                channel_id: llmMode === 'channel' ? channelId : '',
-                limits: {
-                    concurrency: Number(concurrency) || 4,
-                    rpm: Number(rpm) || 60,
-                    token_budget: Number(tokenBudget) || 2000000
-                }
-            };
-            const res = await pluginApi.patchLLM(installId, body);
-            toastSuccess(t('pluginHub.llmSaved', null, '模型通道绑定已更新'));
-            setRestartBanner(Boolean(res?.restart_required));
-            await loadDetail();
-            onChanged?.();
-        } catch (err) {
-            toastError(pluginErrorText(t, err, t('pluginHub.llmSaveFailed', null, '保存模型配置失败')));
-        } finally {
-            setSavingLLM(false);
-        }
-    };
-
-    const declaredProtocols = useMemo(
-        () => new Set((detail?.llm_declared?.bindings || []).map(b => b.protocol)),
-        [detail]
-    );
-    const compatibleChannels = useMemo(
-        () => (channels || []).filter(ch => declaredProtocols.size === 0 || declaredProtocols.has(ch.protocol)),
-        [channels, declaredProtocols]
-    );
-
-    const logText = useMemo(
-        () => logs.map(item => `[${item.created_at || ''}] ${item.line}`).join('\n'),
-        [logs]
-    );
-
-    return (
-        <Drawer
-            title={detail?.title || detail?.plugin_id || t('pluginHub.detailTitle', null, '插件详情')}
-            visible={visible}
-            onCancel={onCancel}
-            width={760}
-        >
-            <Tabs activeKey={activeTab} onChange={setActiveTab}>
-                <TabPane tab={t('pluginHub.tabOverview', null, '概览与权限')} itemKey="overview">
-                    {detail && (
-                        <div className="cs-ph-drawer-stack" style={{ marginTop: 12 }}>
-                            {(detail.observed_state === 'failed' || detail.observed_state === 'degraded') && (
-                                <Banner
-                                    type="danger"
-                                    bordered
-                                    closeIcon={null}
-                                    title={pluginErrorText(t, detail.last_error_code, t('pluginHub.errorInstallFailed', null, '插件安装或运行异常'))}
-                                    description={
-                                        <Space wrap style={{ marginTop: 4 }}>
-                                            {canUseAgent && onAskAgentTroubleshoot && (
-                                                <Button
-                                                    size="small"
-                                                    theme="solid"
-                                                    type="primary"
-                                                    icon={<IconBolt />}
-                                                    onClick={() => onAskAgentTroubleshoot(detail)}
-                                                >
-                                                    {t('pluginHub.askAgentTroubleshoot', null, '交给 CSAI Agent 排错并修复')}
-                                                </Button>
-                                            )}
-                                            {canManage && (
-                                                <Button size="small" onClick={() => setActiveTab('logs')}>
-                                                    {t('pluginHub.viewLogs', null, '查看运行日志')}
-                                                </Button>
-                                            )}
-                                        </Space>
-                                    }
-                                />
-                            )}
-                            <KeyValueList columns={2} items={[
-                                { label: t('pluginHub.installId', null, '实例 ID'), value: <span className="cs-ph-mono">{detail.id}</span> },
-                                { label: t('pluginHub.pluginId', null, '插件标识'), value: detail.plugin_id },
-                                { label: t('pluginHub.version', null, '版本'), value: detail.version || '—' },
-                                { label: t('pluginHub.driver', null, '驱动'), value: driverLabel(t, detail.driver) },
-                                { label: t('pluginHub.observedState', null, '运行状态'), value: <Tag color={stateColor(detail.observed_state)}>{stateLabel(t, detail.observed_state)}</Tag> },
-                                { label: t('pluginHub.proxyMode', null, '代理隔离模式'), value: detail.proxy_mode || 'port' },
-                                { label: t('pluginHub.repository', null, '源码仓库'), value: detail.repository ? <span className="cs-ph-mono">{detail.repository}</span> : '—' },
-                                { label: t('pluginHub.lastError', null, '最近错误'), value: detail.last_error_code || '—' }
-                            ]} />
-                            {detail.summary && <Paragraph type="tertiary">{detail.summary}</Paragraph>}
-                            {detail.permissions && (
-                                <div className="cs-ph-probe-card">
-                                    <Text strong>{t('pluginHub.declaredPermissions', null, '声明权限')}</Text>
-                                    <Space wrap>
-                                        <Tag>{t('pluginHub.permPersistentData', null, '持久化数据卷')}: {detail.permissions.persistentData ? 'Yes' : 'No'}</Tag>
-                                        <Tag>{t('pluginHub.permModelGateway', null, 'CSAI 模型网关')}: {detail.permissions.modelGateway ? 'Yes' : 'No'}</Tag>
-                                        {(detail.permissions.egress || []).map(e => <Tag key={e} color="purple">{e}</Tag>)}
-                                    </Space>
-                                </div>
-                            )}
-                            {detail.extensions?.capabilities?.length > 0 && (
-                                <div className="cs-ph-probe-card">
-                                    <Text strong>{t('pluginHub.declaredExtensions', null, '声明的扩展能力（MCP / OpenAPI 预留）')}</Text>
-                                    <Space wrap>
-                                        {detail.extensions.capabilities.map(cap => (
-                                            <Tag key={cap.id} color="cyan">{cap.id} ({cap.transport} {cap.path})</Tag>
-                                        ))}
-                                    </Space>
-                                </div>
-                            )}
-                        </div>
-                    )}
-                </TabPane>
-
-                {detail?.llm_declared && (
-                    <TabPane tab={t('pluginHub.tabLLM', null, 'CSAI 模型绑定')} itemKey="llm">
-                        <div className="cs-ph-drawer-stack" style={{ marginTop: 12 }}>
-                            {restartBanner && (
-                                <Banner
-                                    type="info"
-                                    bordered
-                                    closeIcon={null}
-                                    description={
-                                        <Space wrap>
-                                            <span>{t('pluginHub.restartRequiredForLLM', null, '模型绑定已更新，重启插件后将立即注入新的 CSAI 网关凭据。')}</span>
-                                            {canManage && onRestartRequested && (
-                                                <Button size="small" theme="solid" type="primary" onClick={() => onRestartRequested(detail)}>
-                                                    {t('pluginHub.restartNow', null, '立即重启生效')}
-                                                </Button>
-                                            )}
-                                        </Space>
-                                    }
-                                />
-                            )}
-                            <Paragraph type="tertiary" style={{ margin: 0 }}>
-                                {t('pluginHub.llmBindingDesc', null, 'CSAI 通过本地模型网关向插件注入隔离 Token 与通道配置，插件无法接触您的真实上游 API Key。')}
-                            </Paragraph>
-                            <RadioGroup value={llmMode} onChange={e => setLlmMode(e.target.value)} disabled={!canManage}>
-                                <Radio value="follow_default">{t('pluginHub.llmModeFollowDefault', null, '跟随 CSAI 默认模型通道')}</Radio>
-                                <Radio value="channel">{t('pluginHub.llmModeChannel', null, '指定 CSAI 模型通道')}</Radio>
-                                <Radio value="disabled">{t('pluginHub.llmModeDisabled', null, '关闭模型托管')}</Radio>
-                            </RadioGroup>
-
-                            {llmMode === 'channel' && (
-                                <div>
-                                    <Text strong size="small">{t('pluginHub.selectChannel', null, '选择兼容通道')}</Text>
-                                    <Select
-                                        value={channelId}
-                                        onChange={setChannelId}
-                                        disabled={!canManage}
-                                        style={{ width: '100%', marginTop: 4 }}
-                                        placeholder={t('pluginHub.selectChannelPlaceholder', null, '请选择在 CSAI 系统设置中配置的模型通道')}
-                                        optionList={compatibleChannels.map(ch => ({
-                                            value: ch.id,
-                                            label: `${ch.name} (${ch.model} · ${ch.provider})${ch.is_default ? ' [Default]' : ''}`
-                                        }))}
-                                    />
-                                </div>
-                            )}
-
-                            {llmMode !== 'disabled' && (
-                                <Space wrap>
-                                    <div>
-                                        <Text size="small" type="tertiary">{t('pluginHub.limitConcurrency', null, '并发上限')}</Text>
-                                        <InputNumber value={concurrency} onChange={setConcurrency} min={1} max={32} disabled={!canManage} style={{ display: 'block', marginTop: 4 }} />
-                                    </div>
-                                    <div>
-                                        <Text size="small" type="tertiary">{t('pluginHub.limitRPM', null, '每分钟请求 (RPM)')}</Text>
-                                        <InputNumber value={rpm} onChange={setRpm} min={1} max={1000} disabled={!canManage} style={{ display: 'block', marginTop: 4 }} />
-                                    </div>
-                                    <div>
-                                        <Text size="small" type="tertiary">{t('pluginHub.limitTokenBudget', null, '每日 Token 预算')}</Text>
-                                        <InputNumber value={tokenBudget} onChange={setTokenBudget} min={1000} step={100000} disabled={!canManage} style={{ display: 'block', marginTop: 4, width: 180 }} />
-                                    </div>
-                                </Space>
-                            )}
-
-                            {canManage && (
-                                <div>
-                                    <Button theme="solid" type="primary" loading={savingLLM} onClick={saveLLM}>
-                                        {t('pluginHub.saveLLM', null, '保存模型配置')}
-                                    </Button>
-                                </div>
-                            )}
-                        </div>
-                    </TabPane>
-                )}
-
-                {canManage && (
-                    <TabPane tab={t('pluginHub.logs', null, '运行日志')} itemKey="logs">
-                        <div className="cs-ph-drawer-stack" style={{ marginTop: 12 }}>
-                            <Space style={{ justifyContent: 'space-between', width: '100%' }}>
-                                <Space>
-                                    <Tag color={streaming ? 'green' : 'grey'}>
-                                        {streaming ? t('pluginHub.logStreaming', null, 'SSE 实时追踪中') : t('pluginHub.logPaused', null, '已停止追踪')}
-                                    </Tag>
-                                    <Text size="small" type="tertiary">{logs.length} lines</Text>
-                                </Space>
-                                <Space>
-                                    <CopyButton text={logText} label={t('common.copy', null, '复制')} />
-                                    <Button size="small" icon={<IconRefresh />} onClick={() => setActiveTab('overview') || setTimeout(() => setActiveTab('logs'), 0)}>
-                                        {t('common.refresh', null, '刷新')}
-                                    </Button>
-                                </Space>
-                            </Space>
-                            <pre ref={logBoxRef} className="cs-ph-log-box">
-                                {logText || t('pluginHub.noLogs', null, '暂无运行日志')}
-                            </pre>
-                        </div>
-                    </TabPane>
-                )}
-            </Tabs>
-            {loading && !detail && <Text type="tertiary">{t('common.loading', null, '加载中…')}</Text>}
-        </Drawer>
-    );
-}
-
-export function RuntimeProbesDrawer({ visible, canUseAgent, onCancel, onAskAgentDriverFix }) {
-    const t = useT();
-    const [isolation, setIsolation] = useState('standard');
-    const [data, setData] = useState(null);
-    const [loading, setLoading] = useState(false);
-
-    const load = async (targetIsolation = isolation) => {
-        setLoading(true);
-        try {
-            const res = await pluginApi.probes(targetIsolation);
-            setData(res);
-        } catch (err) {
-            toastError(pluginErrorText(t, err));
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    useEffect(() => {
-        if (visible) load(isolation);
-    }, [visible, isolation]); // eslint-disable-line react-hooks/exhaustive-deps
-
-    return (
-        <Drawer
-            title={t('pluginHub.runtimeProbesTitle', null, '宿主运行环境与驱动预检')}
-            visible={visible}
-            onCancel={onCancel}
-            width={660}
-        >
-            <div className="cs-ph-drawer-stack">
-                <Space style={{ justifyContent: 'space-between', width: '100%' }} wrap>
-                    <RadioGroup type="button" value={isolation} onChange={e => setIsolation(e.target.value)}>
-                        <Radio value="standard">standard</Radio>
-                        <Radio value="strict">strict</Radio>
-                    </RadioGroup>
-                    <Button icon={<IconRefresh />} loading={loading} onClick={() => load(isolation)}>
-                        {t('common.refresh', null, '重新检测')}
-                    </Button>
-                </Space>
-                {data && (
-                    <>
-                        <KeyValueList columns={2} items={[
-                            { label: t('pluginHub.hostPlatform', null, '宿主平台'), value: `${data.os}/${data.arch}` },
-                            {
-                                label: t('pluginHub.workerReady', null, '运行调度器'),
-                                value: (
-                                    <Tag color={data.execution_enabled ? 'green' : 'amber'}>
-                                        {data.execution_enabled ? t('pluginHub.ready', null, '就绪') : t('pluginHub.notReady', null, '未就绪')}
-                                    </Tag>
-                                )
-                            }
-                        ]} />
-                        {Object.entries(data.drivers || {}).map(([name, probe]) => (
-                            <div key={name} className="cs-ph-probe-card">
-                                <Space style={{ justifyContent: 'space-between', width: '100%' }}>
-                                    <Text strong>{driverLabel(t, name)}</Text>
-                                    <Tag color={probe.available ? 'green' : 'red'} prefixIcon={probe.available ? <IconCheckCircleStroked /> : <IconStop />}>
-                                        {probe.available ? t('pluginHub.available', null, '可用') : (probe.code || t('pluginHub.unavailable', null, '不可用'))}
-                                    </Tag>
-                                </Space>
-                                {!probe.available && probe.code && (
-                                    <Text type="danger" size="small">{pluginErrorText(t, probe.code, probe.guidance)}</Text>
-                                )}
-                                {probe.guidance && <Text type="tertiary" size="small">{probe.guidance}</Text>}
-                                {!probe.available && probe.install_command && (
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-                                        <code className="cs-ph-mono" style={{ fontSize: 12, padding: '4px 8px', borderRadius: 4, background: 'var(--semi-color-fill-1)', wordBreak: 'break-all' }}>
-                                            {probe.install_command}
-                                        </code>
-                                        <CopyButton text={probe.install_command} label={t('common.copy', null, '复制')} />
-                                    </div>
-                                )}
-                                {!probe.available && (canUseAgent || probe.download_url) && (
-                                    <Space wrap style={{ marginTop: 6 }}>
-                                        {canUseAgent && onAskAgentDriverFix && (
-                                            <Button
-                                                size="small"
-                                                theme="solid"
-                                                type="primary"
-                                                icon={<IconBolt />}
-                                                onClick={() => onAskAgentDriverFix({
-                                                    driver: name,
-                                                    probe,
-                                                    hostOS: data.os,
-                                                    hostArch: data.arch
-                                                })}
-                                            >
-                                                {t('pluginHub.askAgentInstallDriver', null, '交给 CSAI Agent 自动安装配置')}
-                                            </Button>
-                                        )}
-                                        {probe.download_url && (
-                                            <Button
-                                                size="small"
-                                                icon={<IconExternalOpen />}
-                                                onClick={() => window.open(probe.download_url, '_blank', 'noopener,noreferrer')}
-                                            >
-                                                {t('pluginHub.officialDownload', null, '官方下载')}
-                                            </Button>
-                                        )}
-                                    </Space>
-                                )}
-                            </div>
-                        ))}
-                        {data.drivers?.container && !data.drivers.container.available && (
-                            <Banner
-                                type="info"
-                                bordered
-                                closeIcon={null}
-                                description={
-                                    data.os === 'linux'
-                                        ? t('pluginHub.dockerInstallLinuxHint', null, 'Linux / Kali 宿主可直接点击上方「交给 CSAI Agent 自动安装配置」，或手动安装 docker.io 与 docker-compose-plugin 并启动 dockerd，完成后点击「重新检测」。')
-                                        : t('pluginHub.dockerInstallDesktopHint', null, 'macOS / Windows 可点击「官方下载」安装并启动 Docker Desktop（或交给 Agent 通过 Homebrew/winget 协助安装），也可优先选择 Release / Git 原生驱动。')
-                                }
-                            />
-                        )}
-                    </>
-                )}
-            </div>
-        </Drawer>
-    );
+          ) : null}
+    </Drawer>
+  );
 }
