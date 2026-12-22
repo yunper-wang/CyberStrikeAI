@@ -15,6 +15,12 @@ import {
   FactsTab, FindingsTab, GraphTab, IntentsTab, PanelState, ReportTab,
   STATUS_LABELS, enumLabel, isRevisionConflict, listOf, titleOf, useLoad
 } from './tabs.jsx';
+import {
+  AuthorizationTag, ScopeDisciplineFields, ScopeDisciplinePanel
+} from '../../components/ScopeDiscipline.jsx';
+import {
+  disciplineFromAssessment, payloadFromForm, validateDisciplineForm
+} from '../../lib/scope-discipline.js';
 
 /**
  * 深度测评（契约盘点 §5）：列表 / 新建 / 删除 / 控制动作；
@@ -188,6 +194,7 @@ function AssessmentList({ query, canWrite, canDelete }) {
                 render: row => (
                   <span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
                     <AssessmentStatusTag status={row.status} />
+                    <AuthorizationTag discipline={disciplineFromAssessment(row)} />
                     {row.archived ? <Tag>已归档</Tag> : null}
                     {row.review_count > 0 ? (
                       <Tag tone="warning">待核对 {formatNumber(row.review_count)}</Tag>
@@ -266,13 +273,20 @@ function CreateDrawer({ open, initialProjectId, onClose, onCreated }) {
     role: '', model: '', language: 'zh-CN', hitl_policy: '', noise_profile: '',
     capability_policy: 'shadow', no_yield_minutes: 0,
     no_yield_min_severity: 'medium', proxy_mode: 'inherit',
-    proxy_url: '', proxy_pool: '', concurrency: 2, auto_resume: true
+    proxy_url: '', proxy_pool: '', concurrency: 2, auto_resume: true,
+    discipline: {
+      targetsText: '', authorizer: '', confirmed: false,
+      acceptanceItems: [{ id: 'a1', text: '', achieved: false, evidenceNote: '' }],
+      timeBudgetMinutes: 0, costBudgetYuan: 0
+    }
   });
+  const [disciplineErrors, setDisciplineErrors] = useState({});
   const [saving, setSaving] = useState(false);
   const [objectiveError, setObjectiveError] = useState('');
   const [confirmClose, setConfirmClose] = useState(false);
   const dirty = Boolean(form.name.trim() || form.objective.trim()
-    || form.scope.trim() || form.criteria.trim() || form.hitl_policy.trim());
+    || form.discipline.targetsText.trim() || form.discipline.authorizer.trim()
+    || form.hitl_policy.trim());
   const requestClose = () => {
     if (saving) return;
     if (dirty) setConfirmClose(true);
@@ -295,6 +309,18 @@ function CreateDrawer({ open, initialProjectId, onClose, onCreated }) {
       return;
     }
     setObjectiveError('');
+    const disciplineCheck = validateDisciplineForm(
+      form.discipline, [form.objective]);
+    const nextDisciplineErrors = { ...disciplineCheck.errors };
+    if (!form.discipline.confirmed) {
+      nextDisciplineErrors.confirmed = '请勾选授权确认后再创建';
+    }
+    setDisciplineErrors(nextDisciplineErrors);
+    if (Object.keys(nextDisciplineErrors).length) {
+      toast.error('请修正标红的字段后再创建');
+      return;
+    }
+    const disciplinePayload = payloadFromForm(form.discipline, disciplineCheck.targets);
     setSaving(true);
     const proxyPolicy = form.proxy_mode === 'fixed'
       ? { mode: 'fixed', proxy_url: form.proxy_url.trim() }
@@ -305,8 +331,15 @@ function CreateDrawer({ open, initialProjectId, onClose, onCreated }) {
       const payload = await api.post('/deep-assessments', {
         name: form.name.trim(),
         objective: form.objective.trim(),
-        scope: form.scope.trim(),
-        criteria: form.criteria.trim(),
+        scope: disciplinePayload.authorizedTargets.join('\n'),
+        criteria: disciplinePayload.acceptanceItems.map(item => item.text).join('\n'),
+        authorized_targets: disciplinePayload.authorizedTargets,
+        authorizer: disciplinePayload.authorizer,
+        authorization_confirmed: disciplinePayload.authorizationConfirmed,
+        acceptance_items: disciplinePayload.acceptanceItems,
+        time_budget_minutes: disciplinePayload.timeBudgetMinutes,
+        cost_budget_cents: disciplinePayload.costBudgetCents,
+        cost_currency: disciplinePayload.costCurrency,
         project_id: form.project_id || '',
         role: form.role || '',
         model: form.model || '',
@@ -363,14 +396,12 @@ function CreateDrawer({ open, initialProjectId, onClose, onCreated }) {
           invalid={Boolean(objectiveError)}
           onChange={e => { set('objective', e.target.value); setObjectiveError(''); }} />
       </Field>
-      <Field label="范围（选填）">
-        <Textarea rows={2} value={form.scope} placeholder="允许测试的主机、域名或路径范围"
-          onChange={e => set('scope', e.target.value)} />
-      </Field>
-      <Field label="验收条件（选填）" hint="每行一条，验收页签将按条关联证据">
-        <Textarea rows={3} value={form.criteria}
-          onChange={e => set('criteria', e.target.value)} />
-      </Field>
+      <ScopeDisciplineFields value={form.discipline} errors={disciplineErrors}
+        idPrefix="deep-scope"
+        onChange={discipline => {
+          set('discipline', discipline);
+          setDisciplineErrors({});
+        }} />
       <div className="form-grid">
         <Field label="模型渠道">
           <Select value={form.model}
@@ -469,6 +500,7 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
   const detail = useLoad(() => api.get(`/deep-assessments/${id}`), [id]);
   const task = detail.data?.task || detail.data || null;
   const isActive = ACTIVE_STATUSES.includes(task?.status);
+  const discipline = disciplineFromAssessment(task);
 
   // 运行中轮询刷新（5 秒），终态停止。
   useEffect(() => {
@@ -487,11 +519,13 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
       if (payload?.start_error) toast.warning(`启动提示：${payload.start_error}`);
       else toast.success('操作已提交');
       detail.reload();
+      return payload;
     } catch (err) {
       toast.error(isRevisionConflict(err)
         ? '版本冲突：测评已被其他操作修改，已刷新，请确认后重试'
         : errorMessage(err, '操作失败'));
       if (isRevisionConflict(err)) detail.reload();
+      return null;
     } finally {
       setBusy('');
     }
@@ -609,6 +643,10 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
             <Button icon="refresh" loading={detail.loading} onClick={detail.reload}>刷新</Button>
             {canWrite && canExecute && ['draft', 'pending', 'paused', 'blocked', 'failed'].includes(task?.status) ? (
               <Button variant="primary" icon="play" loading={busy === 'start'}
+                disabled={!discipline.valid}
+                title={!discipline.valid
+                  ? '授权范围未确认：先在概览「目标与范围」补齐并勾选确认'
+                  : undefined}
                 onClick={() => control('start')}>开始</Button>
             ) : null}
             {canWrite && task?.status === 'running' ? (
@@ -657,6 +695,7 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
 
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14, alignItems: 'center' }}>
         <AssessmentStatusTag status={task?.status} />
+        <AuthorizationTag discipline={discipline} />
         {task?.archived ? <Tag>已归档</Tag> : null}
         {task?.review_count > 0 ? <Tag tone="warning">待核对 {formatNumber(task.review_count)}</Tag> : null}
         <span className="muted small">
@@ -716,7 +755,7 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
       <div style={{ marginTop: 16 }}>
         {tab === 'overview' ? (
           <OverviewTab id={id} task={task} detail={detail.data}
-            canWrite={canWrite} onChanged={detail.reload}
+            canWrite={canWrite} onChanged={detail.reload} control={control}
             onGuidance={() => { setMessageMode('guidance'); setMessageText(''); }} />
         ) : tab === 'intents' ? (
           <IntentsTab id={id} task={task} canWrite={canWrite}
@@ -731,7 +770,8 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
         ) : tab === 'findings' ? (
           <FindingsTab id={id} canWrite={canWrite} />
         ) : tab === 'acceptance' ? (
-          <AcceptanceTab id={id} canWrite={canWrite}
+          <AcceptanceTab id={id} canWrite={canWrite} task={task}
+            onChanged={detail.reload} control={control}
             initialCriterion={query.criterion} />
         ) : tab === 'evidence' ? (
           <EvidenceTab id={id} initialStepId={query.step_id} />
@@ -776,7 +816,7 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
 }
 
 /* ================= 概览 ================= */
-function OverviewTab({ id, task, detail, canWrite, onChanged, onGuidance }) {
+function OverviewTab({ id, task, detail, canWrite, onChanged, onGuidance, control }) {
   const ledger = useLoad(() => api.get(`/deep-assessments/${id}/ledger`), [id]);
   const coverage = useLoad(() => api.get(`/deep-assessments/${id}/coverage`), [id]);
   const events = useLoad(
@@ -784,8 +824,28 @@ function OverviewTab({ id, task, detail, canWrite, onChanged, onGuidance }) {
   const eventRows = listOf(events.data, 'events', 'items');
   const steps = listOf(task, 'steps');
 
+  const discipline = disciplineFromAssessment(task);
+  const disciplineTexts = [task?.objective || '', task?.scope || ''];
   return (
     <div className="grid" style={{ alignContent: 'start' }}>
+      <ScopeDisciplinePanel discipline={discipline} canWrite={canWrite}
+        status={task?.status} texts={disciplineTexts}
+        onSave={async payload => {
+          const result = await control('scope-discipline', {
+            authorized_targets: payload.authorizedTargets,
+            authorizer: payload.authorizer,
+            authorization_confirmed: payload.authorizationConfirmed,
+            acceptance_items: payload.acceptanceItems,
+            time_budget_minutes: payload.timeBudgetMinutes,
+            cost_budget_cents: payload.costBudgetCents,
+            cost_currency: payload.costCurrency
+          });
+          if (!result) throw new Error('保存目标与范围失败');
+        }}
+        onComplete={async () => {
+          const result = await control('complete');
+          if (!result) throw new Error('标记完成失败');
+        }} />
       <div className="grid grid-2" style={{ alignItems: 'start' }}>
         <Card title="测评信息" pad
           extra={canWrite ? (

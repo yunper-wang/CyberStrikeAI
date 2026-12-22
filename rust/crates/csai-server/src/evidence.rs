@@ -1338,6 +1338,17 @@ pub(crate) async fn bind_evidence(
     if request.note.chars().count() > 2000 {
         return Err(ApiError::BadRequest("证据备注过长".into()));
     }
+    if !state
+        .db
+        .user_can_access_vulnerability(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            request.vulnerability_id.trim(),
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound("漏洞不存在".into()));
+    }
     let vulnerability = sqlx::query(
         "SELECT COALESCE(project_id, '') AS project_id, COALESCE(conversation_id, '') AS conversation_id, COALESCE(manually_archived, 0) AS archived FROM vulnerabilities WHERE id = ?",
     )
@@ -1373,6 +1384,69 @@ pub(crate) async fn bind_evidence(
     .execute(state.db.pool())
     .await?;
     Ok(Json(json!({ "success": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UnbindQuery {
+    vulnerability_id: String,
+    role: Option<String>,
+}
+
+/// 解除证据绑定（增强第三批）：只删绑定关系，不删证据记录本身。
+/// role 缺省时解除该证据与该漏洞的全部角色绑定；无绑定记录返回 404，
+/// 不假装解除成功。
+pub(crate) async fn unbind_evidence(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(id): Path<String>,
+    Query(query): Query<UnbindQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "vulnerability:write")?;
+    let record = load_authorized_record(&state, &authenticated.0, &id, false).await?;
+    let vulnerability_id = query.vulnerability_id.trim();
+    if vulnerability_id.is_empty() {
+        return Err(ApiError::BadRequest("vulnerability_id 不能为空".into()));
+    }
+    if !state
+        .db
+        .user_can_access_vulnerability(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            vulnerability_id,
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound("漏洞不存在".into()));
+    }
+    let role = query.role.unwrap_or_default();
+    let role = role.trim();
+    if !role.is_empty()
+        && !matches!(role, "baseline" | "proof" | "verification" | "supporting")
+    {
+        return Err(ApiError::BadRequest("证据用途无效".into()));
+    }
+    let result = if role.is_empty() {
+        sqlx::query(
+            "DELETE FROM operation_evidence_bindings WHERE evidence_id = ? AND vulnerability_id = ?",
+        )
+        .bind(&record.id)
+        .bind(vulnerability_id)
+        .execute(state.db.pool())
+        .await?
+    } else {
+        sqlx::query(
+            "DELETE FROM operation_evidence_bindings WHERE evidence_id = ? AND vulnerability_id = ? AND role = ?",
+        )
+        .bind(&record.id)
+        .bind(vulnerability_id)
+        .bind(role)
+        .execute(state.db.pool())
+        .await?
+    };
+    if result.rows_affected() == 0 {
+        return Err(ApiError::NotFound("该证据未绑定此漏洞".into()));
+    }
+    Ok(Json(json!({ "success": true, "removed": result.rows_affected() })))
 }
 
 pub(crate) async fn execute_http_tool(

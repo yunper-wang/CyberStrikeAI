@@ -3854,7 +3854,13 @@ async fn batch_task_api_persists_queues_tasks_and_executes_runtime_jobs() {
             "title": "批量验证",
             "tasks": ["first task", "second task"],
             "concurrency": 2,
-            "agentMode": "single"
+            "agentMode": "single",
+            "authorizedTargets": ["example.com"],
+            "authorizer": "测试授权人",
+            "authorizationConfirmed": true,
+            "acceptanceItems": [{"id": "a1", "text": "子任务全部执行完毕", "achieved": true, "evidenceNote": "测试夹具"}],
+            "timeBudgetMinutes": 60,
+            "costBudgetCents": 10000
         })),
     )
     .await;
@@ -4040,7 +4046,13 @@ async fn batch_task_cron_scheduler_runs_due_queue_and_reschedules() {
             "title": "cron queue",
             "tasks": ["scheduled task"],
             "scheduleMode": "cron",
-            "cronExpr": "*/5 * * * *"
+            "cronExpr": "*/5 * * * *",
+            "authorizedTargets": ["example.com"],
+            "authorizer": "测试授权人",
+            "authorizationConfirmed": true,
+            "acceptanceItems": [{"id": "a1", "text": "子任务全部执行完毕", "achieved": true, "evidenceNote": "测试夹具"}],
+            "timeBudgetMinutes": 60,
+            "costBudgetCents": 10000
         })),
     )
     .await;
@@ -4231,7 +4243,11 @@ async fn batch_task_worker_applies_role_project_orchestration_and_hitl() {
             "role": "reviewer",
             "agentMode": "deep",
             "hitlPolicy": "human",
-            "executeNow": true
+            "executeNow": true,
+            "authorizedTargets": ["allowed.example.com"],
+            "authorizer": "测试授权人",
+            "authorizationConfirmed": true,
+            "acceptanceItems": [{"id": "a1", "text": "子任务执行完毕", "achieved": true}]
         })),
     )
     .await;
@@ -12713,4 +12729,608 @@ async fn memory_endpoints_are_disabled_by_default() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+#[tokio::test]
+async fn scope_discipline_gates_batch_and_deep_assessment() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    // 存量兼容：无纪律字段可创建未确认草稿，但启动被拦截。
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&token),
+        Some(json!({ "title": "legacy", "tasks": ["check https://example.com/"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["queue"]["authorizationConfirmed"], false);
+    assert_eq!(created["queue"]["costTracking"], "not_connected");
+    assert!(created["queue"]["costSpentCents"].is_null());
+    let legacy_id = created["queueId"].as_str().unwrap().to_owned();
+    let (status, blocked) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{legacy_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+    assert!(blocked.to_string().contains("授权范围未确认"), "{blocked}");
+
+    // 越界目标创建拦截并指出目标。
+    let (status, outside) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&token),
+        Some(json!({
+            "title": "outside",
+            "tasks": ["check https://outside.example.org/"],
+            "authorizedTargets": ["example.com"],
+            "authorizer": "授权人甲",
+            "authorizationConfirmed": true,
+            "acceptanceItems": ["完成检查"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{outside}");
+    assert!(outside.to_string().contains("outside.example.org"), "{outside}");
+
+    // 确认范围后可启动；验收未达成时 worker 不标记完成，勾选后手动完成。
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/batch-tasks/{legacy_id}/scope-discipline"),
+        Some(&token),
+        Some(json!({
+            "authorizedTargets": ["example.com"],
+            "authorizer": "授权人甲",
+            "authorizationConfirmed": true,
+            "acceptanceItems": [
+                { "id": "a1", "text": "登录页检查完成", "achieved": false },
+                { "id": "a2", "text": "报告已交付", "achieved": false }
+            ],
+            "timeBudgetMinutes": 30,
+            "costBudgetCents": 5000
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["queue"]["authorizationConfirmed"], true);
+    assert_eq!(
+        updated["queue"]["scopeHash"],
+        updated["queue"]["currentScopeHash"]
+    );
+    assert!(!updated["queue"]["authorizationConfirmedBy"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+
+    // 范围变更未重新确认 -> 确认失效，启动拦截。
+    let (status, changed) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/batch-tasks/{legacy_id}/scope-discipline"),
+        Some(&token),
+        Some(json!({
+            "authorizedTargets": ["example.com", "app.example.com"],
+            "authorizer": "授权人甲",
+            "authorizationConfirmed": false,
+            "acceptanceItems": [
+                { "id": "a1", "text": "登录页检查完成", "achieved": false },
+                { "id": "a2", "text": "报告已交付", "achieved": false }
+            ],
+            "timeBudgetMinutes": 30,
+            "costBudgetCents": 5000
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["queue"]["authorizationConfirmed"], false);
+    let (status, blocked) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{legacy_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+
+    // 重新确认后启动；子任务跑完但验收未达成 -> paused 而非 completed。
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/batch-tasks/{legacy_id}/scope-discipline"),
+        Some(&token),
+        Some(json!({
+            "authorizedTargets": ["example.com", "app.example.com"],
+            "authorizer": "授权人甲",
+            "authorizationConfirmed": true,
+            "acceptanceItems": [
+                { "id": "a1", "text": "登录页检查完成", "achieved": false },
+                { "id": "a2", "text": "报告已交付", "achieved": false }
+            ],
+            "timeBudgetMinutes": 30,
+            "costBudgetCents": 5000
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, started) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{legacy_id}/start"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let mut current = json!({});
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (_, body) = call(
+            &app,
+            Method::GET,
+            &format!("/api/batch-tasks/{legacy_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        current = body;
+        if current["queue"]["status"] == "paused" {
+            break;
+        }
+    }
+    assert_eq!(current["queue"]["status"], "paused", "{current}");
+    assert!(
+        current["queue"]["lastRunError"]
+            .as_str()
+            .unwrap()
+            .contains("验收未达成"),
+        "{current}"
+    );
+
+    // 未达成不许标记完成，说明缺哪几条。
+    let (status, refused) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{legacy_id}/complete"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.to_string().contains("登录页检查完成"), "{refused}");
+    assert!(refused.to_string().contains("报告已交付"), "{refused}");
+
+    // 逐条达成（含证据说明）后可标记完成；仅改验收不需重新确认授权。
+    let (status, achieved) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/batch-tasks/{legacy_id}/scope-discipline"),
+        Some(&token),
+        Some(json!({
+            "authorizedTargets": ["example.com", "app.example.com"],
+            "authorizer": "授权人甲",
+            "authorizationConfirmed": false,
+            "acceptanceItems": [
+                { "id": "a1", "text": "登录页检查完成", "achieved": true, "evidenceNote": "见子任务结果" },
+                { "id": "a2", "text": "报告已交付", "achieved": true, "evidenceNote": "报告链接已发送" }
+            ],
+            "timeBudgetMinutes": 30,
+            "costBudgetCents": 5000
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{achieved}");
+    assert_eq!(achieved["queue"]["authorizationConfirmed"], true);
+    assert!(!achieved["queue"]["acceptanceItems"][0]["achievedBy"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    let (status, completed) = call(
+        &app,
+        Method::POST,
+        &format!("/api/batch-tasks/{legacy_id}/complete"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["queue"]["status"], "completed");
+
+    // 深度评估：未确认不可启动；越界创建拦截；验收未达成不可完成。
+    let (status, deep) = call(
+        &app,
+        Method::POST,
+        "/api/deep-assessments",
+        Some(&token),
+        Some(json!({
+            "name": "范围纪律测评",
+            "objective": "检查 https://example.com/ 登录页",
+            "scope": "example.com",
+            "criteria": "登录页检查完成\n报告已交付"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{deep}");
+    assert_eq!(deep["task"]["authorization"]["confirmed"], false);
+    assert_eq!(deep["task"]["authorization"]["legacy_unconfirmed"], true);
+    let deep_id = deep["task"]["id"].as_str().unwrap().to_owned();
+    let revision = deep["task"]["revision"].as_i64().unwrap();
+    let (status, blocked) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{deep_id}/control/start"),
+        Some(&token),
+        Some(json!({ "revision": revision })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+    assert!(blocked.to_string().contains("授权范围未确认"), "{blocked}");
+
+    let (status, outside) = call(
+        &app,
+        Method::POST,
+        "/api/deep-assessments",
+        Some(&token),
+        Some(json!({
+            "objective": "检查 https://outside.example.org/",
+            "authorized_targets": ["example.com"],
+            "authorizer": "授权人甲",
+            "authorization_confirmed": true,
+            "acceptance_items": ["完成检查"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{outside}");
+    assert!(outside.to_string().contains("outside.example.org"), "{outside}");
+
+    // 确认范围后验收未达成仍不可标记完成；逐条达成后可完成。
+    let (status, confirmed) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{deep_id}/control/scope-discipline"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "authorized_targets": ["example.com"],
+            "authorizer": "授权人甲",
+            "authorization_confirmed": true,
+            "acceptance_items": [
+                { "id": "a1", "text": "登录页检查完成", "achieved": false },
+                { "id": "a2", "text": "报告已交付", "achieved": false }
+            ],
+            "time_budget_minutes": 120,
+            "cost_budget_cents": 20000
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["task"]["authorization"]["valid"], true);
+    let revision = confirmed["task"]["revision"].as_i64().unwrap();
+    let (status, refused) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{deep_id}/control/complete"),
+        Some(&token),
+        Some(json!({ "revision": revision })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.to_string().contains("报告已交付"), "{refused}");
+
+    let (status, achieved) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{deep_id}/control/acceptance-items"),
+        Some(&token),
+        Some(json!({
+            "revision": revision,
+            "acceptance_items": [
+                { "id": "a1", "text": "登录页检查完成", "achieved": true, "evidenceNote": "事实已沉淀" },
+                { "id": "a2", "text": "报告已交付", "achieved": true, "evidenceNote": "报告已生成" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{achieved}");
+    let revision = achieved["task"]["revision"].as_i64().unwrap();
+    let (status, completed) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{deep_id}/control/complete"),
+        Some(&token),
+        Some(json!({ "revision": revision })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["task"]["status"], "completed");
+}
+
+#[tokio::test]
+async fn methodology_coverage_lineage_and_evidence_binding() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let pool = app.state.db.pool().clone();
+    // 真实关联夹具：会话 + 项目 + 工具执行 + 漏洞 + 证据绑定。
+    for sql in [
+        "INSERT INTO projects(id, name, status, created_at, updated_at) VALUES ('p1', '示例项目', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id) VALUES ('c1', '示例会话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'p1')",
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, conversation_id) VALUES ('exec1', 'sqlmap', '{\"url\":\"https://example.test/a\"}', 'completed', '2026-01-01T00:01:00Z', 'c1')",
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, conversation_id) VALUES ('exec2', 'http_request', '{\"url\":\"https://example.test/\"}', 'completed', '2026-01-01T00:02:00Z', 'c1')",
+        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, verification_status, evidence_level, request_evidence, created_at, updated_at) VALUES ('v1', 'c1', 'SQL注入示例', 'high', 'open', 'sql_injection', 'https://example.test/a', 'p1', 'pending', 'L2', 'GET /a HTTP/1.1', '2026-01-01T00:03:00Z', '2026-01-01T00:03:00Z')",
+        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev1', 'admin', 'p1', 'c1', 'exec1', 'http', 'http_request', 'GET', 'https://example.test/a', 200, 'sha1', '2026-01-01T00:04:00Z', '{}')",
+        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev2', 'admin', 'p1', 'c1', '', 'http', 'http_request', 'GET', 'https://example.test/b', 200, 'sha2', '2026-01-01T00:05:00Z', '{}')",
+        "INSERT INTO operation_evidence_bindings(evidence_id, vulnerability_id, role, note) VALUES ('ev1', 'v1', 'proof', '证明')",
+        "INSERT INTO attack_chain_nodes(id, conversation_id, node_type, node_name, metadata, risk_score, created_at) VALUES ('vuln:v1', 'c1', 'vulnerability', 'SQL注入示例', '{\"vulnerability_id\":\"v1\"}', 75, '2026-01-01T00:06:00Z')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("fixture insert");
+    }
+
+    // 覆盖：22 阶段，注入测过（工具+漏洞+绑定证据），其余未测不假装。
+    let (status, coverage) = call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{coverage}");
+    assert_eq!(coverage["total_stages"], 22);
+    assert_eq!(coverage["stages"].as_array().map(Vec::len), Some(22));
+    let injection = coverage["stages"].as_array().unwrap().iter()
+        .find(|s| s["key"] == "injection").expect("injection stage");
+    assert_eq!(injection["status"], "tested", "{injection}");
+    assert_eq!(injection["tool_execution_count"], 1);
+    assert_eq!(injection["vulnerability_count"], 1);
+    assert_eq!(injection["bound_evidence_count"], 1);
+    let ssrf = coverage["stages"].as_array().unwrap().iter()
+        .find(|s| s["key"] == "ssrf").expect("ssrf stage");
+    assert_eq!(ssrf["status"], "untested");
+
+    // 已有证据的阶段不能标记不适用；无说明也不能标记。
+    let (status, refused) = call(&app, Method::PUT, "/api/methodology/coverage/marks", Some(&token),
+        Some(json!({ "stage_key": "injection", "not_applicable": true, "reason": "不适用" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let (status, refused) = call(&app, Method::PUT, "/api/methodology/coverage/marks", Some(&token),
+        Some(json!({ "stage_key": "ssrf", "not_applicable": true, "reason": "  " }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, marked) = call(&app, Method::PUT, "/api/methodology/coverage/marks", Some(&token),
+        Some(json!({ "stage_key": "ssrf", "not_applicable": true, "reason": "目标无服务端请求功能" }))).await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(marked["not_applicable"], 1);
+    let ssrf = marked["stages"].as_array().unwrap().iter()
+        .find(|s| s["key"] == "ssrf").expect("ssrf stage");
+    assert_eq!(ssrf["status"], "not_applicable");
+    assert_eq!(ssrf["not_applicable_reason"], "目标无服务端请求功能");
+    assert!(!ssrf["marked_by"].as_str().unwrap_or_default().is_empty());
+    // 取消标记恢复未测。
+    let (status, unmarked) = call(&app, Method::PUT, "/api/methodology/coverage/marks", Some(&token),
+        Some(json!({ "stage_key": "ssrf", "not_applicable": false }))).await;
+    assert_eq!(status, StatusCode::OK, "{unmarked}");
+    assert_eq!(unmarked["not_applicable"], 0);
+
+    // 血缘：会话/项目/绑定证据/直连执行/攻击链节点真实关联，候选含 ev2。
+    let (status, lineage) = call(&app, Method::GET, "/api/vulnerabilities/v1/lineage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{lineage}");
+    assert_eq!(lineage["conversation"]["id"], "c1");
+    assert_eq!(lineage["project"]["id"], "p1");
+    assert!(lineage["assessment_source"].is_null());
+    assert_eq!(lineage["bound_evidence"].as_array().map(Vec::len), Some(1));
+    assert_eq!(lineage["bound_evidence"][0]["id"], "ev1");
+    assert_eq!(lineage["candidate_evidence"][0]["id"], "ev2");
+    assert_eq!(lineage["tool_executions"][0]["id"], "exec1");
+    assert_eq!(lineage["tool_executions"][0]["basis"], "evidence_execution");
+    assert_eq!(lineage["attack_chain_nodes"][0]["id"], "vuln:v1");
+    assert_eq!(lineage["evidence_binding"]["bound_count"], 1);
+    assert!(lineage["evidence_binding"]["boundary"].as_str().unwrap_or_default().contains("未绑定"));
+
+    // 新增绑定候选证据，再解除；重复解除 404 不假装成功。
+    let (status, bound) = call(&app, Method::POST, "/api/evidence/ev2/bind", Some(&token),
+        Some(json!({ "vulnerability_id": "v1", "role": "supporting", "note": "" }))).await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    let (status, lineage) = call(&app, Method::GET, "/api/vulnerabilities/v1/lineage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{lineage}");
+    assert_eq!(lineage["evidence_binding"]["bound_count"], 2);
+    let (status, unbound) = call(&app, Method::DELETE,
+        "/api/evidence/ev2/bind?vulnerability_id=v1&role=supporting", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{unbound}");
+    assert_eq!(unbound["removed"], 1);
+    let (status, refused) = call(&app, Method::DELETE,
+        "/api/evidence/ev2/bind?vulnerability_id=v1&role=supporting", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+
+    // 无关联漏洞：血缘各类别为空，不编造。
+    sqlx::query("INSERT INTO vulnerabilities(id, title, severity, status, created_at, updated_at) VALUES ('v2', '孤立漏洞', 'low', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+        .execute(&pool).await.expect("orphan vuln");
+    let (status, lineage) = call(&app, Method::GET, "/api/vulnerabilities/v2/lineage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{lineage}");
+    assert!(lineage["conversation"].is_null());
+    assert_eq!(lineage["bound_evidence"].as_array().map(Vec::len), Some(0));
+    assert_eq!(lineage["tool_executions"].as_array().map(Vec::len), Some(0));
+    assert_eq!(lineage["evidence_binding"]["bound_count"], 0);
+}
+
+#[tokio::test]
+async fn methodology_coverage_is_user_scoped_and_binding_requires_vulnerability_access() {
+    let app = test_app().await;
+    let now = csai_server::db::sqlite_time_now();
+    let password_hash = bcrypt::hash("scope-secret", 4).expect("hash");
+    for sql in [
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES ('scope-user', 'scopeuser', '范围用户', ?, 1, 0, ?, ?)
+        "#,
+    ] {
+        sqlx::query(sql)
+            .bind(&password_hash)
+            .bind(&now)
+            .bind(&now)
+            .execute(app.state.db.pool())
+            .await
+            .expect("insert scoped user");
+    }
+    sqlx::query(
+        "INSERT INTO rbac_roles(id, name, description, scope, is_system, created_at, updated_at) VALUES ('scope-role', '范围角色', '', 'assigned', 0, ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert scoped role");
+    sqlx::query("INSERT INTO rbac_user_roles(user_id, role_id, created_at) VALUES ('scope-user', 'scope-role', ?)")
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("assign scoped role");
+    for permission in ["vulnerability:read", "vulnerability:write", "monitor:read"] {
+        sqlx::query(
+            "INSERT INTO rbac_role_permissions(role_id, permission_key, created_at) VALUES ('scope-role', ?, ?)",
+        )
+        .bind(permission)
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("grant scoped permission");
+    }
+    sqlx::query(
+        "INSERT INTO projects(id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-own', '自有项目', 'active', ?, ?, 'scope-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert own project");
+    sqlx::query(
+        "INSERT INTO projects(id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-other', '其他项目', 'active', ?, ?, 'admin-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert other project");
+    sqlx::query(
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-own', '自有会话', ?, ?, 'p-own', 'scope-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert own conversation");
+    sqlx::query(
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-other', '其他会话', ?, ?, 'p-other', 'admin-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert other conversation");
+    sqlx::query(
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-own', 'sqlmap', '{\"url\":\"https://own.example.test/\"}', 'completed', ?, 'scope-user', 'c-own')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert own execution");
+    sqlx::query(
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-other', 'sqlmap', '{\"url\":\"https://other.example.test/\"}', 'completed', ?, 'admin-user', 'c-other')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert other execution");
+    sqlx::query(
+        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-own', 'c-own', 'SQL注入', 'high', 'open', 'sql_injection', 'https://own.example.test/', 'p-own', 'scope-user', 'pending', 'L2', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert own vulnerability");
+    sqlx::query(
+        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-other', 'c-other', 'SQL注入', 'high', 'open', 'sql_injection', 'https://other.example.test/', 'p-other', 'admin-user', 'pending', 'L2', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert other vulnerability");
+    sqlx::query(
+        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev-private', 'scope-user', 'p-other', 'c-other', '', 'http', 'http_request', 'GET', 'https://other.example.test/', 200, 'sha', ?, '{}')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert evidence");
+    sqlx::query(
+        "INSERT INTO operation_evidence_bindings(evidence_id, vulnerability_id, role, note) VALUES ('ev-private', 'v-other', 'proof', '')",
+    )
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert binding");
+
+    let token = login(&app, "scopeuser", "scope-secret").await;
+    let (status, coverage) =
+        call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{coverage}");
+    assert_eq!(coverage["scope"], "user");
+    assert_eq!(coverage["scope_key"], "user:scope-user:global");
+    let injection = coverage["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["key"] == "injection")
+        .unwrap();
+    assert_eq!(injection["tool_execution_count"], 1, "{coverage}");
+    assert_eq!(injection["vulnerability_count"], 1, "{coverage}");
+
+    let (status, marked) = call(
+        &app,
+        Method::PUT,
+        "/api/methodology/coverage/marks",
+        Some(&token),
+        Some(json!({
+            "stage_key": "ssrf",
+            "not_applicable": true,
+            "reason": "当前范围没有 SSRF 面"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    sqlx::query(
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-ssrf', 'ssrf_probe', '{\"url\":\"https://own.example.test/\"}', 'completed', ?, 'scope-user', 'c-own')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert ssrf evidence");
+    let (status, coverage) =
+        call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{coverage}");
+    let ssrf = coverage["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["key"] == "ssrf")
+        .unwrap();
+    assert_eq!(ssrf["status"], "tested", "{coverage}");
+    assert_eq!(ssrf["not_applicable_reason"], "", "{coverage}");
+
+    let (status, denied) = call(
+        &app,
+        Method::DELETE,
+        "/api/evidence/ev-private/bind?vulnerability_id=v-other&role=proof",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    let binding_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operation_evidence_bindings WHERE evidence_id = 'ev-private' AND vulnerability_id = 'v-other'",
+    )
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("binding count");
+    assert_eq!(binding_count, 1, "out-of-scope unbind must not remove binding");
 }

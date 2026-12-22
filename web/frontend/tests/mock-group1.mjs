@@ -50,6 +50,18 @@ const assessmentTask = {
   project_id: 'p1', role: '', model: '', language: 'zh-CN', concurrency: 2,
   capability_policy: 'shadow', noise_profile: '', proxy_mode: 'inherit',
   status: 'running', revision: 3, tokens_used: 12345, review_count: 1,
+  authorization: {
+    authorized_targets: ['example.com'], authorizer: '示例授权人',
+    confirmed: true, confirmed_by: 'admin', confirmed_at: now,
+    scope_hash: 'abc123scopehash', current_scope_hash: 'abc123scopehash',
+    valid: true
+  },
+  acceptance_items: [
+    { id: 'a1', text: '确认高危漏洞', achieved: false, evidenceNote: '' },
+    { id: 'a2', text: '给出修复建议', achieved: false, evidenceNote: '' }
+  ],
+  time_budget_minutes: 240, cost_budget_cents: 50000, cost_currency: 'CNY',
+  cost_tracking: 'not_connected', cost_spent_cents: null,
   created_at: now, updated_at: now, steps: []
 };
 

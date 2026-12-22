@@ -1348,6 +1348,7 @@ export default function ChatPage() {
         footer={<Button onClick={() => setShowChain(false)}>关闭</Button>}>
         <AttackChainView
           chain={attackChain}
+          conversationId={conversationId}
           loading={chainLoading}
           error={chainError}
           regenerating={chainRegenerating}

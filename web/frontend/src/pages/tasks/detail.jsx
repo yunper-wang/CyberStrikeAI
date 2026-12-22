@@ -12,6 +12,10 @@ import {
   QueueStatusTag, SCHEDULE_MODE_OPTIONS, TaskStatusTag, agentModeLabel,
   hitlPolicyLabel, listOf, queueStats, scheduleModeLabel, useResource
 } from './shared.jsx';
+import { ScopeDisciplinePanel } from '../../components/ScopeDiscipline.jsx';
+import {
+  disciplineFromQueue, outOfScopeTargets
+} from '../../lib/scope-discipline.js';
 
 /**
  * 批量任务队列详情抽屉：子任务增删改/单条运行、队列启停/重跑/删除、
@@ -77,6 +81,13 @@ export default function QueueDetail({ queueId, canWrite, canDelete, onClose, onC
       setTaskError('请输入任务内容');
       toast.error('请修正标红的字段后再保存');
       document.getElementById('task-message')?.focus();
+      return;
+    }
+    const outside = queue?.authorizedTargets?.length
+      ? outOfScopeTargets([message], queue.authorizedTargets) : [];
+    if (outside.length) {
+      setTaskError(`目标不在授权范围内：${outside.join('、')}，已拦截`);
+      toast.error('子任务包含授权范围外目标，已拦截');
       return;
     }
     setTaskError('');
@@ -170,6 +181,22 @@ export default function QueueDetail({ queueId, canWrite, canDelete, onClose, onC
               <Alert tone="error">调度错误：{queue.lastScheduleError}</Alert>
             </div>
           ) : null}
+
+          <div style={{ margin: '14px 0' }}>
+            <ScopeDisciplinePanel discipline={disciplineFromQueue(queue)}
+              canWrite={canWrite} status={queue.status}
+              texts={tasks.map(task => task.message || '')}
+              onSave={async payload => {
+                await api.put(`/batch-tasks/${enc(queueId)}/scope-discipline`, payload);
+                detail.reload(true);
+                onChanged?.();
+              }}
+              onComplete={async () => {
+                await api.post(`/batch-tasks/${enc(queueId)}/complete`);
+                detail.reload(true);
+                onChanged?.();
+              }} />
+          </div>
 
           <Toolbar>
             {canWrite && queue.status !== 'running' ? (

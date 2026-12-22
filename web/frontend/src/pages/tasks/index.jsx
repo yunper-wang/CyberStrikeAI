@@ -14,6 +14,10 @@ import {
   listOf, useResource
 } from './shared.jsx';
 import QueueDetail from './detail.jsx';
+import { AuthorizationTag, ScopeDisciplineFields } from '../../components/ScopeDiscipline.jsx';
+import {
+  disciplineFromQueue, payloadFromForm, validateDisciplineForm
+} from '../../lib/scope-discipline.js';
 
 /**
  * 任务管理：批量任务队列（列表/新建/启动/暂停/重跑/删除，进度按子任务
@@ -246,7 +250,12 @@ function QueueList({ query, patch }) {
               },
               {
                 key: 'status', label: '状态', width: 150,
-                render: r => <QueueStatusTag queue={r} />
+                render: r => (
+                  <span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+                    <QueueStatusTag queue={r} />
+                    <AuthorizationTag discipline={disciplineFromQueue(r)} />
+                  </span>
+                )
               },
               {
                 key: 'progress', label: '进度', width: 230, sortable: false,
@@ -391,7 +400,12 @@ function QueueForm({ onClose, onCreated }) {
   const [form, setForm] = useState({
     title: '', tasksText: '', role: '', projectId: '', collectionId: '',
     agentMode: 'single', hitlPolicy: '', scheduleMode: 'manual',
-    cronExpr: '', concurrency: 1, executeNow: false
+    cronExpr: '', concurrency: 1, executeNow: false,
+    discipline: {
+      targetsText: '', authorizer: '', confirmed: false,
+      acceptanceItems: [{ id: 'a1', text: '', achieved: false, evidenceNote: '' }],
+      timeBudgetMinutes: 0, costBudgetYuan: 0
+    }
   });
   const [saving, setSaving] = useState(false);
   const [errors, setErrors] = useState({});
@@ -399,7 +413,12 @@ function QueueForm({ onClose, onCreated }) {
   const initialForm = {
     title: '', tasksText: '', role: '', projectId: '', collectionId: '',
     agentMode: 'single', hitlPolicy: '', scheduleMode: 'manual',
-    cronExpr: '', concurrency: 1, executeNow: false
+    cronExpr: '', concurrency: 1, executeNow: false,
+    discipline: {
+      targetsText: '', authorizer: '', confirmed: false,
+      acceptanceItems: [{ id: 'a1', text: '', achieved: false, evidenceNote: '' }],
+      timeBudgetMinutes: 0, costBudgetYuan: 0
+    }
   };
   const dirty = JSON.stringify(form) !== JSON.stringify(initialForm);
   const requestClose = () => {
@@ -455,11 +474,21 @@ function QueueForm({ onClose, onCreated }) {
       nextErrors.concurrency = '并发数需在 1–8 之间，已按范围钳制，请确认';
       update({ concurrency: Math.min(8, Math.max(1, rawConcurrency || 1)) });
     }
+    const disciplineCheck = validateDisciplineForm(form.discipline, tasks);
+    if (Object.keys(disciplineCheck.errors).length) {
+      nextErrors.discipline = disciplineCheck.errors;
+    }
+    if (!form.discipline.confirmed) {
+      nextErrors.discipline = {
+        ...(nextErrors.discipline || {}),
+        confirmed: '请勾选授权确认后再创建'
+      };
+    }
     setErrors(nextErrors);
     const firstKey = ['tasksText', 'cronExpr', 'concurrency'].find(k => nextErrors[k]);
-    if (firstKey) {
+    if (firstKey || nextErrors.discipline) {
       toast.error('请修正标红的字段后再创建');
-      document.getElementById(`task-${firstKey}`)?.focus();
+      if (firstKey) document.getElementById(`task-${firstKey}`)?.focus();
       return;
     }
     const concurrency = rawConcurrency;
@@ -476,7 +505,8 @@ function QueueForm({ onClose, onCreated }) {
         scheduleMode: form.scheduleMode === 'cron' ? 'cron' : 'manual',
         cronExpr: form.scheduleMode === 'cron' ? form.cronExpr.trim() : '',
         concurrency,
-        executeNow: Boolean(form.executeNow)
+        executeNow: Boolean(form.executeNow),
+        ...payloadFromForm(form.discipline, disciplineCheck.targets)
       });
       toast.success('批量任务队列已创建');
       onCreated(payload);
@@ -561,8 +591,16 @@ function QueueForm({ onClose, onCreated }) {
           </Field>
         ) : null}
       </div>
-      <Switch checked={form.executeNow} onChange={v => update({ executeNow: v })}
-        ariaLabel="创建后立即执行" label="创建后立即执行" />
+      <ScopeDisciplineFields value={form.discipline} errors={errors.discipline || {}}
+        idPrefix="task-scope"
+        onChange={discipline => {
+          update({ discipline });
+          setErrors(prev => ({ ...prev, discipline: undefined }));
+        }} />
+      <div style={{ marginTop: 14 }}>
+        <Switch checked={form.executeNow} onChange={v => update({ executeNow: v })}
+          ariaLabel="创建后立即执行" label="创建后立即执行" />
+      </div>
       <Confirm open={confirmClose} title="放弃未保存的修改？" danger
         confirmLabel="放弃修改"
         message="新建任务表单有未保存的修改，关闭后将丢失。确定放弃吗？"

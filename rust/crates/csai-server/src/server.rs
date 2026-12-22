@@ -582,7 +582,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/evidence/{id}/bind",
-            post(crate::evidence::bind_evidence),
+            post(crate::evidence::bind_evidence).delete(crate::evidence::unbind_evidence),
         )
         .route(
             "/api/tool-guard",
@@ -1073,6 +1073,18 @@ pub fn router(state: AppState) -> Router {
             post(set_vulnerability_verification),
         )
         .route(
+            "/api/vulnerabilities/{id}/lineage",
+            get(crate::methodology::vulnerability_lineage),
+        )
+        .route(
+            "/api/methodology/coverage",
+            get(crate::methodology::get_coverage),
+        )
+        .route(
+            "/api/methodology/coverage/marks",
+            axum::routing::put(crate::methodology::put_coverage_mark),
+        )
+        .route(
             "/api/conversations",
             get(list_conversations).post(create_conversation),
         )
@@ -1201,6 +1213,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/batch-tasks/{queue_id}/schedule",
             axum::routing::put(update_batch_queue_schedule),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/scope-discipline",
+            axum::routing::put(update_batch_queue_discipline),
+        )
+        .route(
+            "/api/batch-tasks/{queue_id}/complete",
+            post(complete_batch_queue),
         )
         .route(
             "/api/batch-tasks/{queue_id}/schedule-enabled",
@@ -1990,6 +2010,40 @@ struct BatchQueueRequest {
     concurrency: Option<i64>,
     #[serde(default)]
     execute_now: bool,
+    // 目标与范围纪律（增强第二批）；缺省 = 未确认草稿，不得启动。
+    #[serde(default)]
+    authorized_targets: Vec<String>,
+    #[serde(default)]
+    authorizer: String,
+    #[serde(default)]
+    authorization_confirmed: bool,
+    #[serde(default)]
+    acceptance_items: Value,
+    #[serde(default)]
+    time_budget_minutes: i64,
+    #[serde(default)]
+    cost_budget_cents: i64,
+    #[serde(default)]
+    cost_currency: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UpdateBatchDisciplineRequest {
+    #[serde(default)]
+    authorized_targets: Vec<String>,
+    #[serde(default)]
+    authorizer: String,
+    #[serde(default)]
+    authorization_confirmed: bool,
+    #[serde(default)]
+    acceptance_items: Value,
+    #[serde(default)]
+    time_budget_minutes: i64,
+    #[serde(default)]
+    cost_budget_cents: i64,
+    #[serde(default)]
+    cost_currency: String,
 }
 
 #[derive(Debug, Deserialize, Default)]

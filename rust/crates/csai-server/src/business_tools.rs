@@ -554,7 +554,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         business_spec(
             "batch_task_create",
-            "Create a batch task queue, optionally starting it immediately.",
+            "Create a batch task queue, optionally starting it immediately. Starting requires confirmed authorization scope: authorized_targets, authorizer, authorization_confirmed=true and acceptance_items; without confirmation the queue is created unconfirmed and cannot start.",
             object(
                 json!({
                     "title": string(),
@@ -568,7 +568,13 @@ pub fn specs() -> Vec<ToolSpec> {
                     "execute_now": boolean(),
                     "project_id": string(),
                     "collection_id": string(),
-                    "concurrency": integer()
+                    "concurrency": integer(),
+                    "authorized_targets": strings(),
+                    "authorizer": string(),
+                    "authorization_confirmed": boolean(),
+                    "acceptance_items": strings(),
+                    "time_budget_minutes": integer(),
+                    "cost_budget_cents": integer()
                 }),
                 &[],
             ),

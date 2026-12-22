@@ -463,3 +463,105 @@ describe('vuln verification: 存量兜底与证据不足', () => {
     }
   });
 });
+
+/* ---------------- 目标与范围纪律（增强第二批） ---------------- */
+import {
+  disciplineFromAssessment, disciplineFromQueue, extractTargets,
+  missingAcceptance, outOfScopeTargets, parseTargetsText, targetInScope,
+  validateDisciplineForm
+} from '../src/lib/scope-discipline.js';
+
+describe('scope-discipline: 范围匹配与越界拦截', () => {
+  test('裸域名只授权本身，通配含子域，CIDR 与端口/路径受限', () => {
+    const authorized = ['example.com', '*.internal.example.org',
+      'https://app.example.net:8443/admin', '10.0.0.0/24'];
+    assert.equal(targetInScope('https://example.com/login', authorized), true);
+    assert.equal(targetInScope('https://sub.example.com/', authorized), false);
+    assert.equal(targetInScope('https://a.internal.example.org/', authorized), true);
+    assert.equal(targetInScope('https://app.example.net:8443/admin/x', authorized), true);
+    assert.equal(targetInScope('https://app.example.net:8443/public', authorized), false);
+    assert.equal(targetInScope('10.0.0.9', authorized), true);
+    assert.equal(targetInScope('10.0.1.9', authorized), false);
+  });
+
+  test('非法授权条目整体拒绝并指出条目', () => {
+    assert.match(parseTargetsText('example.com\n*').error, /不接受全通配/);
+    assert.match(parseTargetsText('ftp://example.com').error, /不支持的协议/);
+    assert.match(parseTargetsText('10.0.0.0/24/extra').error, /CIDR 前缀长度不合法/);
+    assert.deepEqual(parseTargetsText('EXAMPLE.com\nexample.com').targets, ['example.com']);
+  });
+
+  test('文本提取忽略邮箱与文件名，越界指出目标', () => {
+    assert.deepEqual(
+      extractTargets('查 https://example.com/a，联系 a@example.com，见 report.txt'),
+      ['https://example.com/a']);
+    assert.deepEqual(
+      outOfScopeTargets(['访问 https://outside.example.org/x'], ['example.com']),
+      ['https://outside.example.org/x']);
+    assert.deepEqual(
+      extractTargets('检查【https://example.com/a】与（https://b.example.com/）'),
+      ['https://example.com/a', 'https://b.example.com']);
+  });
+
+  test('表单校验：缺授权人/验收/越界分别报错', () => {
+    const { errors } = validateDisciplineForm({
+      targetsText: 'example.com', authorizer: '', confirmed: true,
+      acceptanceItems: [], timeBudgetMinutes: 0, costBudgetYuan: 0
+    }, ['https://outside.example.org/']);
+    assert.ok(errors.authorizer);
+    assert.ok(errors.acceptanceItems);
+    assert.match(errors.outside, /outside\.example\.org/);
+    const tooLarge = validateDisciplineForm({
+      targetsText: 'example.com', authorizer: '授权人', confirmed: true,
+      acceptanceItems: [{ id: 'a1', text: '完成', achieved: false }],
+      timeBudgetMinutes: 0, costBudgetYuan: 100000001
+    });
+    assert.match(tooLarge.errors.costBudgetYuan, /100000000/);
+  });
+
+  test('存量默认未确认，验收缺项列明', () => {
+    assert.equal(disciplineFromQueue({}).valid, false);
+    assert.equal(disciplineFromQueue({}).legacy, true);
+    const deep = disciplineFromAssessment({ criteria: '条目一\n条目二' });
+    assert.equal(deep.valid, false);
+    assert.deepEqual(missingAcceptance(deep.acceptanceItems), ['条目一', '条目二']);
+  });
+});
+
+/* ---------------- 方法论覆盖与血缘（增强第三批） ---------------- */
+import {
+  lineageGaps, stageCountsText, stageStatusMeta, summarizeCoverage
+} from '../src/lib/methodology.js';
+
+describe('methodology: 覆盖汇总与血缘缺口', () => {
+  test('汇总按 stages 实际状态计数，不适用不进分母', () => {
+    const summary = summarizeCoverage({
+      stages: [
+        { status: 'tested' }, { status: 'tested' },
+        { status: 'untested' }, { status: 'not_applicable' },
+        { status: 'bogus' }
+      ]
+    });
+    assert.deepEqual(summary, {
+      total: 5, tested: 2, untested: 2, notApplicable: 1,
+      applicable: 4, percent: 50
+    });
+    assert.equal(summarizeCoverage(null).percent, null);
+    assert.equal(stageStatusMeta('tested').label, '测过');
+    assert.equal(stageStatusMeta('bogus').label, '未测');
+  });
+  test('阶段计数文案：无记录明示，有记录分项计数', () => {
+    assert.equal(stageCountsText({}), '无工具执行/漏洞/证据记录');
+    assert.equal(stageCountsText({
+      tool_execution_count: 2, vulnerability_count: 1, bound_evidence_count: 3
+    }), '工具执行 2 · 漏洞 1 · 绑定证据 3');
+  });
+  test('血缘缺口逐项列明，不把无记录包装成已留痕', () => {
+    assert.deepEqual(lineageGaps({
+      conversation: null, project: { id: 'p1' }, assessment_source: null,
+      bound_evidence: [], tool_executions: [{ id: 'e1' }],
+      attack_chain_nodes: []
+    }), ['来源会话无记录', '深度测评来源无记录', '未绑定流量/工具执行证据', '攻击链节点无记录']);
+    assert.deepEqual(lineageGaps(null), []);
+  });
+});

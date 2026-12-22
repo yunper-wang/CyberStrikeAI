@@ -41,7 +41,6 @@ export function AssessmentStatusTag({ status }) {
           ? 'warning' : 'neutral';
   return <Tag tone={tone} dot>{label}</Tag>;
 }
-
 const ENUM_LABELS = {
   target: '目标', service: '服务', credential: '凭据', vulnerability: '漏洞',
   note: '备注', other: '其他', host: '主机', domain: '域名', ip: 'IP',
@@ -770,11 +769,12 @@ export function FindingsTab({ id, canWrite }) {
 }
 
 /* ================= 验收 ================= */
-export function AcceptanceTab({ id, canWrite, initialCriterion }) {
+export function AcceptanceTab({ id, canWrite, initialCriterion, task, onChanged, control }) {
   const toast = useToast();
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState({
-    factIds: '', receiptIds: '', needsReview: false, reviewNote: ''
+    factIds: '', receiptIds: '', needsReview: false, reviewNote: '',
+    achieved: false, evidenceNote: ''
   });
   const [saving, setSaving] = useState(false);
   const [linking, setLinking] = useState(false);
@@ -806,7 +806,9 @@ export function AcceptanceTab({ id, canWrite, initialCriterion }) {
       factIds: (row.fact_ids || (row.facts || []).map(f => f.id || f)).join(', '),
       receiptIds: (row.receipt_ids || (row.receipts || []).map(r => r.id || r)).join(', '),
       needsReview: Boolean(row.needs_review),
-      reviewNote: row.review_note || ''
+      reviewNote: row.review_note || '',
+      achieved: Boolean(row.achieved),
+      evidenceNote: row.evidence_note || ''
     });
     setSources(null);
   };
@@ -834,7 +836,18 @@ export function AcceptanceTab({ id, canWrite, initialCriterion }) {
           needs_review: form.needsReview,
           review_note: form.reviewNote.trim()
         });
-      toast.success('已保存验收关联');
+      if (control && task) {
+        const items = rows.map(row => ({
+          id: `a${row.number ?? row.id}`,
+          text: row.text || row.criterion || row.title || '',
+          achieved: row === editing ? form.achieved : Boolean(row.achieved),
+          evidenceNote: row === editing ? form.evidenceNote.trim() : (row.evidence_note || '')
+        })).filter(item => item.text);
+        const result = await control('acceptance-items', { acceptance_items: items });
+        if (!result) throw new Error('保存验收达成状态失败');
+        onChanged?.();
+      }
+      toast.success('已保存验收关联与达成状态');
       setEditing(null);
       reload();
     } catch (err) {
@@ -860,7 +873,10 @@ export function AcceptanceTab({ id, canWrite, initialCriterion }) {
   return (
     <Card pad>
       <Toolbar>
-        <span className="muted small">验收条件与证据关联</span>
+        <span className="muted small">
+          验收条件与证据关联 · 已达成 {rows.filter(r => r.achieved).length}/{rows.length}
+          （未全部达成不能标记完成）
+        </span>
         <Toolbar.Spacer />
         {canWrite ? (
           <Button icon="branch" loading={linking} onClick={autoLink}>自动关联证据</Button>
@@ -884,6 +900,20 @@ export function AcceptanceTab({ id, canWrite, initialCriterion }) {
             {
               key: 'state', label: '证据状态', width: 130,
               render: row => <AssessmentStatusTag status={row.state || row.status} />
+            },
+            {
+              key: 'achieved', label: '达成', width: 150,
+              render: row => (
+                <span>
+                  <Tag tone={row.achieved ? 'success' : 'neutral'} dot>
+                    {row.achieved ? '已达成' : '未达成'}
+                  </Tag>
+                  {row.evidence_note ? (
+                    <span className="muted small ellipsis" style={{ display: 'block' }}
+                      title={row.evidence_note}>{row.evidence_note}</span>
+                  ) : null}
+                </span>
+              )
             },
             {
               key: 'facts', label: '关联事实', width: 100, numeric: true,
@@ -926,6 +956,15 @@ export function AcceptanceTab({ id, canWrite, initialCriterion }) {
         <p style={{ marginTop: 0 }}>
           {editing?.criterion || editing?.title || titleOf(editing || {})}
         </p>
+        <Field label="目标达成">
+          <Checkbox checked={form.achieved} label="该验收条目已达成"
+            onChange={v => setForm({ ...form, achieved: v })} />
+        </Field>
+        <Field label="证据说明">
+          <Textarea rows={2} value={form.evidenceNote}
+            placeholder="达成依据：事实/回执/报告位置"
+            onChange={e => setForm({ ...form, evidenceNote: e.target.value })} />
+        </Field>
         <Field label="关联事实 ID（逗号或空格分隔）">
           <Textarea rows={2} value={form.factIds}
             onChange={e => setForm({ ...form, factIds: e.target.value })} />

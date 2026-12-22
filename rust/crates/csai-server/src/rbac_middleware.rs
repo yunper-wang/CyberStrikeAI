@@ -96,6 +96,8 @@ pub(crate) fn permission_for_request(method: &Method, matched_path: &str) -> Opt
     Some(match path {
         "/evidence/request" | "/evidence/import" => "agent:execute",
         "/evidence/{id}/bind" => "vulnerability:write",
+        "/methodology/coverage" => "vulnerability:read",
+        "/methodology/coverage/marks" => "vulnerability:write",
         _ if path.starts_with("/evidence") => {
             if *method == Method::DELETE {
                 "monitor:delete"

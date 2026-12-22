@@ -26,6 +26,104 @@ pub(super) fn parse_stored_schedule_time(value: &str) -> Option<chrono::DateTime
         .map(|naive| naive.and_utc())
 }
 
+
+/* ---------- 目标与范围纪律（增强第二批） ---------- */
+
+pub(super) fn discipline_actor(session: &Session) -> String {
+    if session.user.display_name.trim().is_empty() {
+        session.user.username.clone()
+    } else {
+        session.user.display_name.clone()
+    }
+}
+
+pub(super) struct DisciplineInput<'a> {
+    pub authorized_targets: &'a [String],
+    pub authorizer: &'a str,
+    pub authorization_confirmed: bool,
+    pub acceptance_items: &'a Value,
+    pub time_budget_minutes: i64,
+    pub cost_budget_cents: i64,
+    pub cost_currency: &'a str,
+    pub existing: Option<&'a crate::scope_guard::ScopeDiscipline>,
+    pub actor: &'a str,
+}
+
+pub(super) fn build_discipline(
+    input: DisciplineInput<'_>,
+) -> Result<crate::scope_guard::ScopeDiscipline, ApiError> {
+    crate::scope_guard::build_discipline(
+        input.authorized_targets,
+        input.authorizer,
+        input.authorization_confirmed,
+        input.acceptance_items,
+        input.time_budget_minutes,
+        input.cost_budget_cents,
+        input.cost_currency,
+        input.existing,
+        input.actor,
+        &crate::db::sqlite_time_now(),
+    )
+    .map_err(ApiError::BadRequest)
+}
+
+/// 启动/继续闸门：授权确认有效 + 子任务目标不越界 + 时间预算未超限。fail-closed。
+pub(super) fn ensure_queue_can_run(queue: &BatchQueue) -> Result<(), ApiError> {
+    let discipline = queue.discipline();
+    if !discipline.authorization_valid() {
+        return Err(ApiError::Conflict(
+            "授权范围未确认：请先在「目标与范围」中填写授权目标清单与授权人并勾选确认，范围变更后需重新确认".into(),
+        ));
+    }
+    let texts: Vec<&str> = queue.tasks.iter().map(|task| task.message.as_str()).collect();
+    let outside = crate::scope_guard::out_of_scope_targets(&texts, &discipline.authorized_targets);
+    if !outside.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "子任务包含授权范围外目标：{}，已拦截启动",
+            outside.join("、")
+        )));
+    }
+    if let Some(reason) = time_budget_exceeded(queue) {
+        return Err(ApiError::Conflict(reason));
+    }
+    Ok(())
+}
+
+pub(super) fn time_budget_exceeded(queue: &BatchQueue) -> Option<String> {
+    if queue.time_budget_minutes <= 0 {
+        return None;
+    }
+    let started = queue.started_at.as_deref().and_then(parse_stored_schedule_time)?;
+    let elapsed_minutes = (Utc::now() - started).num_minutes();
+    if elapsed_minutes >= queue.time_budget_minutes {
+        Some(format!(
+            "时间预算已超限：上限 {} 分钟，已运行约 {} 分钟；请提高预算或结束任务",
+            queue.time_budget_minutes, elapsed_minutes
+        ))
+    } else {
+        None
+    }
+}
+
+pub(super) fn ensure_message_in_scope(
+    queue: &BatchQueue,
+    message: &str,
+) -> Result<(), ApiError> {
+    if queue.authorized_targets.is_empty() {
+        return Ok(());
+    }
+    let outside =
+        crate::scope_guard::out_of_scope_targets(&[message], &queue.authorized_targets);
+    if outside.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "目标不在授权范围内：{}，已拦截",
+            outside.join("、")
+        )))
+    }
+}
+
 pub fn start_batch_scheduler(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
@@ -74,6 +172,13 @@ pub async fn run_batch_scheduler_tick(state: &AppState) {
             continue;
         };
         if next > now {
+            continue;
+        }
+        if let Err(error) = ensure_queue_can_run(&queue) {
+            let _ = state
+                .db
+                .set_batch_queue_schedule_error(&queue.id, &error.to_string())
+                .await;
             continue;
         }
         let next_run_at = match compute_next_run_at(expression) {
@@ -315,6 +420,14 @@ pub(super) fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_
             if queue.status != "running" {
                 return;
             }
+            if let Err(error) = ensure_queue_can_run(&queue) {
+                // 授权失效/越界/预算超限：暂停并保留待处理子任务，不假装完成。
+                let _ = state
+                    .db
+                    .finish_batch_queue(&queue_id, "paused", &error.to_string())
+                    .await;
+                return;
+            }
             let owner = match state.db.find_user_for_auth_by_id(&owner_user_id).await {
                 Ok(Some(user)) if user.enabled => user,
                 _ => {
@@ -342,18 +455,32 @@ pub(super) fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_
                 return;
             };
             if tasks.is_empty() {
-                let summary = state
-                    .db
-                    .get_batch_queue(&queue_id)
-                    .await
-                    .ok()
-                    .flatten()
+                let current = state.db.get_batch_queue(&queue_id).await.ok().flatten();
+                let summary = current
+                    .as_ref()
                     .map(|current| batch_terminal_summary(&current.tasks))
                     .unwrap_or_default();
-                let _ = state
-                    .db
-                    .finish_batch_queue(&queue_id, "completed", &summary)
-                    .await;
+                // 验收闸门：条目未全达成不许标记完成，转暂停并说明缺哪几条。
+                let missing = current
+                    .as_ref()
+                    .map(|current| current.discipline().missing_acceptance())
+                    .unwrap_or_default();
+                if missing.is_empty() {
+                    let _ = state
+                        .db
+                        .finish_batch_queue(&queue_id, "completed", &summary)
+                        .await;
+                } else {
+                    let reason = format!(
+                        "子任务已执行完毕，但目标验收未达成（缺 {} 条：{}），未标记完成；逐条勾选达成并填写证据说明后可标记完成",
+                        missing.len(),
+                        missing.join("；")
+                    );
+                    let _ = state
+                        .db
+                        .finish_batch_queue(&queue_id, "paused", &reason)
+                        .await;
+                }
                 return;
             }
             let hitl = match batch_hitl_request(&queue.hitl_policy) {
@@ -581,6 +708,35 @@ pub(crate) async fn execute_batch_tool(
                     .get("execute_now")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                authorized_targets: arguments
+                    .get("authorized_targets")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                authorizer: batch_tool_string(arguments, "authorizer"),
+                authorization_confirmed: arguments
+                    .get("authorization_confirmed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                acceptance_items: arguments
+                    .get("acceptance_items")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                time_budget_minutes: arguments
+                    .get("time_budget_minutes")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                cost_budget_cents: arguments
+                    .get("cost_budget_cents")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                cost_currency: batch_tool_string(arguments, "cost_currency"),
             };
             create_batch_queue(State(state_for_call), authenticated, Json(request))
                 .await
@@ -810,6 +966,35 @@ pub(super) async fn create_batch_queue(
     } else {
         None
     };
+    let discipline = build_discipline(DisciplineInput {
+        authorized_targets: &payload.authorized_targets,
+        authorizer: &payload.authorizer,
+        authorization_confirmed: payload.authorization_confirmed,
+        acceptance_items: &payload.acceptance_items,
+        time_budget_minutes: payload.time_budget_minutes,
+        cost_budget_cents: payload.cost_budget_cents,
+        cost_currency: &payload.cost_currency,
+        existing: None,
+        actor: &discipline_actor(&authenticated.0),
+    })?;
+    if !discipline.authorized_targets.is_empty() {
+        let texts: Vec<&str> = tasks.iter().map(String::as_str).collect();
+        let outside = crate::scope_guard::out_of_scope_targets(
+            &texts,
+            &discipline.authorized_targets,
+        );
+        if !outside.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "子任务包含授权范围外目标：{}，已拦截创建",
+                outside.join("、")
+            )));
+        }
+    }
+    if payload.execute_now && !discipline.authorization_valid() {
+        return Err(ApiError::BadRequest(
+            "授权范围未确认，不能创建后立即执行：请填写授权目标清单与授权人并勾选确认".into(),
+        ));
+    }
     let queue = state
         .db
         .create_batch_queue(&NewBatchQueue {
@@ -829,6 +1014,7 @@ pub(super) async fn create_batch_queue(
             concurrency: payload.concurrency.unwrap_or(1).clamp(1, 8),
             owner_user_id: authenticated.0.user.id.clone(),
             tasks,
+            discipline,
         })
         .await?;
     let mut started = false;
@@ -905,6 +1091,12 @@ pub(super) async fn start_batch_queue(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "tasks:write")?;
     ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    ensure_queue_can_run(&queue)?;
     let owner = batch_queue_owner(&state, &queue_id).await?;
     if !state.db.begin_batch_queue(&queue_id).await? {
         return Err(ApiError::Conflict("batch queue is already running".into()));
@@ -924,6 +1116,13 @@ pub(super) async fn rerun_batch_queue(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "tasks:write")?;
     ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let mut queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    queue.started_at = None; // 重跑重新计时
+    ensure_queue_can_run(&queue)?;
     if !state.db.reset_batch_queue(&queue_id).await? {
         return Err(ApiError::Conflict(
             "only completed or cancelled queues can be rerun".into(),
@@ -1112,6 +1311,12 @@ pub(super) async fn add_batch_task(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "tasks:write")?;
     ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let existing = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    ensure_message_in_scope(&existing, payload.message.trim())?;
     let task = state
         .db
         .add_batch_task(&queue_id, payload.message.trim())
@@ -1136,6 +1341,12 @@ pub(super) async fn update_batch_task(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "tasks:write")?;
     ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let existing = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    ensure_message_in_scope(&existing, payload.message.trim())?;
     if !state
         .db
         .update_batch_task_message(&queue_id, &task_id, payload.message.trim())
@@ -1190,6 +1401,7 @@ pub(super) async fn run_single_batch_task(
             "cannot run a single task while the queue is running".into(),
         ));
     }
+    ensure_queue_can_run(&queue)?;
     if !state.db.reset_batch_task(&queue_id, &task_id).await? {
         return Err(ApiError::NotFound("batch task not found".into()));
     }
@@ -1255,3 +1467,127 @@ pub(super) async fn run_single_batch_task(
     })))
 }
 
+
+/// 更新目标与范围纪律。范围/授权人变更且未勾选确认时确认失效（启动被拦截）；
+/// 新范围覆盖不了既有子任务目标时拒绝保存并指出越界目标。
+pub(super) async fn update_batch_queue_discipline(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+    Json(payload): Json<UpdateBatchDisciplineRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    if queue.status == "running" {
+        return Err(ApiError::Conflict(
+            "队列运行中不能变更授权范围，请先暂停".into(),
+        ));
+    }
+    let existing = queue.discipline();
+    let discipline = build_discipline(DisciplineInput {
+        authorized_targets: &payload.authorized_targets,
+        authorizer: &payload.authorizer,
+        authorization_confirmed: payload.authorization_confirmed,
+        acceptance_items: &payload.acceptance_items,
+        time_budget_minutes: payload.time_budget_minutes,
+        cost_budget_cents: payload.cost_budget_cents,
+        cost_currency: &payload.cost_currency,
+        existing: Some(&existing),
+        actor: &discipline_actor(&authenticated.0),
+    })?;
+    if discipline.authorized_targets.is_empty() {
+        return Err(ApiError::BadRequest(
+            "授权范围不能为空：请填写授权目标清单".into(),
+        ));
+    }
+    let texts: Vec<&str> = queue.tasks.iter().map(|task| task.message.as_str()).collect();
+    let outside =
+        crate::scope_guard::out_of_scope_targets(&texts, &discipline.authorized_targets);
+    if !outside.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "既有子任务包含新授权范围外目标：{}，请先修改子任务或扩大授权范围",
+            outside.join("、")
+        )));
+    }
+    if !state
+        .db
+        .update_batch_queue_discipline(&queue_id, &discipline)
+        .await?
+    {
+        return Err(ApiError::Conflict("队列状态已变化，请刷新后重试".into()));
+    }
+    // 已完成队列若验收被取消达成，退回暂停，不保留假完成。
+    let missing = discipline.missing_acceptance();
+    if queue.status == "completed" && !missing.is_empty() {
+        let _ = sqlx::query(
+            "UPDATE batch_task_queues SET status = 'paused', completed_at = NULL, last_run_error = ? WHERE id = ? AND status = 'completed'",
+        )
+        .bind(format!(
+            "验收条目被取消达成（缺 {} 条：{}），已退回未完成",
+            missing.len(),
+            missing.join("；")
+        ))
+        .bind(&queue_id)
+        .execute(state.db.pool())
+        .await;
+    }
+    let updated = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({ "queue": updated })))
+}
+
+/// 手动标记完成：验收条目未全达成拒绝，并说明缺哪几条。
+pub(super) async fn complete_batch_queue(
+    State(state): State<AppState>,
+    authenticated: Authenticated,
+    Path(queue_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&authenticated.0, "tasks:write")?;
+    ensure_batch_access(&state, &authenticated.0, &queue_id).await?;
+    let queue = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    if queue.status == "running" {
+        return Err(ApiError::Conflict("队列运行中不能标记完成".into()));
+    }
+    if queue.status == "completed" {
+        return Ok(Json(json!({ "queue": queue, "message": "队列已是完成状态" })));
+    }
+    let missing = queue.discipline().missing_acceptance();
+    if !missing.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "目标验收未达成，不能标记完成（缺 {} 条：{}）",
+            missing.len(),
+            missing.join("；")
+        )));
+    }
+    let open = queue
+        .tasks
+        .iter()
+        .filter(|task| matches!(task.status.as_str(), "pending" | "running"))
+        .count();
+    if open > 0 {
+        return Err(ApiError::Conflict(format!(
+            "仍有 {open} 个子任务待执行/运行中，不能标记完成"
+        )));
+    }
+    if !state.db.mark_batch_queue_completed(&queue_id).await? {
+        return Err(ApiError::Conflict("队列状态已变化，请刷新后重试".into()));
+    }
+    let updated = state
+        .db
+        .get_batch_queue(&queue_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
+    Ok(Json(json!({ "queue": updated, "message": "队列已标记完成" })))
+}

@@ -3,6 +3,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::db::{Database, DatabaseError, sqlite_time_now};
+use crate::scope_guard::{AcceptanceItem, ScopeDiscipline};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +58,24 @@ pub struct BatchQueue {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
     pub current_index: i64,
+    // 目标与范围纪律（增强第二批）；旧队列默认未确认。
+    pub authorized_targets: Vec<String>,
+    pub authorizer: String,
+    pub authorization_confirmed: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub authorization_confirmed_by: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub authorization_confirmed_at: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub scope_hash: String,
+    pub current_scope_hash: String,
+    pub acceptance_items: Vec<AcceptanceItem>,
+    pub time_budget_minutes: i64,
+    pub cost_budget_cents: i64,
+    pub cost_currency: String,
+    /// 花费无真实计费源：恒为 not_connected，实际花费为 null，不估算冒充。
+    pub cost_tracking: String,
+    pub cost_spent_cents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,6 +98,7 @@ pub struct NewBatchQueue {
     pub concurrency: i64,
     pub owner_user_id: String,
     pub tasks: Vec<String>,
+    pub discipline: ScopeDiscipline,
 }
 
 impl Database {
@@ -106,8 +126,12 @@ impl Database {
             INSERT INTO batch_task_queues
                 (id, title, role, agent_mode, hitl_policy, schedule_mode, cron_expr,
                  next_run_at, schedule_enabled, project_id, concurrency, status,
-                 created_at, current_index, owner_user_id, collection_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'pending', ?, 0, ?, ?)
+                 created_at, current_index, owner_user_id, collection_id,
+                 authorized_targets, authorizer, authorization_confirmed,
+                 authorization_confirmed_by, authorization_confirmed_at, scope_hash,
+                 acceptance_items, time_budget_minutes, cost_budget_cents, cost_currency)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'pending', ?, 0, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -123,6 +147,16 @@ impl Database {
         .bind(&now)
         .bind(&input.owner_user_id)
         .bind(&input.collection_id)
+        .bind(serde_json::to_string(&input.discipline.authorized_targets).unwrap_or_else(|_| "[]".into()))
+        .bind(&input.discipline.authorizer)
+        .bind(i64::from(input.discipline.authorization_confirmed))
+        .bind(&input.discipline.authorization_confirmed_by)
+        .bind(&input.discipline.authorization_confirmed_at)
+        .bind(&input.discipline.scope_hash)
+        .bind(serde_json::to_string(&input.discipline.acceptance_items).unwrap_or_else(|_| "[]".into()))
+        .bind(input.discipline.time_budget_minutes)
+        .bind(input.discipline.cost_budget_cents)
+        .bind(if input.discipline.cost_currency.trim().is_empty() { "CNY" } else { input.discipline.cost_currency.trim() })
         .execute(&mut *transaction)
         .await?;
         for message in &input.tasks {
@@ -433,6 +467,8 @@ impl Database {
             WHERE id = ?
               AND schedule_mode = 'cron'
               AND schedule_enabled = 1
+              AND authorization_confirmed = 1
+              AND COALESCE(scope_hash, '') <> ''
               AND status NOT IN ('running', 'paused', 'cancelled')
             "#,
         )
@@ -741,7 +777,60 @@ impl Database {
     }
 }
 
+impl Database {
+    /// 更新目标与范围纪律（授权范围/验收/预算）。运行中队列由调用方拒绝。
+    pub async fn update_batch_queue_discipline(
+        &self,
+        id: &str,
+        discipline: &ScopeDiscipline,
+    ) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query(
+            r#"
+            UPDATE batch_task_queues
+            SET authorized_targets = ?, authorizer = ?, authorization_confirmed = ?,
+                authorization_confirmed_by = ?, authorization_confirmed_at = ?,
+                scope_hash = ?, acceptance_items = ?, time_budget_minutes = ?,
+                cost_budget_cents = ?, cost_currency = ?
+            WHERE id = ? AND status != 'running'
+            "#,
+        )
+        .bind(serde_json::to_string(&discipline.authorized_targets).unwrap_or_else(|_| "[]".into()))
+        .bind(&discipline.authorizer)
+        .bind(i64::from(discipline.authorization_confirmed))
+        .bind(&discipline.authorization_confirmed_by)
+        .bind(&discipline.authorization_confirmed_at)
+        .bind(&discipline.scope_hash)
+        .bind(serde_json::to_string(&discipline.acceptance_items).unwrap_or_else(|_| "[]".into()))
+        .bind(discipline.time_budget_minutes)
+        .bind(discipline.cost_budget_cents)
+        .bind(if discipline.cost_currency.trim().is_empty() {
+            "CNY"
+        } else {
+            discipline.cost_currency.trim()
+        })
+        .bind(id)
+        .execute(self.pool())
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// 手动标记完成（验收闸门由调用方校验）；运行中不可标记。
+    pub async fn mark_batch_queue_completed(&self, id: &str) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query(
+            "UPDATE batch_task_queues SET status = 'completed', completed_at = ?, last_run_error = '' WHERE id = ? AND status != 'running'",
+        )
+        .bind(sqlite_time_now())
+        .bind(id)
+        .execute(self.pool())
+        .await?
+        .rows_affected()
+            > 0)
+    }
+}
+
 fn queue_from_row(row: sqlx::sqlite::SqliteRow, tasks: Vec<BatchTask>) -> BatchQueue {
+    let discipline = discipline_from_row(&row);
     BatchQueue {
         id: row.get("id"),
         title: row.get::<Option<String>, _>("title").unwrap_or_default(),
@@ -777,6 +866,74 @@ fn queue_from_row(row: sqlx::sqlite::SqliteRow, tasks: Vec<BatchTask>) -> BatchQ
         started_at: row.get("started_at"),
         completed_at: row.get("completed_at"),
         current_index: row.get::<Option<i64>, _>("current_index").unwrap_or(0),
+        authorized_targets: discipline.authorized_targets.clone(),
+        authorizer: discipline.authorizer.clone(),
+        authorization_confirmed: discipline.authorization_confirmed,
+        authorization_confirmed_by: discipline.authorization_confirmed_by.clone(),
+        authorization_confirmed_at: discipline.authorization_confirmed_at.clone(),
+        scope_hash: discipline.scope_hash.clone(),
+        current_scope_hash: discipline.current_scope_hash(),
+        acceptance_items: discipline.acceptance_items.clone(),
+        time_budget_minutes: discipline.time_budget_minutes,
+        cost_budget_cents: discipline.cost_budget_cents,
+        cost_currency: if discipline.cost_currency.trim().is_empty() {
+            "CNY".to_owned()
+        } else {
+            discipline.cost_currency.clone()
+        },
+        cost_tracking: "not_connected".to_owned(),
+        cost_spent_cents: None,
+    }
+}
+
+impl BatchQueue {
+    pub fn discipline(&self) -> ScopeDiscipline {
+        ScopeDiscipline {
+            authorized_targets: self.authorized_targets.clone(),
+            authorizer: self.authorizer.clone(),
+            authorization_confirmed: self.authorization_confirmed,
+            authorization_confirmed_by: self.authorization_confirmed_by.clone(),
+            authorization_confirmed_at: self.authorization_confirmed_at.clone(),
+            scope_hash: self.scope_hash.clone(),
+            acceptance_items: self.acceptance_items.clone(),
+            time_budget_minutes: self.time_budget_minutes,
+            cost_budget_cents: self.cost_budget_cents,
+            cost_currency: self.cost_currency.clone(),
+        }
+    }
+}
+
+fn discipline_from_row(row: &sqlx::sqlite::SqliteRow) -> ScopeDiscipline {
+    let text = |name: &str| {
+        row.try_get::<Option<String>, _>(name)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    ScopeDiscipline {
+        authorized_targets: serde_json::from_str(&text("authorized_targets")).unwrap_or_default(),
+        authorizer: text("authorizer"),
+        authorization_confirmed: row
+            .try_get::<Option<i64>, _>("authorization_confirmed")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            != 0,
+        authorization_confirmed_by: text("authorization_confirmed_by"),
+        authorization_confirmed_at: text("authorization_confirmed_at"),
+        scope_hash: text("scope_hash"),
+        acceptance_items: serde_json::from_str(&text("acceptance_items")).unwrap_or_default(),
+        time_budget_minutes: row
+            .try_get::<Option<i64>, _>("time_budget_minutes")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        cost_budget_cents: row
+            .try_get::<Option<i64>, _>("cost_budget_cents")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        cost_currency: text("cost_currency"),
     }
 }
 

@@ -532,6 +532,14 @@ async fn acceptance_blocking_reason(
     task_id: &str,
     task: &Value,
 ) -> Result<Option<String>, ApiError> {
+    let missing = crate::deep_assessment::discipline_from_task(task).missing_acceptance();
+    if !missing.is_empty() {
+        return Ok(Some(format!(
+            "目标验收未达成（缺 {} 条：{}），未标记完成；逐条勾选达成并填写证据说明后可标记完成",
+            missing.len(),
+            missing.join("；")
+        )));
+    }
     if task["acceptance_mode"].as_str() == Some("per_item") {
         let criteria = criteria_lines(task);
         for (index, criterion) in criteria.iter().enumerate() {
@@ -673,6 +681,16 @@ async fn run_worker(
             return Ok(());
         };
         if current_status != "running" {
+            return Ok(());
+        }
+        if let Err(error) = crate::deep_assessment::ensure_assessment_can_run(&current_task) {
+            current_task["status"] = json!("paused");
+            current_task["question"] = json!(error.to_string());
+            current_task["summary"] = json!(error.to_string());
+            if !save_task_cas(&state, task_id, &mut current_task).await? {
+                continue;
+            }
+            add_event(&state, task_id, "", "paused", &error.to_string()).await?;
             return Ok(());
         }
         ensure_steps(&mut current_task);

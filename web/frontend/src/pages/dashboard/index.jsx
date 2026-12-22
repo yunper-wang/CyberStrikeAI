@@ -10,6 +10,7 @@ import {
   Alert, Button, Card, Empty, PageHeader, SeverityTag, SkeletonRows, StatusTag, Switch
 } from '../../components/ui.jsx';
 import { Icon } from '../../components/icons.jsx';
+import MethodologyCoverage from '../../components/MethodologyCoverage.jsx';
 
 /**
  * 仪表盘：只读聚合（契约盘点 §5 dashboard，17 个端点）。
@@ -490,6 +491,12 @@ export default function DashboardPage() {
           </Card>
         </div>
       </div>
+
+      {hasPermission('vulnerability:read') ? (
+        <section className="dash-section" aria-label="方法论覆盖">
+          <MethodologyCoverage canWrite={hasPermission('vulnerability:write')} />
+        </section>
+      ) : null}
 
       <section className="dash-section" style={{ borderTop: '1px solid var(--hairline-2)', paddingTop: 'var(--sp-6)' }}>
         <Card title="活动流 · 近期事实" extra={<span className="muted small">项目事实沉淀 · 非实时事件流</span>}>

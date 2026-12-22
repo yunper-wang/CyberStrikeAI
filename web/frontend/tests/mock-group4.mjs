@@ -574,9 +574,25 @@ export const GROUP4_PATTERNS = [
     },
     body: JSON.stringify(state.evidence.find(e => e.id === match[1]) || {})
   })],
-  ['GET', /^\/evidence\/([^/]+)$/, ({ match }) =>
-    clone(state.evidence.find(e => e.id === decodeURIComponent(match[1]))
-      || state.evidence[0])],
+  // 详情形状与真实接口一致：{ record: {..., payload}, request_text, response_text }
+  ['GET', /^\/evidence\/([^/]+)$/, ({ match }) => {
+    const found = state.evidence.find(e => e.id === decodeURIComponent(match[1]))
+      || state.evidence[0];
+    return clone({
+      record: {
+        ...found,
+        source: found.capture_source || found.source || '',
+        payload: {
+          request_headers: found.request_headers || {},
+          request_body: found.request_body || found.request_text || '',
+          response_headers: found.response_headers || {},
+          response_body: found.response_body || found.response_text || ''
+        }
+      },
+      request_text: found.request_body || found.request_text || '',
+      response_text: found.response_body || found.response_text || ''
+    });
+  }],
   ['POST', /^\/evidence\/request$/, ({ body }) => {
     const record = {
       id: nextId('ev'), kind: 'http', capture_source: 'manual_request',
@@ -590,6 +606,7 @@ export const GROUP4_PATTERNS = [
     return clone(record);
   }],
   ['POST', /^\/evidence\/([^/]+)\/bind$/, () => ({ ok: true })],
+  ['DELETE', /^\/evidence\/([^/]+)\/bind$/, () => ({ success: true, removed: 1 })],
 
   /* 知识库 */
   ['GET', /^\/knowledge\/items$/, ({ url }) => {

@@ -327,6 +327,8 @@ impl Database {
             .await?;
         self.ensure_c2_security_columns().await?;
         self.ensure_vulnerability_verification_columns().await?;
+        self.ensure_batch_scope_columns().await?;
+        self.ensure_methodology_marks().await?;
         self.ensure_plugin_embed_state().await?;
         self.migrate_legacy_pi_identifiers().await?;
         self.recover_interrupted_agent_runs().await?;
@@ -827,6 +829,58 @@ impl Database {
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_vulnerabilities_verification              ON vulnerabilities(verification_status, evidence_level)",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 目标与范围纪律（增强第二批）：给存量 batch_task_queues 幂等补列。
+    /// 旧队列默认授权未确认（authorization_confirmed=0、无目标清单），不假装已授权。
+    async fn ensure_batch_scope_columns(&self) -> Result<(), DatabaseError> {
+        let columns = sqlx::query("PRAGMA table_info(batch_task_queues)")
+            .fetch_all(&self.pool)
+            .await?;
+        let existing: Vec<String> = columns
+            .iter()
+            .map(|column| column.get::<String, _>("name"))
+            .collect();
+        for (name, definition) in [
+            ("authorized_targets", "TEXT NOT NULL DEFAULT '[]'"),
+            ("authorizer", "TEXT NOT NULL DEFAULT ''"),
+            ("authorization_confirmed", "INTEGER NOT NULL DEFAULT 0"),
+            ("authorization_confirmed_by", "TEXT NOT NULL DEFAULT ''"),
+            ("authorization_confirmed_at", "TEXT NOT NULL DEFAULT ''"),
+            ("scope_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("acceptance_items", "TEXT NOT NULL DEFAULT '[]'"),
+            ("time_budget_minutes", "INTEGER NOT NULL DEFAULT 0"),
+            ("cost_budget_cents", "INTEGER NOT NULL DEFAULT 0"),
+            ("cost_currency", "TEXT NOT NULL DEFAULT 'CNY'"),
+        ] {
+            if !existing.iter().any(|column| column == name) {
+                sqlx::query(&format!(
+                    "ALTER TABLE batch_task_queues ADD COLUMN {name} {definition}"
+                ))
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 方法论覆盖（增强第三批）：不适用人工标记表，幂等建表。
+    async fn ensure_methodology_marks(&self) -> Result<(), DatabaseError> {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE IF NOT EXISTS methodology_stage_marks (
+                scope_key TEXT NOT NULL,
+                stage_key TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                marked_by TEXT NOT NULL DEFAULT '',
+                marked_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (scope_key, stage_key)
+            );
+            "#,
         )
         .execute(&self.pool)
         .await?;
@@ -2037,6 +2091,70 @@ mod tests {
                 .collect();
             assert_eq!(
                 columns.iter().filter(|name| *name == "verification_status").count(),
+                1
+            );
+            drop(upgraded);
+        }
+    }
+
+
+    #[tokio::test]
+    async fn batch_scope_columns_migrate_legacy_rows_idempotently() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("legacy-batch.db");
+        let legacy = Database::connect(&path).await.expect("legacy database");
+        sqlx::query(
+            "INSERT INTO batch_task_queues(id, title, status, created_at) VALUES ('q-old', 'old queue', 'paused', '2026-01-01 00:00:00')",
+        )
+        .execute(legacy.pool())
+        .await
+        .expect("insert legacy queue");
+        for column in [
+            "authorized_targets",
+            "authorizer",
+            "authorization_confirmed",
+            "authorization_confirmed_by",
+            "authorization_confirmed_at",
+            "scope_hash",
+            "acceptance_items",
+            "time_budget_minutes",
+            "cost_budget_cents",
+            "cost_currency",
+        ] {
+            sqlx::query(&format!(
+                "ALTER TABLE batch_task_queues DROP COLUMN {column}"
+            ))
+            .execute(legacy.pool())
+            .await
+            .expect("drop new column");
+        }
+        drop(legacy);
+
+        for _ in 0..2 {
+            let upgraded = Database::connect(&path).await.expect("upgraded database");
+            let (confirmed, targets, authorizer): (i64, String, String) = sqlx::query_as(
+                "SELECT authorization_confirmed, authorized_targets, authorizer FROM batch_task_queues WHERE id = 'q-old'",
+            )
+            .fetch_one(upgraded.pool())
+            .await
+            .expect("migrated row");
+            // 存量队列默认未确认，不假装已授权。
+            assert_eq!(confirmed, 0);
+            assert_eq!(targets, "[]");
+            assert_eq!(authorizer, "");
+            let columns: Vec<String> =
+                sqlx::query("PRAGMA table_info(batch_task_queues)")
+                    .fetch_all(upgraded.pool())
+                    .await
+                    .expect("columns")
+                    .iter()
+                    .map(|row| row.get::<String, _>("name"))
+                    .collect();
+            assert_eq!(
+                columns
+                    .iter()
+                    .filter(|name| *name == "authorization_confirmed")
+                    .count(),
                 1
             );
             drop(upgraded);

@@ -3,6 +3,7 @@ import {
   Alert, Button, Empty, ErrorState, IconBtn, JsonView, MarkdownView,
   SeverityTag, SkeletonRows, StatusTag, Tag
 } from '../../components/ui.jsx';
+import { navigate } from '../../lib/router.js';
 
 /**
  * 攻击链呈现组件（图谱 / 列表双视图）。
@@ -499,7 +500,7 @@ function RelationLines({ title, relations, direction, onSelect }) {
 }
 
 /** 节点详情面板：图谱侧栏与列表行内展开共用。 */
-function NodeDetail({ node, nodes, edges, onSelect, onClose }) {
+function NodeDetail({ node, nodes, edges, onSelect, onClose, conversationId }) {
   const relations = relationsForNode(node.id, nodes, edges);
   const argsSummary = summarizeArguments(node.arguments);
   const risk = formatRiskScore(node.riskScore);
@@ -591,6 +592,43 @@ function NodeDetail({ node, nodes, edges, onSelect, onClose }) {
           <Alert tone="error">{node.error}</Alert>
         </div>
       ) : null}
+
+      {(node.type === 'vulnerability' && node.vulnerabilityId)
+        || (node.type === 'tool' && node.toolExecutionId)
+        || conversationId ? (
+        <div style={{
+          display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 14
+        }}>
+          {node.type === 'vulnerability' && node.vulnerabilityId ? (
+            <Button size="sm" variant="primary"
+              onClick={() => navigate('vulnerabilities', { id: node.vulnerabilityId })}>
+              打开漏洞详情（血缘）
+            </Button>
+          ) : null}
+          {node.type === 'tool' && node.toolExecutionId ? (
+            <Button size="sm" variant="primary"
+              onClick={() => navigate('mcp', { tab: 'monitor', id: node.toolExecutionId })}>
+              查看工具执行
+            </Button>
+          ) : null}
+          {node.type === 'tool' && node.toolExecutionId ? (
+            <Button size="sm"
+              onClick={() => navigate('mcp', { tab: 'evidence', execution: node.toolExecutionId })}>
+              查看执行证据
+            </Button>
+          ) : null}
+          {conversationId ? (
+            <Button size="sm"
+              onClick={() => navigate('chat', { conversation: conversationId })}>
+              回到来源会话
+            </Button>
+          ) : null}
+        </div>
+      ) : (
+        <p style={{ margin: '12px 0 0', fontSize: 'var(--fs-sm)', color: 'var(--text-3)' }}>
+          该节点无可跳转的漏洞/工具执行记录。
+        </p>
+      )}
 
       <RelationLines title="后续关系" relations={relations.outgoing}
         direction="out" onSelect={onSelect} />
@@ -895,7 +933,7 @@ function GraphView({ nodes, edges, selectedId, onSelect }) {
 
 /* ================= 列表视图 ================= */
 
-function ListView({ nodes, edges, selectedId, onSelect }) {
+function ListView({ nodes, edges, selectedId, onSelect, conversationId }) {
   const groups = groupNodesByStage(nodes);
   return (
     <div>
@@ -994,6 +1032,7 @@ function ListView({ nodes, edges, selectedId, onSelect }) {
                     borderTop: '1px solid var(--hairline)'
                   }}>
                     <NodeDetail node={node} nodes={nodes} edges={edges}
+                      conversationId={conversationId}
                       onSelect={onSelect} onClose={() => onSelect('')} />
                   </div>
                 ) : null}
@@ -1009,7 +1048,7 @@ function ListView({ nodes, edges, selectedId, onSelect }) {
 /* ================= 主组件 ================= */
 
 export default function AttackChainView({
-  chain, loading, error, onRetry, onRegenerate, regenerating
+  chain, loading, error, onRetry, onRegenerate, regenerating, conversationId
 }) {
   const data = useMemo(() => normalizeChain(chain), [chain]);
   const [view, setView] = useState('graph');
@@ -1165,12 +1204,14 @@ export default function AttackChainView({
               borderLeft: '1px solid var(--hairline)'
             }}>
               <NodeDetail node={selected} nodes={data.nodes} edges={data.edges}
+                conversationId={conversationId}
                 onSelect={setSelectedId} onClose={() => setSelectedId('')} />
             </div>
           ) : null}
         </div>
       ) : (
         <ListView nodes={data.nodes} edges={data.edges}
+          conversationId={conversationId}
           selectedId={selectedId} onSelect={setSelectedId} />
       )}
 

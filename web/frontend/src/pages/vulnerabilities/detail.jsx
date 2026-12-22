@@ -12,6 +12,7 @@ import {
   evidenceLevelOf, evidenceLevelOptions, hostText, listOf, shortId, useResource,
   verificationOf, verificationOptions
 } from './shared.jsx';
+import LineagePanel from './lineage.jsx';
 
 /**
  * 漏洞详情抽屉：GET /vulnerabilities/{id}/context 聚合
@@ -477,6 +478,7 @@ export default function VulnDetail({ vulnId, canWrite, onClose, onEdit, onOpenVu
               </div>
             ) : null}
 
+            <LineagePanel vulnId={vuln.id} canWrite={canWrite} />
             <RelatedFacts vulnerability={vuln} />
           </>
         )}

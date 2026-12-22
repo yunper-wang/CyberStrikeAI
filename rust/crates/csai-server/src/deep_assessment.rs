@@ -59,6 +59,288 @@ fn task_criteria(task: &Value) -> Vec<String> {
         .collect()
 }
 
+
+/* ---------- 目标与范围纪律（增强第二批） ---------- */
+
+pub(crate) fn discipline_from_task(task: &Value) -> crate::scope_guard::ScopeDiscipline {
+    use crate::scope_guard::*;
+    let auth = task.get("authorization").cloned().unwrap_or_else(|| json!({}));
+    let targets = auth
+        .get("authorized_targets")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut items = task
+        .get("acceptance_items")
+        .and_then(|value| parse_acceptance_items(value).ok())
+        .unwrap_or_default();
+    if items.is_empty() {
+        // 存量测评：由既有 criteria 文本派生未达成条目，不假装已达成。
+        items = task_criteria(task)
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| AcceptanceItem {
+                id: format!("a{}", index + 1),
+                text,
+                ..Default::default()
+            })
+            .collect();
+    }
+    ScopeDiscipline {
+        authorized_targets: targets,
+        authorizer: auth
+            .get("authorizer")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        authorization_confirmed: auth
+            .get("confirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        authorization_confirmed_by: auth
+            .get("confirmed_by")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        authorization_confirmed_at: auth
+            .get("confirmed_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        scope_hash: auth
+            .get("scope_hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        acceptance_items: items,
+        time_budget_minutes: task
+            .get("time_budget_minutes")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        cost_budget_cents: task
+            .get("cost_budget_cents")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        cost_currency: task
+            .get("cost_currency")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("CNY")
+            .to_owned(),
+    }
+}
+
+fn store_discipline(task: &mut Value, discipline: &crate::scope_guard::ScopeDiscipline) {
+    task["authorization"] = json!({
+        "authorized_targets": discipline.authorized_targets,
+        "authorizer": discipline.authorizer,
+        "confirmed": discipline.authorization_confirmed,
+        "confirmed_by": discipline.authorization_confirmed_by,
+        "confirmed_at": discipline.authorization_confirmed_at,
+        "scope_hash": discipline.scope_hash,
+        "current_scope_hash": discipline.current_scope_hash(),
+        "valid": discipline.authorization_valid(),
+    });
+    task["acceptance_items"] = json!(discipline.acceptance_items);
+    task["time_budget_minutes"] = json!(discipline.time_budget_minutes);
+    task["cost_budget_cents"] = json!(discipline.cost_budget_cents);
+    task["cost_currency"] = json!(discipline.cost_currency);
+    task["cost_tracking"] = json!("not_connected");
+    task["cost_spent_cents"] = Value::Null;
+    if !discipline.acceptance_items.is_empty() {
+        task["criteria"] = json!(
+            discipline
+                .acceptance_items
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        if discipline.acceptance_items.len() > 1 {
+            task["acceptance_mode"] = json!("per_item");
+        }
+    }
+}
+
+/// 读路径注入纪律视图：存量无授权信息时标注未确认（legacy），不假装已授权。
+fn inject_discipline_view(task: &mut Value) {
+    let legacy = task.get("authorization").is_none();
+    let discipline = discipline_from_task(task);
+    store_discipline(task, &discipline);
+    if legacy {
+        task["authorization"]["legacy_unconfirmed"] = json!(true);
+    }
+}
+
+fn discipline_actor(authenticated: &Authenticated) -> String {
+    if authenticated.0.user.display_name.trim().is_empty() {
+        authenticated.0.user.username.clone()
+    } else {
+        authenticated.0.user.display_name.clone()
+    }
+}
+
+/// 从请求 payload 组装并写入纪律字段；返回纪律。字段全缺省时保留既有/未确认。
+fn apply_discipline_payload(
+    task: &mut Value,
+    payload: &Value,
+    actor: &str,
+) -> Result<crate::scope_guard::ScopeDiscipline, ApiError> {
+    let existing = discipline_from_task(task);
+    let has_field = [
+        "authorized_targets",
+        "authorizer",
+        "authorization_confirmed",
+        "acceptance_items",
+        "time_budget_minutes",
+        "cost_budget_cents",
+    ]
+    .iter()
+    .any(|key| payload.get(key).is_some());
+    if !has_field {
+        let legacy = task.get("authorization").is_none();
+        store_discipline(task, &existing);
+        if legacy {
+            task["authorization"]["legacy_unconfirmed"] = json!(true);
+        }
+        return Ok(existing);
+    }
+    let targets = payload
+        .get("authorized_targets")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| existing.authorized_targets.clone());
+    let discipline = crate::scope_guard::build_discipline(
+        &targets,
+        payload
+            .get("authorizer")
+            .and_then(Value::as_str)
+            .unwrap_or(&existing.authorizer),
+        payload
+            .get("authorization_confirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        payload
+            .get("acceptance_items")
+            .unwrap_or(&json!(existing.acceptance_items)),
+        payload
+            .get("time_budget_minutes")
+            .and_then(Value::as_i64)
+            .unwrap_or(existing.time_budget_minutes),
+        payload
+            .get("cost_budget_cents")
+            .and_then(Value::as_i64)
+            .unwrap_or(existing.cost_budget_cents),
+        payload
+            .get("cost_currency")
+            .and_then(Value::as_str)
+            .unwrap_or(&existing.cost_currency),
+        Some(&existing),
+        actor,
+        &now(),
+    )
+    .map_err(ApiError::BadRequest)?;
+    store_discipline(task, &discipline);
+    Ok(discipline)
+}
+
+/// 测评文本（目标/范围/补充方向/意图）中的越界目标。
+fn task_out_of_scope(task: &Value, extra_texts: &[&str]) -> Vec<String> {
+    let discipline = discipline_from_task(task);
+    if discipline.authorized_targets.is_empty() {
+        return Vec::new();
+    }
+    let mut texts: Vec<String> = vec![
+        task["objective"].as_str().unwrap_or_default().to_owned(),
+        task["scope"].as_str().unwrap_or_default().to_owned(),
+    ];
+    if let Some(guidance) = task["guidance"].as_array() {
+        texts.extend(
+            guidance
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+    if let Some(steps) = task["steps"].as_array() {
+        for step in steps {
+            texts.push(step["title"].as_str().unwrap_or_default().to_owned());
+            texts.push(
+                step["instruction"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+        }
+    }
+    texts.extend(extra_texts.iter().map(|text| text.to_string()));
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    crate::scope_guard::out_of_scope_targets(&refs, &discipline.authorized_targets)
+}
+
+/// 启动/继续闸门：授权确认有效 + 无越界目标 + 时间/Token 预算未超限。fail-closed。
+pub(crate) fn ensure_assessment_can_run(task: &Value) -> Result<(), ApiError> {
+    let discipline = discipline_from_task(task);
+    if !discipline.authorization_valid() {
+        return Err(ApiError::Conflict(
+            "授权范围未确认：请先在概览「目标与范围」中填写授权目标清单与授权人并勾选确认，范围变更后需重新确认".into(),
+        ));
+    }
+    let outside = task_out_of_scope(task, &[]);
+    if !outside.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "测评目标/意图包含授权范围外目标：{}，已拦截启动",
+            outside.join("、")
+        )));
+    }
+    if let Some(reason) = assessment_budget_exceeded(task) {
+        return Err(ApiError::Conflict(reason));
+    }
+    Ok(())
+}
+
+pub(crate) fn assessment_budget_exceeded(task: &Value) -> Option<String> {
+    let discipline = discipline_from_task(task);
+    if discipline.time_budget_minutes > 0 {
+        let active_seconds = task["active_seconds"].as_i64().unwrap_or(0);
+        let run_elapsed = task["run_started_at"]
+            .as_str()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|started| {
+                (chrono::Utc::now() - started.with_timezone(&chrono::Utc)).num_seconds()
+            })
+            .unwrap_or(0)
+            .max(0);
+        let elapsed_minutes = (active_seconds + run_elapsed) / 60;
+        if elapsed_minutes >= discipline.time_budget_minutes {
+            return Some(format!(
+                "时间预算已超限：上限 {} 分钟，已运行约 {} 分钟；请提高预算或结束测评",
+                discipline.time_budget_minutes, elapsed_minutes
+            ));
+        }
+    }
+    let token_budget = task["token_budget"].as_i64().unwrap_or(0);
+    let tokens_used = task["tokens_used"].as_i64().unwrap_or(0);
+    if token_budget > 0 && tokens_used >= token_budget {
+        return Some(format!(
+            "Token 预算已超限：上限 {token_budget}，已用 {tokens_used}；花费无真实计费源，金额仅记录上限"
+        ));
+    }
+    None
+}
+
 fn decrypt_assessment_secret(state: &AppState, ciphertext: &str) -> Result<String, ApiError> {
     if ciphertext.starts_with("v1:") && ciphertext.split(':').count() == 3 {
         return crate::secrets::decrypt_for_state(state, ciphertext);
@@ -108,6 +390,7 @@ async fn assessment_row(
     payload["name"] = json!(row.get::<String, _>("name"));
     payload["status"] = json!(row.get::<String, _>("status"));
     payload["updated_at"] = json!(row.get::<String, _>("updated_at"));
+    inject_discipline_view(&mut payload);
     Ok((payload, row))
 }
 
@@ -123,6 +406,7 @@ fn task_from_row(row: &sqlx::sqlite::SqliteRow) -> Value {
     payload["name"] = json!(row.get::<String, _>("name"));
     payload["status"] = json!(row.get::<String, _>("status"));
     payload["updated_at"] = json!(row.get::<String, _>("updated_at"));
+    inject_discipline_view(&mut payload);
     payload
 }
 
@@ -289,6 +573,26 @@ pub async fn create(
             .and_then(Value::as_str)
             .unwrap_or("auto")
     );
+    // 目标与范围纪律：字段出现即完整校验；全缺省为未确认草稿（不可启动）。
+    let discipline = apply_discipline_payload(
+        &mut task,
+        &payload,
+        &discipline_actor(&authenticated),
+    )?;
+    if let Some(object) = task.as_object_mut() {
+        object.remove("authorized_targets");
+        object.remove("authorizer");
+        object.remove("authorization_confirmed");
+    }
+    if !discipline.authorized_targets.is_empty() {
+        let outside = task_out_of_scope(&task, &[]);
+        if !outside.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "测评目标/范围包含授权范围外目标：{}，已拦截创建",
+                outside.join("、")
+            )));
+        }
+    }
     let mut transaction = state.db.pool().begin().await.map_err(DatabaseError::from)?;
     sqlx::query(
         "INSERT INTO deep_assessments (id, owner_user_id, project_id, name, status, payload, updated_at) VALUES (?, ?, ?, ?, 'draft', ?, ?)",
@@ -836,6 +1140,20 @@ async fn persist_assessment_control(
     }
 }
 
+
+fn accumulate_active_seconds(task: &mut Value) {
+    if let Some(started) = task["run_started_at"]
+        .as_str()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+    {
+        let elapsed = (chrono::Utc::now() - started.with_timezone(&chrono::Utc))
+            .num_seconds()
+            .max(0);
+        task["active_seconds"] = json!(task["active_seconds"].as_i64().unwrap_or(0) + elapsed);
+        task["run_started_at"] = Value::Null;
+    }
+}
+
 fn control_mark_running(task: &mut Value, user_id: &str, reopen: bool) {
     task["status"] = json!("running");
     task["executor_id"] = json!(user_id);
@@ -1128,6 +1446,7 @@ pub async fn control(
 
     match action.as_str() {
         "start" => {
+            ensure_assessment_can_run(&task)?;
             if is_active_assessment_status(&current_status)
                 || is_closed_assessment_status(&current_status)
                 || is_stopped_assessment_status(&current_status)
@@ -1159,6 +1478,7 @@ pub async fn control(
             event_kind = "started".to_owned();
         }
         "continue_stopped" => {
+            ensure_assessment_can_run(&task)?;
             if !is_stopped_assessment_status(&current_status) {
                 return Err(ApiError::Conflict(
                     "only stopped assessments can be continued".into(),
@@ -1268,6 +1588,13 @@ pub async fn control(
                 steps.push(new_step_value);
                 task["steps"] = json!(steps);
             }
+            let outside = task_out_of_scope(&task, &[]);
+            if !outside.is_empty() {
+                return Err(ApiError::BadRequest(format!(
+                    "追加目标包含授权范围外目标：{}，已拦截；请先更新授权范围并重新确认",
+                    outside.join("、")
+                )));
+            }
             task["run_started_at"] = Value::Null;
             task["no_yield_baseline_seconds"] = json!(task["active_seconds"].as_i64().unwrap_or(0));
             task["status"] = json!("paused");
@@ -1292,6 +1619,8 @@ pub async fn control(
                     )
                 }) {
                     start_error = "review uncertain executions before continuing".to_owned();
+                } else if let Err(error) = ensure_assessment_can_run(&task) {
+                    start_error = error.to_string();
                 } else {
                     control_mark_running(&mut task, &authenticated.0.user.id, true);
                     start_worker = true;
@@ -1340,6 +1669,7 @@ pub async fn control(
             } else {
                 task["status"] = json!("paused");
             }
+            accumulate_active_seconds(&mut task);
             task["restart_pending"] = json!(false);
             task["next_wake"] = Value::Null;
             signal_worker = Some("pause".to_owned());
@@ -1356,6 +1686,7 @@ pub async fn control(
             } else {
                 task["status"] = json!("cancelled");
             }
+            accumulate_active_seconds(&mut task);
             task["restart_pending"] = json!(false);
             task["next_wake"] = Value::Null;
             signal_worker = Some("cancel".to_owned());
@@ -1376,6 +1707,13 @@ pub async fn control(
                     "assessment has no pending question".into(),
                 ));
             }
+            let outside = task_out_of_scope(&task, &[message.as_str()]);
+            if !outside.is_empty() {
+                return Err(ApiError::BadRequest(format!(
+                    "补充方向包含授权范围外目标：{}，已拦截",
+                    outside.join("、")
+                )));
+            }
             let mut guidance = task["guidance"].as_array().cloned().unwrap_or_default();
             guidance.push(json!(message));
             task["guidance"] = json!(guidance);
@@ -1391,8 +1729,16 @@ pub async fn control(
                 }) {
                     start_error = "review uncertain executions before continuing".to_owned();
                 } else if !is_active_assessment_status(&current_status) {
-                    control_mark_running(&mut task, &authenticated.0.user.id, false);
-                    start_worker = true;
+                    match ensure_assessment_can_run(&task) {
+                        Ok(()) => {
+                            control_mark_running(&mut task, &authenticated.0.user.id, false);
+                            start_worker = true;
+                        }
+                        Err(error) => {
+                            task["status"] = json!("paused");
+                            start_error = error.to_string();
+                        }
+                    }
                 } else {
                     task["status"] = json!(current_status);
                 }
@@ -1474,6 +1820,13 @@ pub async fn control(
                 .ok_or_else(|| ApiError::BadRequest("intent_instruction is required".into()))?;
             if message.chars().count() > 8000 {
                 return Err(ApiError::BadRequest("message is too large".into()));
+            }
+            let outside = task_out_of_scope(&task, &[title, instruction]);
+            if !outside.is_empty() {
+                return Err(ApiError::BadRequest(format!(
+                    "新意图包含授权范围外目标：{}，已拦截",
+                    outside.join("、")
+                )));
             }
             let mut steps = task["steps"].as_array().cloned().unwrap_or_default();
             let priority = payload
@@ -1836,7 +2189,7 @@ pub async fn control(
             let can_resume = task_pending_question(&task).is_empty()
                 && current_status != "needs_review"
                 && !task_has_uncertain_steps(&task, "");
-            if auto_start && can_resume {
+            if auto_start && can_resume && ensure_assessment_can_run(&task).is_ok() {
                 if is_stopped_assessment_status(&current_status) {
                     control_mark_running(&mut task, &authenticated.0.user.id, true);
                     start_worker = true;
@@ -1848,6 +2201,101 @@ pub async fn control(
                 }
             }
             event_kind = "intent_unblocked".to_owned();
+        }
+        "scope_discipline" => {
+            if !authenticated.0.has_permission("assessments:write") {
+                return Err(ApiError::Forbidden(
+                    "missing permission: assessments:write".into(),
+                ));
+            }
+            if is_active_assessment_status(&current_status) {
+                return Err(ApiError::Conflict(
+                    "测评运行中不能变更授权范围，请先暂停".into(),
+                ));
+            }
+            let discipline = apply_discipline_payload(
+                &mut task,
+                &payload,
+                &discipline_actor(&authenticated),
+            )?;
+            if discipline.authorized_targets.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "授权范围不能为空：请填写授权目标清单".into(),
+                ));
+            }
+            let outside = task_out_of_scope(&task, &[]);
+            if !outside.is_empty() {
+                return Err(ApiError::BadRequest(format!(
+                    "既有目标/意图包含新授权范围外目标：{}，请先调整目标或扩大授权范围",
+                    outside.join("、")
+                )));
+            }
+            if current_status == "completed" && !discipline.missing_acceptance().is_empty() {
+                task["status"] = json!("paused");
+                task["summary"] = json!("验收条目被取消达成，已退回未完成。");
+            }
+            event_kind = "scope_discipline".to_owned();
+        }
+        "acceptance_items" => {
+            if !authenticated.0.has_permission("assessments:write") {
+                return Err(ApiError::Forbidden(
+                    "missing permission: assessments:write".into(),
+                ));
+            }
+            if is_active_assessment_status(&current_status) {
+                return Err(ApiError::Conflict(
+                    "测评运行中不能修改验收条目，请先暂停".into(),
+                ));
+            }
+            let raw = payload
+                .get("acceptance_items")
+                .ok_or_else(|| ApiError::BadRequest("acceptance_items is required".into()))?;
+            let incoming = crate::scope_guard::parse_acceptance_items(raw)
+                .map_err(ApiError::BadRequest)?;
+            if incoming.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "目标验收标准不能为空：请至少保留一条可核验条目".into(),
+                ));
+            }
+            let mut discipline = discipline_from_task(&task);
+            discipline.acceptance_items = crate::scope_guard::merge_acceptance_items(
+                &discipline.acceptance_items,
+                incoming,
+                &discipline_actor(&authenticated),
+                &now(),
+            );
+            store_discipline(&mut task, &discipline);
+            if current_status == "completed" && !discipline.missing_acceptance().is_empty() {
+                task["status"] = json!("paused");
+                task["summary"] = json!("验收条目被取消达成，已退回未完成。");
+            }
+            event_kind = "acceptance_items".to_owned();
+        }
+        "complete" => {
+            if !authenticated.0.has_permission("assessments:write") {
+                return Err(ApiError::Forbidden(
+                    "missing permission: assessments:write".into(),
+                ));
+            }
+            if is_active_assessment_status(&current_status) {
+                return Err(ApiError::Conflict("测评运行中不能标记完成".into()));
+            }
+            if current_status == "cancelled" {
+                return Err(ApiError::Conflict("已取消的测评不能标记完成".into()));
+            }
+            let missing = discipline_from_task(&task).missing_acceptance();
+            if !missing.is_empty() {
+                return Err(ApiError::Conflict(format!(
+                    "目标验收未达成，不能标记完成（缺 {} 条：{}）",
+                    missing.len(),
+                    missing.join("；")
+                )));
+            }
+            task["status"] = json!("completed");
+            task["summary"] = json!("验收条目已全部达成，测评标记完成。");
+            task["restart_pending"] = json!(false);
+            task["next_wake"] = Value::Null;
+            event_kind = "completed".to_owned();
         }
         other => {
             return Err(ApiError::BadRequest(format!(
@@ -2083,7 +2531,8 @@ pub async fn assets(
     Path(id): Path<String>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    assessment_row(&state, &authenticated, &id).await?;
+    let (task, _) = assessment_row(&state, &authenticated, &id).await?;
+    let discipline = discipline_from_task(&task);
     if let Some(asset_ids) = payload.get("asset_ids").and_then(Value::as_array) {
         for asset_id in asset_ids.iter().filter_map(Value::as_str) {
             let exists = sqlx::query_scalar::<_, i64>(
@@ -2100,6 +2549,47 @@ pub async fn assets(
                 return Err(ApiError::Forbidden(
                     "asset is outside the caller scope".into(),
                 ));
+            }
+            if !discipline.authorized_targets.is_empty() {
+                let row = sqlx::query(
+                    "SELECT host, ip, port, domain, protocol FROM assets WHERE id = ?",
+                )
+                .bind(asset_id)
+                .fetch_optional(state.db.pool())
+                .await
+                .map_err(DatabaseError::from)?;
+                if let Some(row) = row {
+                    let host: String = row.get("host");
+                    let ip: String = row.get("ip");
+                    let domain: String = row.get("domain");
+                    let port: i64 = row.get("port");
+                    let protocol: String = row.get("protocol");
+                    let base = [host.as_str(), domain.as_str(), ip.as_str()]
+                        .into_iter()
+                        .find(|value| !value.trim().is_empty())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    if !base.is_empty() {
+                        let candidate = if base.contains("://") {
+                            base.clone()
+                        } else if (protocol == "http" || protocol == "https") && port > 0 {
+                            format!("{protocol}://{base}:{port}")
+                        } else if port > 0 {
+                            format!("{base}:{port}")
+                        } else {
+                            base.clone()
+                        };
+                        if !crate::scope_guard::target_in_scope(
+                            &candidate,
+                            &discipline.authorized_targets,
+                        ) {
+                            return Err(ApiError::BadRequest(format!(
+                                "资产目标不在授权范围内：{candidate}，已拦截加入"
+                            )));
+                        }
+                    }
+                }
             }
             sqlx::query(
                 "INSERT OR IGNORE INTO deep_assessment_assets (task_id, asset_id) VALUES (?, ?)",
@@ -3400,6 +3890,7 @@ pub async fn acceptance(
 ) -> Result<Json<Value>, ApiError> {
     let (task, _) = assessment_row(&state, &authenticated, &id).await?;
     let criteria = task_criteria(&task);
+    let discipline_items = discipline_from_task(&task).acceptance_items;
     let rows = sqlx::query(
         "SELECT criterion, revision, mapping FROM deep_assessment_acceptance WHERE task_id = ? ORDER BY criterion",
     )
@@ -3490,6 +3981,7 @@ pub async fn acceptance(
         mapping["fact_ids"] = json!(valid_fact_ids);
         mapping["receipt_ids"] = json!(valid_receipt_ids);
         mapping["needs_review"] = json!(needs_review);
+        let discipline_item = discipline_items.get(index);
         items.push(json!({
             "criterion": number,
             "number": number,
@@ -3501,6 +3993,10 @@ pub async fn acceptance(
             "needs_review": mapping["needs_review"],
             "review_note": mapping["review_note"],
             "source": mapping["source"],
+            "achieved": discipline_item.map(|item| item.achieved).unwrap_or(false),
+            "evidence_note": discipline_item.map(|item| item.evidence_note.clone()).unwrap_or_default(),
+            "achieved_by": discipline_item.map(|item| item.achieved_by.clone()).unwrap_or_default(),
+            "achieved_at": discipline_item.map(|item| item.achieved_at.clone()).unwrap_or_default(),
         }));
     }
     Ok(Json(json!({ "criteria": items, "total": items.len() })))

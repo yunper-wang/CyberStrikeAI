@@ -32,12 +32,61 @@ const queue = {
   projectId: 'p1', agentMode: 'single', hitlPolicy: '', concurrency: 2,
   scheduleMode: 'cron', cronExpr: '0 2 * * *', scheduleEnabled: true,
   nextRunAt: now, createdAt: now,
+  authorizedTargets: ['*.example.com'], authorizer: '示例授权人',
+  authorizationConfirmed: true, authorizationConfirmedBy: 'admin',
+  authorizationConfirmedAt: now, scopeHash: 'abc123scopehash',
+  currentScopeHash: 'abc123scopehash',
+  acceptanceItems: [
+    { id: 'a1', text: '登录页检查完成', achieved: true, evidenceNote: '子任务结果', achievedBy: 'admin', achievedAt: now },
+    { id: 'a2', text: '巡检报告已交付', achieved: false, evidenceNote: '' }
+  ],
+  timeBudgetMinutes: 120, costBudgetCents: 20000, costCurrency: 'CNY',
+  costTracking: 'not_connected', costSpentCents: null,
   tasks: [
     { id: 't1', message: '检查 https://a.example.com 登录页', status: 'completed', conversationId: 'c1', result: '未发现问题' },
     { id: 't2', message: '检查 https://b.example.com 登录页', status: 'failed', error: '连接超时' },
     { id: 't3', message: '检查 https://c.example.com 登录页', status: 'pending' }
   ]
 };
+
+// 增强第三批：22 阶段覆盖样例（测过 3 / 不适用 1 / 未测 18，与后端形状一致）
+const COVERAGE_STAGES = [
+  ['recon', '目标与资产侦察', 'tested', 2, 0, 0],
+  ['subdomain', '域名与子域发现', 'tested', 1, 0, 0],
+  ['port_service', '端口与服务扫描', 'untested', 0, 0, 0],
+  ['fingerprint', 'Web 指纹与技术栈', 'untested', 0, 0, 0],
+  ['content_discovery', '目录与接口发现', 'untested', 0, 0, 0],
+  ['auth_session', '认证与会话', 'untested', 0, 0, 0],
+  ['access_control', '授权与越权', 'untested', 0, 0, 0],
+  ['injection', '注入类漏洞', 'untested', 0, 0, 0],
+  ['xss_client', 'XSS 与客户端安全', 'tested', 1, 1, 1],
+  ['ssrf', 'SSRF 与请求伪造', 'untested', 0, 0, 0],
+  ['file_upload', '文件上传与下载', 'not_applicable', 0, 0, 0],
+  ['path_traversal', '路径穿越与文件读取', 'untested', 0, 0, 0],
+  ['rce', '命令与代码执行', 'untested', 0, 0, 0],
+  ['deserialization_ssti', '反序列化/模板/XXE', 'untested', 0, 0, 0],
+  ['api_security', 'API 与接口安全', 'untested', 0, 0, 0],
+  ['business_logic', '业务逻辑', 'untested', 0, 0, 0],
+  ['info_disclosure', '敏感信息泄露', 'untested', 0, 0, 0],
+  ['credential', '凭据与密钥', 'untested', 0, 0, 0],
+  ['config_hardening', '配置与加固', 'untested', 0, 0, 0],
+  ['supply_chain', '供应链与组件漏洞', 'untested', 0, 0, 0],
+  ['privilege_lateral', '提权、横向与持久化', 'untested', 0, 0, 0],
+  ['report_retest', '报告与复测', 'untested', 0, 0, 0]
+].map(([key, name, status, tools, vulns, evidence]) => ({
+  key, name, status, description: `${name}检查`,
+  tool_execution_count: tools, vulnerability_count: vulns,
+  bound_evidence_count: evidence,
+  not_applicable_reason: status === 'not_applicable' ? '示例目标无文件上传功能' : '',
+  marked_by: status === 'not_applicable' ? 'admin' : '',
+  marked_at: status === 'not_applicable' ? now : ''
+}));
+export const coverageSample = () => ({
+  scope: 'global', scope_key: 'global', project_id: '', conversation_id: '',
+  total_stages: 22, tested: 3, untested: 18, not_applicable: 1,
+  criterion: '测过 = 该阶段在当前范围内有工具执行、漏洞或已绑定证据记录命中阶段关键词；无记录即未测，不以计划或口头说明冒充覆盖；不适用须人工标记并说明，已有证据的阶段不能标记不适用。',
+  stages: COVERAGE_STAGES.map(stage => ({ ...stage }))
+});
 
 export const GROUP2_ROUTES = {
   /* projects */
@@ -238,11 +287,55 @@ export const GROUP2_ROUTES = {
     members: [{ id: 'v1', title: '示例漏洞', status: 'open' }],
     assets: [{ id: 'a1', host: 'example.com', port: 443 }]
   },
+  'GET /methodology/coverage': () => coverageSample(),
+  'PUT /methodology/coverage/marks': () => coverageSample(),
+  'GET /vulnerabilities/v1/lineage': {
+    vulnerability: {
+      id: 'v1', title: '示例漏洞', severity: 'high', status: 'open', type: 'xss',
+      target: 'https://example.com/search', conversation_id: 'conv-1',
+      project_id: 'p1', archived: false, verification_status: 'pending',
+      evidence_level: 'L2', has_request_evidence: true,
+      has_response_evidence: true, created_at: now
+    },
+    conversation: { id: 'conv-1', title: '示例会话', created_at: now },
+    project: { id: 'p1', name: '示例项目' },
+    assessment_source: null,
+    bound_evidence: [{
+      id: 'ev1', kind: 'http', source: 'http_request', method: 'GET',
+      url: 'https://example.com/search?q=example', status: 200,
+      duration_ms: 120, truncated: false, sha256: 'abc123', created_at: now,
+      conversation_id: 'conv-1', project_id: 'p1', execution_id: 'exec1',
+      role: 'proof', note: '示例证明证据'
+    }],
+    candidate_evidence: [{
+      id: 'ev2', kind: 'http', source: 'http_request', method: 'GET',
+      url: 'https://example.com/search?q=baseline', status: 200,
+      created_at: now, conversation_id: 'conv-1', project_id: 'p1',
+      execution_id: '', bindable: true, supporting_only: false
+    }],
+    tool_executions: [{
+      id: 'exec1', tool_name: 'http_request', status: 'completed',
+      start_time: now, end_time: now, conversation_id: 'conv-1',
+      basis: 'evidence_execution'
+    }],
+    attack_chain_nodes: [{
+      id: 'vuln:v1', conversation_id: 'conv-1', node_type: 'vulnerability',
+      label: '示例漏洞', tool_execution_id: ''
+    }],
+    related_facts: [],
+    assets: [{ id: 'a1', host: 'example.com', port: 443 }],
+    evidence_binding: {
+      bound_count: 1, has_inline_request_response: true,
+      boundary: '流量留痕仅覆盖经平台 HTTP 工具/证据导入且已记录的请求响应（operation_evidence），以及漏洞上手工填写的请求/响应证据；浏览器、外部工具或未开启记录的流量不会自动留痕。未绑定即显示未绑定，不代表已全量留痕。'
+    }
+  },
   'GET /vulnerability-alerts/subscription': { enabled: false, min_severity: 'high' },
 
   /* tasks */
   'GET /batch-tasks': { queues: [queue], total: 1, page: 1 },
   'GET /batch-tasks/q1': { queue },
+  'PUT /batch-tasks/q1/scope-discipline': { queue },
+  'POST /batch-tasks/q1/complete': { queue, message: '队列已标记完成' },
   'GET /roles': { roles: [{ name: '渗透测试' }, { name: '代码审计' }] },
   'GET /agent-loop/tasks': {
     tasks: [{
