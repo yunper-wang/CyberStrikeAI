@@ -826,16 +826,8 @@ pub async fn put_chat_upload_content(
             return Err(ApiError::Conflict("附件已更新，请重新打开后编辑".into()));
         }
     }
-    let parent = resolved
-        .absolute
-        .parent()
-        .ok_or_else(|| ApiError::BadRequest("invalid path".into()))?;
-    let temporary = parent.join(format!(".upload-edit-{}", Uuid::new_v4()));
-    std::fs::write(&temporary, content).map_err(|error| ApiError::Internal(error.to_string()))?;
-    if let Err(error) = std::fs::rename(&temporary, &resolved.absolute) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(ApiError::Internal(error.to_string()));
-    }
+    crate::atomic_fs::write_atomic(&resolved.absolute, content.as_bytes(), false)
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -946,7 +938,7 @@ pub async fn upload_chat_upload(
     }
     std::fs::create_dir_all(resolved.absolute.parent().unwrap_or(&resolved.root))
         .map_err(|error| ApiError::Internal(error.to_string()))?;
-    std::fs::write(&resolved.absolute, &bytes)
+    crate::atomic_fs::write_atomic(&resolved.absolute, &bytes, false)
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     let artifact_conversation = if conversation_id.trim().is_empty() {
         resolved

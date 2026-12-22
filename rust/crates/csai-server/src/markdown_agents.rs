@@ -491,7 +491,7 @@ pub async fn create_markdown_agent(
     parse_agent(&content)?;
     std::fs::create_dir_all(&directory)
         .map_err(|error| ApiError::Internal(format!("创建 agents 目录失败: {error}")))?;
-    std::fs::write(&path, content)
+    crate::atomic_fs::write_atomic(&path, content.as_bytes(), false)
         .map_err(|error| ApiError::Internal(format!("写入智能体文件失败: {error}")))?;
     Ok(Json(json!({ "filename": filename, "message": "已创建" })))
 }
@@ -509,7 +509,7 @@ pub async fn update_markdown_agent(
     }
     let content = render_agent(&payload)?;
     parse_agent(&content)?;
-    std::fs::write(path, content)
+    crate::atomic_fs::write_atomic(&path, content.as_bytes(), false)
         .map_err(|error| ApiError::Internal(format!("保存智能体文件失败: {error}")))?;
     Ok(Json(json!({ "message": "已保存" })))
 }

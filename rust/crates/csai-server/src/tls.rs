@@ -129,27 +129,12 @@ fn ensure_self_signed_pair(config_path: &Path) -> Result<(PathBuf, PathBuf), Str
         .map_err(|error| format!("certificate generation failed: {error}"))?;
     let cert_pem = generated.cert.pem();
     let key_pem = generated.key_pair.serialize_pem();
-    atomic_write(&cert_path, cert_pem.as_bytes())?;
-    atomic_write(&key_path, key_pem.as_bytes())?;
+    crate::atomic_fs::write_atomic(&cert_path, cert_pem.as_bytes(), false)
+        .map_err(|error| format!("failed to write {}: {error}", cert_path.display()))?;
+    crate::atomic_fs::write_atomic(&key_path, key_pem.as_bytes(), false)
+        .map_err(|error| format!("failed to write {}: {error}", key_path.display()))?;
     restrict_key_permissions(&key_path)?;
     Ok((cert_path, key_path))
-}
-
-fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
-    let temporary = path.with_extension(format!(
-        "{}.{}.tmp",
-        path.extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("file"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&temporary, contents)
-        .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("failed to publish {}: {error}", path.display()));
-    }
-    Ok(())
 }
 
 #[cfg(unix)]

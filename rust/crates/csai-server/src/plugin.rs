@@ -2730,11 +2730,21 @@ fn load_or_create_plugin_secrets(
         .join(install_id)
         .join("data");
     std::fs::create_dir_all(&data_dir).map_err(|_| "plugin_install_failed".to_owned())?;
+    load_or_create_plugin_secrets_in(&data_dir, manifest)
+}
+
+fn load_or_create_plugin_secrets_in(
+    data_dir: &FsPath,
+    manifest: &Value,
+) -> Result<BTreeMap<String, String>, String> {
     let path = data_dir.join("secrets.json");
-    let mut secrets: BTreeMap<String, String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut secrets: BTreeMap<String, String> = match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            serde_json::from_str(&raw).map_err(|_| "plugin_install_failed".to_owned())?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(_) => return Err("plugin_install_failed".into()),
+    };
     if let Some(declared) = manifest.get("secrets").and_then(Value::as_object) {
         for (name, definition) in declared {
             if secrets.contains_key(name) {
@@ -2755,12 +2765,8 @@ fn load_or_create_plugin_secrets(
         }
     }
     let raw = serde_json::to_string(&secrets).map_err(|_| "plugin_install_failed".to_owned())?;
-    std::fs::write(&path, raw).map_err(|_| "plugin_install_failed".to_owned())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::atomic_fs::write_atomic(&path, raw.as_bytes(), true)
+        .map_err(|_| "plugin_install_failed".to_owned())?;
     Ok(secrets)
 }
 
@@ -2849,7 +2855,8 @@ fn placeholder_secret_env(
         let directory = data_dir.join("secret-files");
         std::fs::create_dir_all(&directory).map_err(|_| "plugin_install_failed".to_owned())?;
         let path = directory.join(format!("{}.secret", text(definition, "secretRef")));
-        std::fs::write(&path, value).map_err(|_| "plugin_install_failed".to_owned())?;
+        crate::atomic_fs::write_atomic(&path, value.as_bytes(), true)
+            .map_err(|_| "plugin_install_failed".to_owned())?;
         return Ok(path.to_string_lossy().to_string());
     }
     Ok(value.to_owned())
@@ -3087,12 +3094,8 @@ fn apply_config_template(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|_| "plugin_install_failed".to_owned())?;
     }
-    std::fs::write(&target, rendered).map_err(|_| "plugin_install_failed".to_owned())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::atomic_fs::write_atomic(&target, rendered.as_bytes(), true)
+        .map_err(|_| "plugin_install_failed".to_owned())?;
     Ok(target_dir != "data")
 }
 
@@ -4322,7 +4325,8 @@ fn container_secret_env(
         let value = secrets
             .get(&secret_ref)
             .ok_or_else(|| "plugin_install_failed".to_owned())?;
-        std::fs::write(&path, value).map_err(|_| "plugin_install_failed".to_owned())?;
+        crate::atomic_fs::write_atomic(&path, value.as_bytes(), true)
+            .map_err(|_| "plugin_install_failed".to_owned())?;
         return Ok(format!("/data/secret-files/{secret_ref}.secret"));
     }
     resolve_secret_env(definition, secrets, manifest)
@@ -4561,7 +4565,8 @@ async fn start_container_plugin(
     });
     let compose_path = version_dir.join("compose.yaml");
     let raw = serde_yaml::to_string(&compose).map_err(|_| "plugin_install_failed".to_owned())?;
-    std::fs::write(&compose_path, raw).map_err(|_| "plugin_install_failed".to_owned())?;
+    crate::atomic_fs::write_atomic(&compose_path, raw.as_bytes(), true)
+        .map_err(|_| "plugin_install_failed".to_owned())?;
     run_command_logged(
         state,
         install_id,
@@ -5655,6 +5660,43 @@ mod tests {
         assert_eq!(
             snapshot_plugin_data(&install_root, "v1"),
             Err("plugin_snapshot_unsupported_entry".into())
+        );
+    }
+
+    #[test]
+    fn plugin_secrets_are_private_and_corruption_is_not_overwritten() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        let manifest = json!({
+            "secrets": {
+                "api_key": {"bytes": 16, "generator": "random_hex"}
+            }
+        });
+        let secrets =
+            load_or_create_plugin_secrets_in(&data, &manifest).expect("create secrets");
+        assert_eq!(secrets["api_key"].len(), 32);
+        let path = data.join("secrets.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        std::fs::write(&path, "{broken").expect("corrupt secrets");
+        assert_eq!(
+            load_or_create_plugin_secrets_in(&data, &manifest),
+            Err("plugin_install_failed".into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("corrupt file remains"),
+            "{broken"
         );
     }
 }

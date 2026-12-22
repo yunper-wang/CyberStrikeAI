@@ -543,7 +543,7 @@ pub async fn create_skill(
     let rendered = render_skill(&manifest, content)?;
     std::fs::create_dir_all(&directory)
         .map_err(|error| ApiError::Internal(format!("创建 skill 目录失败: {error}")))?;
-    std::fs::write(&path, rendered)
+    crate::atomic_fs::write_atomic(&path, rendered.as_bytes(), false)
         .map_err(|error| ApiError::Internal(format!("创建 SKILL.md 失败: {error}")))?;
     Ok(Json(json!({
         "message": "skill已创建",
@@ -572,9 +572,11 @@ pub async fn update_skill(
     {
         manifest.insert("description".into(), json!(description.trim()));
     }
-    std::fs::write(
-        directory.join("SKILL.md"),
-        render_skill(&manifest, content)?,
+    let rendered = render_skill(&manifest, content)?;
+    crate::atomic_fs::write_atomic(
+        &directory.join("SKILL.md"),
+        rendered.as_bytes(),
+        false,
     )
     .map_err(|error| ApiError::Internal(format!("更新 SKILL.md 失败: {error}")))?;
     Ok(Json(json!({ "message": "skill已更新" })))
@@ -653,7 +655,7 @@ pub async fn put_skill_file(
         std::fs::create_dir_all(parent)
             .map_err(|error| ApiError::Internal(format!("创建 skill 目录失败: {error}")))?;
     }
-    std::fs::write(&path, content)
+    crate::atomic_fs::write_atomic(&path, content.as_bytes(), false)
         .map_err(|error| ApiError::Internal(format!("写入 skill 文件失败: {error}")))?;
     Ok(Json(json!({ "message": "saved", "path": relative })))
 }

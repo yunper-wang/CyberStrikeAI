@@ -1432,11 +1432,19 @@ impl Database {
                    OR COALESCE(a.owner_user_id, '') = ?
                    OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra
                               WHERE ra.user_id = ? AND ra.resource_type = 'asset'
-                                AND ra.resource_id = a.id))
+                                AND ra.resource_id = a.id)
+                   OR (COALESCE(a.project_id, '') != ''
+                       AND (EXISTS (SELECT 1 FROM projects p
+                                    WHERE p.id = a.project_id AND p.owner_user_id = ?)
+                            OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa
+                                       WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                         AND pa.resource_id = a.project_id))))
             GROUP BY name ORDER BY count DESC LIMIT 8
             "#,
         )
         .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .fetch_all(self.pool())

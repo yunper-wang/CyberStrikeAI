@@ -567,14 +567,15 @@ pub(crate) fn persist_config_document(
         })?;
     }
     if path.exists() {
-        std::fs::copy(path, format!("{}.backup", path.display())).map_err(|error| {
+        let backup_path = PathBuf::from(format!("{}.backup", path.display()));
+        let previous = std::fs::read(path).map_err(|error| {
+            ApiError::Internal(format!("failed to read configuration: {error}"))
+        })?;
+        crate::atomic_fs::write_atomic(&backup_path, &previous, true).map_err(|error| {
             ApiError::Internal(format!("failed to back up configuration: {error}"))
         })?;
     }
-    let temporary = PathBuf::from(format!("{}.tmp", path.display()));
-    std::fs::write(&temporary, serialized)
-        .map_err(|error| ApiError::Internal(format!("failed to write configuration: {error}")))?;
-    std::fs::rename(&temporary, path)
+    crate::atomic_fs::write_atomic(path, serialized.as_bytes(), true)
         .map_err(|error| ApiError::Internal(format!("failed to replace configuration: {error}")))
 }
 

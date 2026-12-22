@@ -200,6 +200,8 @@ CREATE TABLE IF NOT EXISTS operation_evidence_bindings (
     note TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(evidence_id, vulnerability_id, role)
 );
+CREATE INDEX IF NOT EXISTS operation_evidence_bindings_vulnerability
+    ON operation_evidence_bindings(vulnerability_id, evidence_id);
 CREATE TRIGGER IF NOT EXISTS operation_evidence_conversation_cleanup
 AFTER DELETE ON conversations BEGIN
     DELETE FROM operation_evidence WHERE conversation_id = OLD.id;
@@ -1690,6 +1692,62 @@ impl Database {
             "#,
         )
         .bind(project_id)
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(allowed != 0)
+    }
+
+    pub async fn user_can_access_deep_assessment(
+        &self,
+        user_id: &str,
+        scope: &str,
+        assessment_id: &str,
+    ) -> Result<bool, DatabaseError> {
+        if scope == "all" {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM deep_assessments WHERE id = ?)",
+            )
+            .bind(assessment_id)
+            .fetch_one(&self.pool)
+            .await?;
+            return Ok(exists != 0);
+        }
+        let allowed: i64 = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM deep_assessments t
+                WHERE t.id = ?
+                  AND (
+                      COALESCE(t.owner_user_id, '') = ?
+                      OR EXISTS (
+                          SELECT 1 FROM rbac_resource_assignments r
+                          WHERE r.user_id = ? AND r.resource_type = 'deep_assessment'
+                            AND r.resource_id = t.id
+                      )
+                      OR (
+                          COALESCE(t.project_id, '') != ''
+                          AND (
+                              EXISTS (
+                                  SELECT 1 FROM projects p
+                                  WHERE p.id = t.project_id
+                                    AND COALESCE(p.owner_user_id, '') = ?
+                              )
+                              OR EXISTS (
+                                  SELECT 1 FROM rbac_resource_assignments pa
+                                  WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                    AND pa.resource_id = t.project_id
+                              )
+                          )
+                      )
+                  )
+            )
+            "#,
+        )
+        .bind(assessment_id)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .fetch_one(&self.pool)

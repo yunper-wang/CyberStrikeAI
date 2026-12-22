@@ -81,7 +81,7 @@ cargo run -p csai-server -- --config config.yaml
 
 已迁移的核心能力：
 
-服务端架构：`server.rs`、`compat.rs` 与 `asm.rs` 已按领域拆分为 `server/*`、`compat/*`、`asm/*` 子模块，根文件只保留路由装配、共享类型与稳定重导出；C2、ASM、Plugin、机器人、系统更新、深测 worker 等运行态状态统一归入 `AppState` 持有，避免模块级静态状态在测试与多实例场景中互相污染。
+服务端架构：`server.rs`、`compat.rs` 与 `asm.rs` 已按领域拆分为 `server/*`、`compat/*`、`asm/*` 子模块，根文件只保留路由装配、共享类型与稳定重导出；C2、ASM、Plugin、机器人、系统更新、深测 worker 等运行态状态统一归入 `AppState` 持有，避免模块级静态状态在测试与多实例场景中互相污染；敏感配置与状态文件统一经同目录临时文件、`fsync`、权限设置和原子重命名发布，避免中断后留下半文件。
 
 - 会话鉴权：`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/validate`、`POST /api/auth/change-password`
 - RBAC 身份与权限：`GET /api/rbac/me`，权限从现有 `rbac_*` 表读取，资源范围按 `all` / `assigned` 生效
@@ -91,12 +91,12 @@ cargo run -p csai-server -- --config config.yaml
 - 项目工作区：`GET/POST /api/projects`、项目详情/更新/删除、仪表盘摘要、统计与项目会话列表
 - 项目事实板：事实 CRUD、弃用/恢复、证据关联、事实关系边，以及按访问范围过滤的项目查询
 - 运维能力与健康巡检：`GET/PUT /api/config/operations`、`GET /api/config/operations/sandbox`、`GET /api/config/operations/health`，持久化风险开关、正文上限、保留期、私网访问策略与任务容器资源限制，并返回 Docker 可用性、主密钥姿态及各执行入口控制状态
-- HTTP 证据与重放：`GET /api/evidence`、`POST /api/evidence/request`、`POST /api/evidence/import`、`GET /api/evidence/review`、`GET/DELETE /api/evidence/{id}`、`GET /api/evidence/{id}/export`、`POST /api/evidence/{id}/bind`；原始正文使用部署密钥以 AES-256-GCM 加密落库并保存 SHA-256，认证头脱敏，列表权限过滤在 SQL 分页前完成，支持漏洞绑定、脱敏导出与会话复盘时间线
+- HTTP 证据与重放：`GET /api/evidence`、`POST /api/evidence/request`、`POST /api/evidence/import`、`GET /api/evidence/review`、`GET/DELETE /api/evidence/{id}`、`GET /api/evidence/{id}/export`、`POST /api/evidence/{id}/bind`；原始正文使用部署密钥以 AES-256-GCM 加密落库并保存 SHA-256，认证头脱敏，列表权限过滤在 SQL 分页前完成，漏洞绑定批量查询复用同一可见性 SQL，不再逐记录鉴权，支持脱敏导出与会话复盘时间线
 - 证据请求安全：仅允许 HTTP(S)，默认拒绝环回、私网、链路本地、CGNAT、保留地址、IPv4-mapped IPv6 与 `localhost.` 域名解析结果；显式开启 `allow_private_http` 才允许私网/本机目标，请求不自动跟随重定向
 - 加密备份与校验：`GET /api/config/backup`、`POST /api/config/backup/export`、`POST /api/config/backup/inspect`；导出 `CSAIBKP1` 加密归档（Argon2id + 分块 AES-256-GCM），SQLite 使用 `VACUUM INTO` 一致性快照，普通文件记录大小与 SHA-256，拒绝路径穿越、重复项、符号链接和特殊文件，并排除本地 `secret.key` / `secrets.key`
 - 资产库：批量导入与去重、分页筛选、统计、批量更新/删除、项目绑定和资产事实查询所需的数据接口
 - 漏洞库：创建、筛选分页、严重度/状态统计、更新、归档、删除和批量筛选删除
-- 系统配置：读取/合并更新现有 YAML，密钥递归脱敏与占位回填，保留未知业务配置段并原子写入备份
+- 系统配置：读取/合并更新现有 YAML，密钥递归脱敏与占位回填，保留未知业务配置段并原子写入备份；`secrets.key` 不永久缓存在进程中，每次使用时重新校验并修复 `0600` 权限，密钥文件替换后立即生效
 - 配置辅助接口：工具发现与 schema、已配置模型列表，以及显式返回重启状态的配置应用接口
 - 运行记录与审计：工具执行监控/统计/删除、Token 用量汇总与拆分、消息过程详情、审计日志筛选/汇总/导出，以及按轮次删除对话
 - 知识库：Markdown 知识项文件与 SQLite 双写、分类分页、关键词与本地向量检索、索引补齐/重建、目录扫描、检索日志及统计
@@ -124,13 +124,13 @@ cargo run -p csai-server -- --config config.yaml
 - 工具发现：`GET /api/runtime/tools`
 - 验收 Mission：`GET/POST /api/runtime/missions` 列出或提交目标、验收标准与返工预算；`GET /api/runtime/missions/{mission_id}` 读取持久化 checkpoint；`GET /api/runtime/evidence?missionId=...` 查询该 Mission 的真实工具证据，普通 Run 仍可按 `runId` 或 `conversationId` 查询；前端入口为“智能体 → 任务验收”
 - C2 管理：监听器、会话、任务、事件、Profile、结果文件和 payload API；`http_beacon`、`https_beacon`、`websocket`、`tcp_reverse` 均会真实监听并支持鉴权、任务领取、结果回传和优雅停止；HTTP/HTTPS 支持 AES-256-GCM 加密请求与响应、`X-Session-Token` 身份绑定、Profile 响应头、结果 blob 落盘以及 `/upload` / `/file` 文件任务，同时兼容 JSON/curl 明文客户端；HTTPS 支持自签或配置证书，监听器 implant token 以 AES-256-GCM 加密落库并兼容旧数据迁移；payload build 支持 `format: native`（原生 Rust，覆盖 HTTP/HTTPS、WebSocket、TCP）以及 Python/PowerShell bootstrap；原生版支持命令、目录、进程、上下行文件、截图、休眠、退出、端口转发、SOCKS5、内存加载与持久化任务，bash/Python/PowerShell/curl oneliner 仍可作为轻量部署方式
-- C2 运行时保护：15 秒心跳 watchdog 将超时会话标为 `dead`，仅将离线 `exec`/`shell` 且超过原超时 30 秒的未完成任务标为 `failed`；`tcp_reverse` 同时只派发 1 个未审批阻塞任务；任务入队检查会话状态、`command_deny_regex` 与 `max_concurrent_tasks`；终态任务拒绝迟到结果覆写；运维设置的 `sleep_seconds`/`jitter_percent` 在心跳中保留不被 implant 默认值覆盖；WebSocket 连接注册表保证旧连接退出不会误退休新连接
+- C2 运行时保护：15 秒心跳 watchdog 将超时会话标为 `dead`，仅将离线 `exec`/`shell` 且超过原超时 30 秒的未完成任务标为 `failed`；`tcp_reverse` 同时只派发 1 个未审批阻塞任务；任务入队检查会话状态、`command_deny_regex` 与 `max_concurrent_tasks`；终态任务拒绝迟到结果覆写；运维设置的 `sleep_seconds`/`jitter_percent` 在心跳中保留不被 implant 默认值覆盖；WebSocket 连接注册表保证旧连接退出不会误退休新连接；事件列表、SSE 增量流和批量删除共享同一 SQL 权限过滤，支持多级别筛选，删除前整体鉴权且不再逐事件查询
 - WebShell：连接 CRUD、连接测试、执行历史、命令执行、文件读写，支持 UTF-8、GBK、GB18030 与 base64 输出解码
 - 机器人：一次性绑定码、绑定管理、消息测试、微信 iLink 配对状态、企业微信验签与 AES-256-CBC 加解密、钉钉/飞书回调入口；后台运行时覆盖 Telegram、微信 iLink、Slack Socket Mode、Discord Gateway、钉钉 Stream、飞书 Long Connection 与 QQ 官方机器人 Gateway，并持久化漏洞主动告警队列、指数退避和最多 5 次重试
 - 项目凭据：AES-256-GCM 加密存储、随机 96-bit nonce、版本化密文格式、脱敏视图和撤销
 - 终端与 MCP：终端执行、SSE 输出、WebSocket 会话，以及 `/api/mcp` 兼容入口
 - Plugin Hub：内置/自定义目录、Manifest 与安装计划 JSON Schema 校验、GitHub 来源检查、Release/Git/容器安装驱动、后台操作队列与幂等键、Native 进程和 Docker Compose 生命周期、健康检查与日志 JSON/SSE、一次性 Embed ticket 与持久化 Cookie 会话路径代理、LLM 网关协议转换及供应商鉴权替换、模型绑定与并发/RPM/Token 配额；45 秒一次性 ticket 在 SQLite 中仅保存 SHA-256 摘要并通过原子删除消费，交换后的会话同样仅保存摘要，服务重启后仍可使用并在过期或 generation 变化时失效
-- Plugin 生命周期保护：运行时租约与后台调度、操作幂等键 actor/digest 校验、升级 `data/` 快照与失败回滚、重启恢复与健康观察、容器/native 版本停止清理，以及 Bearer Token / JSON 凭据 / DSN 日志脱敏
+- Plugin 生命周期保护：运行时租约与后台调度、操作幂等键 actor/digest 校验、升级 `data/` 快照与失败回滚、重启恢复与健康观察、容器/native 版本停止清理，以及 Bearer Token / JSON 凭据 / DSN 日志脱敏；插件密钥、secret file、配置模板和 Compose 文件均原子写入并限制为 `0600`，损坏的既有 `secrets.json` 会被拒绝而非静默覆盖
 - 深度测评状态机：支持 `start`、`continue-stopped`、`reopen`、`restore`/`archive`、`pause`/`cancel`、`guidance`/`answer`、`runtime-config`、`retry`、`reconcile`、`resolve-deadlock` 与 `intent-pause`/`intent-resume`/`intent-priority`/`intent-guidance`/`intent-unblock`/`intent-retire`；步骤级依赖就绪、死锁诊断、人工暂停、撤下与回执核对均持久化在任务 `steps` 中；`reopen` 新意图会校验 ID、文本长度、依赖存在性、已撤下前置与重复方向，旧客户端带核对确认的 `retry` 统一转为只解除核对状态；运行中的自动执行只允许当前执行者补充或调整意图；worker 任务写入以 `revision` 条件更新（CAS）拒绝过期覆盖，每次执行携带随机 `run_token`，旧 worker 或过期回执不能提交到新一轮执行；`/intents` 与 `GET /api/deep-assessments/{id}?step_limit=...` 返回分页队列、状态计数、`stall` 诊断与 `review_count`
 - 存储与更新：存储状态、去重清理预检/确认，以及系统更新检查、快进应用、Rust release 构建安装、二进制/源码回滚、来源配置、任务记录和优雅重启
 - 静态前端：从 `server.static_dir` 托管现有前端资源，支持 SPA fallback、`/api-docs` 跳转和 API 404 JSON 响应

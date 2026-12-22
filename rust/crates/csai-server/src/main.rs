@@ -109,7 +109,7 @@ async fn run() -> Result<(), String> {
     csai_server::robot_background::start_background_tasks(&state);
     csai_server::asm::start_background_worker(&state);
     csai_server::external_mcp_manager::start_background_tasks(&state);
-    csai_server::server::start_batch_scheduler(&state);
+    csai_server::server::start_batch_scheduler(&state).await;
     if let Some(password) = state
         .auth
         .bootstrap_admin(requested_password.as_deref())

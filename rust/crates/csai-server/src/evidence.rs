@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -602,24 +602,46 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<EvidenceRecord, ApiE
     })
 }
 
-async fn bindings_for(
+async fn bindings_for_many(
     state: &AppState,
-    evidence_id: &str,
-) -> Result<Vec<EvidenceBinding>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT vulnerability_id, role, note FROM operation_evidence_bindings WHERE evidence_id = ? ORDER BY role, vulnerability_id",
-    )
-    .bind(evidence_id)
-    .fetch_all(state.db.pool())
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|row| EvidenceBinding {
-            vulnerability_id: row.get("vulnerability_id"),
-            role: row.get("role"),
-            note: row.get("note"),
-        })
-        .collect())
+    session: &crate::auth::Session,
+    evidence_ids: &[String],
+) -> Result<HashMap<String, Vec<EvidenceBinding>>, ApiError> {
+    if !session.has_permission("vulnerability:read") || evidence_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let scope = permission_scope(session, "vulnerability:read");
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT b.evidence_id, b.vulnerability_id, b.role, b.note \
+         FROM operation_evidence_bindings b \
+         JOIN vulnerabilities v ON v.id = b.vulnerability_id \
+         WHERE b.evidence_id IN (",
+    );
+    query.push_bind(evidence_ids[0].clone());
+    for evidence_id in &evidence_ids[1..] {
+        query.push(", ").push_bind(evidence_id.clone());
+    }
+    query.push(") AND ");
+    crate::vulnerabilities::push_vulnerability_access(
+        &mut query,
+        &session.user.id,
+        &scope,
+    );
+    query.push(" ORDER BY b.evidence_id, b.role, b.vulnerability_id");
+    let rows = query.build().fetch_all(state.db.pool()).await?;
+    let mut bindings = HashMap::<String, Vec<EvidenceBinding>>::new();
+    for row in rows {
+        let evidence_id: String = row.get("evidence_id");
+        bindings
+            .entry(evidence_id)
+            .or_default()
+            .push(EvidenceBinding {
+                vulnerability_id: row.get("vulnerability_id"),
+                role: row.get("role"),
+                note: row.get("note"),
+            });
+    }
+    Ok(bindings)
 }
 
 async fn can_view_record(
@@ -666,6 +688,27 @@ async fn can_view_record(
     Ok(false)
 }
 
+pub(crate) async fn evidence_is_visible(
+    state: &AppState,
+    session: &crate::auth::Session,
+    id: &str,
+) -> Result<bool, ApiError> {
+    if !session.has_permission("monitor:read") {
+        return Ok(false);
+    }
+    let row = sqlx::query(
+        "SELECT id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, duration_ms, truncated, sha256, created_at, provenance, payload FROM operation_evidence WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(state.db.pool())
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let record = record_from_row(&row)?;
+    can_view_record(state, session, &record).await
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct EvidenceQuery {
     kind: Option<String>,
@@ -690,6 +733,44 @@ pub async fn list_evidence(
     let execution_id = query.execution_id.unwrap_or_default();
     let offset = query.offset.unwrap_or(0).max(0);
     let limit = query.limit.unwrap_or(50).clamp(1, EVIDENCE_PAGE_LIMIT);
+    if !vulnerability_id.is_empty() {
+        if !authenticated.0.has_permission("vulnerability:read") {
+            return Err(ApiError::Forbidden(
+                "missing permission: vulnerability:read".into(),
+            ));
+        }
+        let scope = permission_scope(&authenticated.0, "vulnerability:read");
+        if !state
+            .db
+            .user_can_access_vulnerability(
+                &authenticated.0.user.id,
+                &scope,
+                vulnerability_id.trim(),
+            )
+            .await?
+        {
+            return Err(ApiError::NotFound("漏洞不存在或无权访问".into()));
+        }
+    }
+    if !assessment_id.is_empty() {
+        if !authenticated.0.has_permission("assessments:read") {
+            return Err(ApiError::Forbidden(
+                "missing permission: assessments:read".into(),
+            ));
+        }
+        let scope = permission_scope(&authenticated.0, "assessments:read");
+        if !state
+            .db
+            .user_can_access_deep_assessment(
+                &authenticated.0.user.id,
+                &scope,
+                assessment_id.trim(),
+            )
+            .await?
+        {
+            return Err(ApiError::NotFound("测评不存在或无权访问".into()));
+        }
+    }
     let mut builder = QueryBuilder::<Sqlite>::new(
         "SELECT e.id, e.owner_id, e.project_id, e.conversation_id, e.execution_id, e.kind, e.source, e.method, e.url, e.status, e.duration_ms, e.truncated, e.sha256, e.created_at, e.provenance FROM operation_evidence e WHERE ",
     );
@@ -738,14 +819,18 @@ pub async fn list_evidence(
             more = true;
             break;
         }
-        let mut record = record_from_row(row)?;
-        if !can_view_record(&state, &authenticated.0, &record).await? {
-            continue;
+        items.push(record_from_row(row)?);
+    }
+    if !vulnerability_id.is_empty() {
+        let ids = items
+            .iter()
+            .map(|record| record.id.clone())
+            .collect::<Vec<_>>();
+        let mut bindings =
+            bindings_for_many(&state, &authenticated.0, &ids).await?;
+        for record in &mut items {
+            record.bindings = bindings.remove(&record.id).unwrap_or_default();
         }
-        if !vulnerability_id.is_empty() {
-            record.bindings = bindings_for(&state, &record.id).await?;
-        }
-        items.push(record);
     }
     Ok(Json(json!({
         "items": items,
@@ -754,7 +839,14 @@ pub async fn list_evidence(
     })))
 }
 
-fn push_visibility_filter(builder: &mut QueryBuilder<'_, Sqlite>, session: &crate::auth::Session) {
+pub(crate) fn push_visibility_filter(
+    builder: &mut QueryBuilder<'_, Sqlite>,
+    session: &crate::auth::Session,
+) {
+    if !session.has_permission("monitor:read") {
+        builder.push(" AND 0 = 1");
+        return;
+    }
     let conversation_scope = permission_scope(session, "monitor:read");
     builder
         .push(" AND (e.owner_id = ")
@@ -768,7 +860,11 @@ fn push_visibility_filter(builder: &mut QueryBuilder<'_, Sqlite>, session: &crat
             .push_bind(session.user.id.clone())
             .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments a WHERE a.user_id = ")
             .push_bind(session.user.id.clone())
-            .push(" AND a.resource_type = 'conversation' AND a.resource_id = c.id))))");
+            .push(" AND a.resource_type = 'conversation' AND a.resource_id = c.id) OR EXISTS (SELECT 1 FROM projects cp WHERE cp.id = c.project_id AND (COALESCE(cp.owner_user_id, '') = ")
+            .push_bind(session.user.id.clone())
+            .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpa WHERE cpa.user_id = ")
+            .push_bind(session.user.id.clone())
+            .push(" AND cpa.resource_type = 'project' AND cpa.resource_id = cp.id))))))");
     }
     if session.has_permission("project:read") {
         let project_scope = permission_scope(session, "project:read");
@@ -804,7 +900,9 @@ async fn load_authorized_record(
     if !can_view_record(state, session, &record).await? {
         return Err(ApiError::NotFound("记录不存在或无权访问".into()));
     }
-    record.bindings = bindings_for(state, &record.id).await?;
+    let mut bindings =
+        bindings_for_many(state, session, std::slice::from_ref(&record.id)).await?;
+    record.bindings = bindings.remove(&record.id).unwrap_or_default();
     if include_body {
         let sealed: String = row.get("payload");
         let plain = crate::secrets::decrypt_for_state(state, &sealed)

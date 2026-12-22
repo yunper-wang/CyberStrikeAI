@@ -756,24 +756,30 @@ async fn list_listeners(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let project_id = query.get("project_id").map(String::as_str).unwrap_or("");
-    let rows = sqlx::query(
-        "SELECT id, project_id, name, type, bind_host, bind_port, profile_id, implant_token, config_json, remark, owner_user_id, status, created_at, started_at, last_error FROM c2_listeners WHERE (? = '' OR project_id = ?) ORDER BY created_at DESC",
-    )
-    .bind(project_id)
-    .bind(project_id)
-    .fetch_all(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?;
-    let mut visible = Vec::new();
-    for row in rows {
-        if authenticated.0.scope == "all"
-            || authorize_listener_row(&state, &authenticated, &row.get::<String, _>("id"))
-                .await
-                .is_ok()
-        {
-            visible.push(row);
+    let mut builder = QueryBuilder::<Sqlite>::new(
+        "SELECT l.id, l.project_id, l.name, l.type, l.bind_host, l.bind_port, l.profile_id, l.implant_token, l.config_json, l.remark, l.owner_user_id, l.status, l.created_at, l.started_at, l.last_error FROM c2_listeners l WHERE 1 = 1",
+    );
+    if !project_id.is_empty() {
+        builder
+            .push(" AND l.project_id = ")
+            .push_bind(project_id.to_owned());
+    }
+    if authenticated.0.scope != "all" {
+        let user_id = authenticated.0.user.id.trim();
+        if user_id.is_empty() {
+            builder.push(" AND 1 = 0");
+        } else {
+            builder.push(" AND (");
+            push_c2_listener_access(&mut builder, user_id);
+            builder.push(")");
         }
     }
+    builder.push(" ORDER BY l.created_at DESC");
+    let visible = builder
+        .build()
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
     Ok(Json(json!({
         "listeners": visible.iter().map(listener_json).collect::<Vec<_>>()
     })))
@@ -989,6 +995,7 @@ async fn update_listener(
                 .ok()
                 .flatten()
         });
+    ensure_project_access(&state, &authenticated, project_id.as_deref()).await?;
     let profile_id = payload
         .get("profile_id")
         .and_then(Value::as_str)
@@ -2623,30 +2630,54 @@ async fn list_sessions(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(200)
         .clamp(1, 1000);
-    let rows = sqlx::query(
-        "SELECT id, listener_id, implant_uuid, hostname, username, os, arch, pid, process_name, is_admin, internal_ip, external_ip, sleep_seconds, jitter_percent, status, first_seen_at, last_check_in, metadata_json, note FROM c2_sessions WHERE (? = '' OR listener_id = ?) AND (? = '' OR status = ?) AND (? = '' OR os = ?) AND (? = '' OR hostname LIKE ? OR username LIKE ? OR internal_ip LIKE ? OR external_ip LIKE ?) AND (? = 0 OR (status = 'dead' AND (hostname LIKE 'tcp_%' OR LOWER(COALESCE(username, '')) = 'unknown' OR COALESCE(pid, 0) = 0))) ORDER BY last_check_in DESC",
-    )
-    .bind(listener_id).bind(listener_id)
-    .bind(status).bind(status)
-    .bind(os).bind(os)
-    .bind(search).bind(format!("%{search}%")).bind(format!("%{search}%")).bind(format!("%{search}%")).bind(format!("%{search}%"))
-    .bind(i64::from(suspicious))
-    .fetch_all(state.db.pool())
-    .await
-    .map_err(DatabaseError::from)?;
-    let mut visible = Vec::new();
-    for row in rows {
-        if authenticated.0.scope == "all"
-            || authorize_listener_row(&state, &authenticated, &row.get::<String, _>("listener_id"))
-                .await
-                .is_ok()
-        {
-            visible.push(row);
-            if visible.len() >= limit as usize {
-                break;
-            }
+    let mut builder = QueryBuilder::<Sqlite>::new(
+        "SELECT s.id, s.listener_id, s.implant_uuid, s.hostname, s.username, s.os, s.arch, s.pid, s.process_name, s.is_admin, s.internal_ip, s.external_ip, s.sleep_seconds, s.jitter_percent, s.status, s.first_seen_at, s.last_check_in, s.metadata_json, s.note FROM c2_sessions s JOIN c2_listeners l ON l.id = s.listener_id WHERE 1 = 1",
+    );
+    if !listener_id.is_empty() {
+        builder
+            .push(" AND s.listener_id = ")
+            .push_bind(listener_id.to_owned());
+    }
+    if !status.is_empty() {
+        builder
+            .push(" AND s.status = ")
+            .push_bind(status.to_owned());
+    }
+    if !os.is_empty() {
+        builder.push(" AND s.os = ").push_bind(os.to_owned());
+    }
+    if !search.is_empty() {
+        let pattern = format!("%{search}%");
+        builder.push(
+            " AND (s.hostname LIKE ? OR s.username LIKE ? OR s.internal_ip LIKE ? OR s.external_ip LIKE ?)",
+        );
+        for _ in 0..4 {
+            builder.push_bind(pattern.clone());
         }
     }
+    if suspicious {
+        builder.push(
+            " AND (s.status = 'dead' AND (s.hostname LIKE 'tcp_%' OR LOWER(COALESCE(s.username, '')) = 'unknown' OR COALESCE(s.pid, 0) = 0))",
+        );
+    }
+    if authenticated.0.scope != "all" {
+        let user_id = authenticated.0.user.id.trim();
+        if user_id.is_empty() {
+            builder.push(" AND 1 = 0");
+        } else {
+            builder.push(" AND (");
+            push_c2_listener_access(&mut builder, user_id);
+            builder.push(")");
+        }
+    }
+    builder
+        .push(" ORDER BY s.last_check_in DESC LIMIT ")
+        .push_bind(limit);
+    let visible = builder
+        .build()
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
     Ok(Json(
         json!({ "sessions": visible.iter().map(session_json).collect::<Vec<_>>() }),
     ))
@@ -2823,23 +2854,28 @@ fn push_c2_listener_access(
     query: &mut QueryBuilder<'_, Sqlite>,
     user_id: &str,
 ) {
-    query.push(
-        "COALESCE(l.owner_user_id, '') = ? \
-         OR (COALESCE(l.project_id, '') <> '' \
-             AND (EXISTS (SELECT 1 FROM projects p \
-                          WHERE p.id = l.project_id AND COALESCE(p.owner_user_id, '') = ?) \
-                  OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa \
-                             WHERE pa.user_id = ? AND pa.resource_type = 'project' \
-                               AND pa.resource_id = l.project_id))) \
-         OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra \
-                    WHERE ra.user_id = ? AND ra.resource_type = 'c2_listener' \
-                      AND ra.resource_id = l.id)",
-    );
     query
+        .push("COALESCE(l.owner_user_id, '') = ")
         .push_bind(user_id.to_owned())
+        .push(
+            " OR (COALESCE(l.project_id, '') <> '' AND (EXISTS \
+             (SELECT 1 FROM projects p WHERE p.id = l.project_id AND \
+              COALESCE(p.owner_user_id, '') = ",
+        )
         .push_bind(user_id.to_owned())
+        .push(
+            ") OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa \
+             WHERE pa.user_id = ",
+        )
         .push_bind(user_id.to_owned())
-        .push_bind(user_id.to_owned());
+        .push(
+            " AND pa.resource_type = 'project' AND pa.resource_id = l.project_id))) \
+             OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra WHERE ra.user_id = ",
+        )
+        .push_bind(user_id.to_owned())
+        .push(
+            " AND ra.resource_type = 'c2_listener' AND ra.resource_id = l.id)",
+        );
 }
 
 fn push_c2_task_where(
@@ -2927,18 +2963,29 @@ fn push_c2_event_where(
     authenticated: &Authenticated,
 ) {
     query.push(" WHERE 1 = 1");
-    for (key, column) in [("level", "level"), ("category", "category")] {
-        if let Some(value) = params
-            .get(key)
-            .map(|value| value.trim())
+    if let Some(raw_levels) = params.get("level") {
+        let levels = raw_levels
+            .split(',')
+            .map(str::trim)
             .filter(|value| !value.is_empty())
-        {
-            query
-                .push(" AND ")
-                .push(column)
-                .push(" = ")
-                .push_bind(value.to_owned());
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if let Some((first, rest)) = levels.split_first() {
+            query.push(" AND level IN (").push_bind(first.clone());
+            for level in rest {
+                query.push(", ").push_bind(level.clone());
+            }
+            query.push(")");
         }
+    }
+    if let Some(value) = params
+        .get("category")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        query
+            .push(" AND category = ")
+            .push_bind(value.to_owned());
     }
     let project_unassigned = parameter_enabled(params, "project_unassigned");
     let project_id = params
@@ -3002,35 +3049,55 @@ fn push_c2_event_where(
             .push_bind(since)
             .push(")");
     }
-    if authenticated.0.scope != "all" {
-        let user_id = authenticated.0.user.id.trim();
-        if user_id.is_empty() {
-            query.push(" AND 1 = 0");
-        } else {
-            query.push(" AND (");
-            query.push(
-                "EXISTS (SELECT 1 FROM c2_sessions s \
-                         JOIN c2_listeners l ON l.id = s.listener_id \
-                         WHERE s.id = c2_events.session_id AND (",
-            );
-            push_c2_listener_access(query, user_id);
-            query.push(
-                ")) OR EXISTS (SELECT 1 FROM c2_tasks t \
-                               JOIN c2_sessions s ON s.id = t.session_id \
-                               JOIN c2_listeners l ON l.id = s.listener_id \
-                               WHERE t.id = c2_events.task_id AND (",
-            );
-            push_c2_listener_access(query, user_id);
-            query.push(
-                ")) OR EXISTS (SELECT 1 FROM c2_listeners l \
-                               WHERE json_valid(c2_events.data_json) \
-                                 AND l.id = json_extract(c2_events.data_json, '$.listener_id') \
-                                 AND (",
-            );
-            push_c2_listener_access(query, user_id);
-            query.push(")))");
+    query.push(" AND ");
+    push_c2_event_access(query, authenticated);
+}
+
+fn push_c2_event_access(
+    query: &mut QueryBuilder<'_, Sqlite>,
+    authenticated: &Authenticated,
+) {
+    if authenticated.0.scope == "all" {
+        query.push("1 = 1");
+        return;
+    }
+    let user_id = authenticated.0.user.id.trim();
+    if user_id.is_empty() {
+        query.push("1 = 0");
+        return;
+    }
+    query.push(
+        "(EXISTS (SELECT 1 FROM c2_sessions s \
+                  JOIN c2_listeners l ON l.id = s.listener_id \
+                  WHERE s.id = c2_events.session_id AND (",
+    );
+    push_c2_listener_access(query, user_id);
+    query.push(
+        ")) OR EXISTS (SELECT 1 FROM c2_tasks t \
+                        JOIN c2_sessions s ON s.id = t.session_id \
+                        JOIN c2_listeners l ON l.id = s.listener_id \
+                        WHERE t.id = c2_events.task_id AND (",
+    );
+    push_c2_listener_access(query, user_id);
+    query.push(
+        ")) OR EXISTS (SELECT 1 FROM c2_listeners l \
+                        WHERE json_valid(c2_events.data_json) \
+                          AND l.id = json_extract(c2_events.data_json, '$.listener_id') \
+                          AND (",
+    );
+    push_c2_listener_access(query, user_id);
+    query.push(")))");
+}
+
+fn push_c2_event_ids(query: &mut QueryBuilder<'_, Sqlite>, ids: &[String]) {
+    query.push(" id IN (");
+    if let Some((first, rest)) = ids.split_first() {
+        query.push_bind(first.clone());
+        for id in rest {
+            query.push(", ").push_bind(id.clone());
         }
     }
+    query.push(")");
 }
 
 async fn list_tasks(
@@ -3254,6 +3321,22 @@ async fn create_task(
 ) -> Result<Json<Value>, ApiError> {
     let session_id = required(&payload, "session_id")?;
     authorize_session_row(&state, &authenticated, &session_id).await?;
+    let conversation_id = payload
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(conversation_id) = conversation_id.as_deref() {
+        crate::access::ensure_conversation_access(
+            &state,
+            &authenticated.0,
+            conversation_id,
+            None,
+            crate::access::MissingResource::Reject,
+        )
+        .await?;
+    }
     let task_type = required(&payload, "task_type")?;
     let id = enqueue_task_row(
         &state,
@@ -3261,10 +3344,7 @@ async fn create_task(
         &task_type,
         payload.get("payload").cloned().unwrap_or_else(|| json!({})),
         &text(&payload, "source"),
-        payload
-            .get("conversation_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        conversation_id,
     )
     .await?;
     emit_event(
@@ -4452,51 +4532,50 @@ async fn delete_events(
     authenticated: Authenticated,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut deleted = 0_u64;
-    for id in string_ids(&payload)? {
-        let row = sqlx::query("SELECT session_id, task_id FROM c2_events WHERE id = ?")
-            .bind(&id)
-            .fetch_optional(state.db.pool())
-            .await
-            .map_err(DatabaseError::from)?;
-        let Some(row) = row else {
-            continue;
-        };
-        if authenticated.0.scope != "all" {
-            let session_id = row
-                .try_get::<Option<String>, _>("session_id")
-                .ok()
-                .flatten()
-                .filter(|value| !value.is_empty());
-            let task_id = row
-                .try_get::<Option<String>, _>("task_id")
-                .ok()
-                .flatten()
-                .filter(|value| !value.is_empty());
-            let allowed = if let Some(session_id) = session_id {
-                authorize_session_row(&state, &authenticated, &session_id)
-                    .await
-                    .is_ok()
-            } else if let Some(task_id) = task_id {
-                authorize_task_row(&state, &authenticated, &task_id)
-                    .await
-                    .is_ok()
-            } else {
-                false
-            };
-            if !allowed {
-                return Err(ApiError::Forbidden(
-                    "event is outside the caller scope".into(),
-                ));
-            }
-        }
-        deleted += sqlx::query("DELETE FROM c2_events WHERE id = ?")
-            .bind(id)
-            .execute(state.db.pool())
+    let ids = string_ids(&payload)?;
+    if ids.is_empty() {
+        return Ok(Json(json!({ "deleted": 0 })));
+    }
+    let mut existing_query = QueryBuilder::<Sqlite>::new("SELECT id FROM c2_events WHERE");
+    push_c2_event_ids(&mut existing_query, &ids);
+    let existing = existing_query
+        .build_query_scalar::<String>()
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?
+        .into_iter()
+        .collect::<HashSet<_>>();
+    if existing.is_empty() {
+        return Ok(Json(json!({ "deleted": 0 })));
+    }
+    if authenticated.0.scope != "all" {
+        let mut access_query =
+            QueryBuilder::<Sqlite>::new("SELECT id FROM c2_events WHERE");
+        push_c2_event_ids(&mut access_query, &ids);
+        access_query.push(" AND ");
+        push_c2_event_access(&mut access_query, &authenticated);
+        let allowed = access_query
+            .build_query_scalar::<String>()
+            .fetch_all(state.db.pool())
             .await
             .map_err(DatabaseError::from)?
-            .rows_affected();
+            .into_iter()
+            .collect::<HashSet<_>>();
+        if existing.iter().any(|id| !allowed.contains(id)) {
+            return Err(ApiError::Forbidden(
+                "event is outside the caller scope".into(),
+            ));
+        }
     }
+    let existing = existing.into_iter().collect::<Vec<_>>();
+    let mut delete_query = QueryBuilder::<Sqlite>::new("DELETE FROM c2_events WHERE");
+    push_c2_event_ids(&mut delete_query, &existing);
+    let deleted = delete_query
+        .build()
+        .execute(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?
+        .rows_affected();
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -4505,20 +4584,6 @@ async fn stream_events(
     authenticated: Authenticated,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let session_filter = query.get("session_id").cloned().unwrap_or_default();
-    let category_filter = query.get("category").cloned().unwrap_or_default();
-    let level_filters = query
-        .get("level")
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-
     let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(32);
     tokio::spawn(async move {
         if tx.send(Ok(": connected\n\n".to_owned())).await.is_err() {
@@ -4531,15 +4596,18 @@ async fn stream_events(
             if tokio::time::Instant::now() >= deadline || tx.is_closed() {
                 break;
             }
-            let rows = sqlx::query(
-                "SELECT id, level, category, session_id, task_id, message, data_json, created_at FROM c2_events WHERE (? = '' OR session_id = ?) AND (? = '' OR category = ?) ORDER BY created_at DESC, rowid DESC LIMIT 200",
-            )
-            .bind(&session_filter)
-            .bind(&session_filter)
-            .bind(&category_filter)
-            .bind(&category_filter)
-            .fetch_all(state.db.pool())
-            .await;
+            let mut event_query = QueryBuilder::<Sqlite>::new(
+                "SELECT id, level, category, session_id, task_id, message, data_json, created_at \
+                 FROM c2_events",
+            );
+            push_c2_event_where(&mut event_query, &query, &authenticated);
+            event_query.push(
+                " ORDER BY created_at DESC, rowid DESC LIMIT 200",
+            );
+            let rows = event_query
+                .build()
+                .fetch_all(state.db.pool())
+                .await;
             match rows {
                 Ok(rows) => {
                     let mut fresh = Vec::new();
@@ -4548,16 +4616,7 @@ async fn stream_events(
                         if !seen.insert(id.clone()) {
                             continue;
                         }
-                        let level = row.get::<String, _>("level");
-                        if !level_filters.is_empty() && !level_filters.contains(&level) {
-                            continue;
-                        }
-                        if authorize_event_row(&state, &authenticated, &row)
-                            .await
-                            .is_ok()
-                        {
-                            fresh.push(row);
-                        }
+                        fresh.push(row);
                     }
                     for row in fresh {
                         let id = row.get::<String, _>("id");
@@ -4585,37 +4644,6 @@ async fn stream_events(
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(ReceiverStream::new(rx)))
         .map_err(|_| ApiError::Internal("failed to build event stream".into()))
-}
-
-async fn authorize_event_row(
-    state: &AppState,
-    authenticated: &Authenticated,
-    row: &sqlx::sqlite::SqliteRow,
-) -> Result<(), ApiError> {
-    if authenticated.0.scope == "all" {
-        return Ok(());
-    }
-    if let Some(session_id) = row
-        .try_get::<Option<String>, _>("session_id")
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty())
-    {
-        authorize_session_row(state, authenticated, &session_id).await?;
-        return Ok(());
-    }
-    if let Some(task_id) = row
-        .try_get::<Option<String>, _>("task_id")
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty())
-    {
-        authorize_task_row(state, authenticated, &task_id).await?;
-        return Ok(());
-    }
-    Err(ApiError::Forbidden(
-        "event is outside the caller scope".into(),
-    ))
 }
 
 async fn list_profiles(

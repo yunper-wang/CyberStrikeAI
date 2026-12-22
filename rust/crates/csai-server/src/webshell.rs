@@ -97,10 +97,11 @@ async fn can_access(
     id: &str,
 ) -> Result<bool, ApiError> {
     let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM webshell_connections w WHERE w.id = ? AND (? = 'all' OR w.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'webshell' AND r.resource_id = w.id) OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'project' AND r.resource_id = w.project_id))",
+        "SELECT COUNT(*) FROM webshell_connections w WHERE w.id = ? AND (? = 'all' OR w.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'webshell' AND r.resource_id = w.id) OR (COALESCE(w.project_id, '') <> '' AND (EXISTS (SELECT 1 FROM projects p WHERE p.id = w.project_id AND p.owner_user_id = ?) OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'project' AND r.resource_id = w.project_id))))",
     )
     .bind(id)
     .bind(&authenticated.0.scope)
+    .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
@@ -135,11 +136,12 @@ async fn list_connections(
 ) -> Result<Json<Value>, ApiError> {
     let project_id = query.get("project_id").map(String::as_str).unwrap_or("");
     let rows = sqlx::query(&format!(
-        "SELECT {CONNECTION_COLUMNS} FROM webshell_connections w WHERE (? = '' OR project_id = ?) AND (? = 'all' OR w.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'webshell' AND r.resource_id = w.id) OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'project' AND r.resource_id = w.project_id)) ORDER BY w.created_at DESC",
+        "SELECT {CONNECTION_COLUMNS} FROM webshell_connections w WHERE (? = '' OR project_id = ?) AND (? = 'all' OR w.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'webshell' AND r.resource_id = w.id) OR (COALESCE(w.project_id, '') <> '' AND (EXISTS (SELECT 1 FROM projects p WHERE p.id = w.project_id AND p.owner_user_id = ?) OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'project' AND r.resource_id = w.project_id)))) ORDER BY w.created_at DESC",
     ))
     .bind(project_id)
     .bind(project_id)
     .bind(&authenticated.0.scope)
+    .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)

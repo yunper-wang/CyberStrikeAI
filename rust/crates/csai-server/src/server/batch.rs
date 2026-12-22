@@ -124,7 +124,10 @@ pub(super) fn ensure_message_in_scope(
     }
 }
 
-pub fn start_batch_scheduler(state: &AppState) {
+pub async fn start_batch_scheduler(state: &AppState) {
+    for (queue_id, owner_user_id) in recover_running_batch_queues(state).await {
+        spawn_batch_queue_worker(state.clone(), queue_id, owner_user_id);
+    }
     let state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
@@ -134,6 +137,36 @@ pub fn start_batch_scheduler(state: &AppState) {
             run_batch_scheduler_tick(&state).await;
         }
     });
+}
+
+async fn recover_running_batch_queues(state: &AppState) -> Vec<(String, String)> {
+    let Ok(rows) = sqlx::query(
+        "SELECT id, COALESCE(owner_user_id, '') AS owner_user_id FROM batch_task_queues WHERE status = 'running'",
+    )
+    .fetch_all(state.db.pool())
+    .await
+    else {
+        return Vec::new();
+    };
+    let mut recovered = Vec::new();
+    for row in rows {
+        let queue_id: String = row.get("id");
+        let owner_user_id: String = row.get("owner_user_id");
+        match state
+            .db
+            .recover_interrupted_batch_queue(
+                &queue_id,
+                "服务重启导致运行中的子任务中断，未自动重试",
+            )
+            .await
+        {
+            Ok(_) => recovered.push((queue_id, owner_user_id)),
+            Err(error) => eprintln!(
+                "csai-server: batch queue recovery failed for {queue_id}: {error}"
+            ),
+        }
+    }
+    recovered
 }
 
 pub async fn run_batch_scheduler_tick(state: &AppState) {
@@ -422,10 +455,7 @@ pub(super) fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_
             }
             if let Err(error) = ensure_queue_can_run(&queue) {
                 // 授权失效/越界/预算超限：暂停并保留待处理子任务，不假装完成。
-                let _ = state
-                    .db
-                    .finish_batch_queue(&queue_id, "paused", &error.to_string())
-                    .await;
+                finish_batch_queue_run(&state, &queue_id, "paused", &error.to_string()).await;
                 return;
             }
             let owner = match state.db.find_user_for_auth_by_id(&owner_user_id).await {
@@ -436,10 +466,7 @@ pub(super) fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_
                         .db
                         .fail_pending_batch_tasks(&queue_id, "failed", &reason)
                         .await;
-                    let _ = state
-                        .db
-                        .finish_batch_queue(&queue_id, "completed", &reason)
-                        .await;
+                    finish_batch_queue_run(&state, &queue_id, "completed", &reason).await;
                     return;
                 }
             };
@@ -448,10 +475,13 @@ pub(super) fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_
                 .pending_batch_tasks(&queue_id, queue.concurrency)
                 .await
             else {
-                let _ = state
-                    .db
-                    .finish_batch_queue(&queue_id, "failed", "failed to load pending tasks")
-                    .await;
+                finish_batch_queue_run(
+                    &state,
+                    &queue_id,
+                    "failed",
+                    "failed to load pending tasks",
+                )
+                .await;
                 return;
             };
             if tasks.is_empty() {
@@ -466,20 +496,14 @@ pub(super) fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_
                     .map(|current| current.discipline().missing_acceptance())
                     .unwrap_or_default();
                 if missing.is_empty() {
-                    let _ = state
-                        .db
-                        .finish_batch_queue(&queue_id, "completed", &summary)
-                        .await;
+                    finish_batch_queue_run(&state, &queue_id, "completed", &summary).await;
                 } else {
                     let reason = format!(
                         "子任务已执行完毕，但目标验收未达成（缺 {} 条：{}），未标记完成；逐条勾选达成并填写证据说明后可标记完成",
                         missing.len(),
                         missing.join("；")
                     );
-                    let _ = state
-                        .db
-                        .finish_batch_queue(&queue_id, "paused", &reason)
-                        .await;
+                    finish_batch_queue_run(&state, &queue_id, "paused", &reason).await;
                 }
                 return;
             }
@@ -490,10 +514,7 @@ pub(super) fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_
                         .db
                         .fail_pending_batch_tasks(&queue_id, "failed", &error)
                         .await;
-                    let _ = state
-                        .db
-                        .finish_batch_queue(&queue_id, "completed", &error)
-                        .await;
+                    finish_batch_queue_run(&state, &queue_id, "completed", &error).await;
                     return;
                 }
             };
@@ -512,10 +533,7 @@ pub(super) fn spawn_batch_queue_worker(state: AppState, queue_id: String, owner_
                         .db
                         .fail_pending_batch_tasks(&queue_id, "blocked", &reason)
                         .await;
-                    let _ = state
-                        .db
-                        .finish_batch_queue(&queue_id, "completed", &reason)
-                        .await;
+                    finish_batch_queue_run(&state, &queue_id, "completed", &reason).await;
                     return;
                 }
             };
@@ -919,6 +937,19 @@ pub(super) async fn advance_cron_schedule_after_start(state: &AppState, queue_id
     if let Ok(next) = compute_next_run_at(queue.cron_expr.trim()) {
         let _ = state.db.refresh_batch_queue_next_run(queue_id, &next).await;
     }
+}
+
+async fn finish_batch_queue_run(
+    state: &AppState,
+    queue_id: &str,
+    status: &str,
+    error: &str,
+) {
+    let _ = state
+        .db
+        .finish_batch_queue(queue_id, status, error)
+        .await;
+    advance_cron_schedule_after_start(state, queue_id).await;
 }
 
 pub(super) async fn create_batch_queue(
@@ -1590,4 +1621,83 @@ pub(super) async fn complete_batch_queue(
         .await?
         .ok_or_else(|| ApiError::NotFound("batch queue not found".into()))?;
     Ok(Json(json!({ "queue": updated, "message": "队列已标记完成" })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    async fn test_state() -> (tempfile::TempDir, AppState) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = AppConfig {
+            version: "test".into(),
+            ..AppConfig::default()
+        };
+        config.database.path = temp.path().join("conversations.db").display().to_string();
+        config.agent.workspace_root_dir = temp.path().join("workspace").display().to_string();
+        config.server.static_dir = temp.path().join("static").display().to_string();
+        let tools = temp.path().join("tools");
+        std::fs::create_dir_all(&tools).expect("tools dir");
+        config.security.tools_dir = tools.display().to_string();
+        let state = AppState::new(config).await.expect("app state");
+        (temp, state)
+    }
+
+    #[tokio::test]
+    async fn recovery_marks_interrupted_batch_tasks_failed_and_keeps_queue_running() {
+        let (_temp, state) = test_state().await;
+        let now = crate::db::sqlite_time_now();
+        sqlx::query(
+            r#"
+            INSERT INTO batch_task_queues
+                (id, title, role, agent_mode, hitl_policy, schedule_mode,
+                 schedule_enabled, project_id, concurrency, status, created_at,
+                 owner_user_id)
+            VALUES ('q1', 'Recovered', '', 'single', '', 'manual', 1, '', 1,
+                    'running', ?, 'owner-1')
+            "#,
+        )
+        .bind(&now)
+        .execute(state.db.pool())
+        .await
+        .expect("insert queue");
+        for (id, status) in [("t-running", "running"), ("t-pending", "pending")] {
+            sqlx::query(
+                "INSERT INTO batch_tasks (id, queue_id, message, status, started_at) VALUES (?, 'q1', ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(status)
+            .bind((status == "running").then_some(now.clone()))
+            .execute(state.db.pool())
+            .await
+            .expect("insert task");
+        }
+
+        let recovered = recover_running_batch_queues(&state).await;
+        assert_eq!(recovered, vec![("q1".to_owned(), "owner-1".to_owned())]);
+
+        let running: (String, String) =
+            sqlx::query_as("SELECT status, COALESCE(error, '') FROM batch_tasks WHERE id = 't-running'")
+                .fetch_one(state.db.pool())
+                .await
+                .expect("running task");
+        assert_eq!(running.0, "failed");
+        assert!(running.1.contains("服务重启"));
+        let pending: String =
+            sqlx::query_scalar("SELECT status FROM batch_tasks WHERE id = 't-pending'")
+                .fetch_one(state.db.pool())
+                .await
+                .expect("pending task");
+        assert_eq!(pending, "pending");
+        let queue: (String, String) = sqlx::query_as(
+            "SELECT status, COALESCE(last_run_error, '') FROM batch_task_queues WHERE id = 'q1'",
+        )
+        .fetch_one(state.db.pool())
+        .await
+        .expect("queue");
+        assert_eq!(queue.0, "running");
+        assert!(queue.1.contains("服务重启"));
+    }
 }

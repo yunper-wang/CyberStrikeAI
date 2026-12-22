@@ -47,12 +47,19 @@ const ACCESS_SQL: &str = r#"
     (? = 'all'
      OR EXISTS (
          SELECT 1 FROM conversations c
-         WHERE c.id = conversation_id
+         LEFT JOIN projects p ON p.id = c.project_id
+         WHERE c.id = hitl_interrupts.conversation_id
            AND (COALESCE(c.owner_user_id, '') = ?
                 OR EXISTS (
                     SELECT 1 FROM rbac_resource_assignments ra
                     WHERE ra.user_id = ? AND ra.resource_type = 'conversation'
                       AND ra.resource_id = c.id
+                )
+                OR COALESCE(p.owner_user_id, '') = ?
+                OR EXISTS (
+                    SELECT 1 FROM rbac_resource_assignments pa
+                    WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                      AND pa.resource_id = p.id
                 ))
      ))
 "#;
@@ -108,6 +115,8 @@ impl Database {
             .bind(scope)
             .bind(user_id)
             .bind(user_id)
+            .bind(user_id)
+            .bind(user_id)
             .bind(&filter.conversation_id)
             .bind(&filter.conversation_id)
             .bind(&filter.tool_name)
@@ -134,6 +143,8 @@ impl Database {
         let total =
             sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM ({base}) AS hitl_count"))
                 .bind(scope)
+                .bind(user_id)
+                .bind(user_id)
                 .bind(user_id)
                 .bind(user_id)
                 .bind(&filter.conversation_id)

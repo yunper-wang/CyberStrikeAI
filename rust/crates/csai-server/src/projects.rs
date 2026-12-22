@@ -1314,7 +1314,30 @@ impl Database {
                    AND (? = 'all' OR COALESCE(v.owner_user_id, '') = ?
                         OR EXISTS (SELECT 1 FROM rbac_resource_assignments a
                                    WHERE a.user_id = ? AND a.resource_type = 'vulnerability'
-                                     AND a.resource_id = v.id))) AS open_vulnerabilities
+                                     AND a.resource_id = v.id)
+                        OR (COALESCE(v.project_id, '') != ''
+                            AND (EXISTS (SELECT 1 FROM projects vp
+                                         WHERE vp.id = v.project_id
+                                           AND COALESCE(vp.owner_user_id, '') = ?)
+                                 OR EXISTS (SELECT 1 FROM rbac_resource_assignments vpa
+                                            WHERE vpa.user_id = ? AND vpa.resource_type = 'project'
+                                              AND vpa.resource_id = v.project_id)))
+                        OR (COALESCE(v.conversation_id, '') != ''
+                            AND EXISTS (
+                                SELECT 1 FROM conversations vc
+                                LEFT JOIN projects vcp ON vcp.id = vc.project_id
+                                WHERE vc.id = v.conversation_id
+                                  AND (
+                                      COALESCE(vc.owner_user_id, '') = ?
+                                      OR EXISTS (SELECT 1 FROM rbac_resource_assignments vca
+                                                 WHERE vca.user_id = ? AND vca.resource_type = 'conversation'
+                                                   AND vca.resource_id = vc.id)
+                                      OR COALESCE(vcp.owner_user_id, '') = ?
+                                      OR EXISTS (SELECT 1 FROM rbac_resource_assignments vcpa
+                                                 WHERE vcpa.user_id = ? AND vcpa.resource_type = 'project'
+                                                   AND vcpa.resource_id = vcp.id)
+                                  )
+                            )))) AS open_vulnerabilities
             "#,
         )
         .bind(scope)
@@ -1324,6 +1347,12 @@ impl Database {
         .bind(user_id)
         .bind(user_id)
         .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .fetch_one(self.pool())

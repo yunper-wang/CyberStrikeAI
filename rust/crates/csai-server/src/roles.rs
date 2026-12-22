@@ -200,7 +200,7 @@ fn write_role_file(directory: &Path, role: &Value) -> Result<(), ApiError> {
     let yaml = serde_yaml::to_string(role)
         .map_err(|error| ApiError::Internal(format!("序列化角色配置失败: {error}")))?;
     let path = directory.join(format!("{}.yaml", sanitize_file_name(name)));
-    std::fs::write(path, yaml)
+    crate::atomic_fs::write_atomic(&path, yaml.as_bytes(), false)
         .map_err(|error| ApiError::Internal(format!("保存角色配置文件失败: {error}")))
 }
 

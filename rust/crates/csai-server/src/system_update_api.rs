@@ -476,12 +476,9 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
     }
-    let temporary = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| format!("failed to serialize update state: {error}"))?;
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
-    std::fs::rename(&temporary, path)
+    crate::atomic_fs::write_atomic(path, &bytes, false)
         .map_err(|error| format!("failed to publish {}: {error}", path.display()))
 }
 

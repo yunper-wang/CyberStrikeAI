@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 use uuid::Uuid;
 
 use crate::config::KnowledgeConfig;
@@ -112,7 +112,7 @@ pub async fn create_knowledge_item(
             DatabaseError::Invalid(format!("failed to create directory: {error}"))
         })?;
     }
-    std::fs::write(&path, content).map_err(|error| {
+    crate::atomic_fs::write_atomic(&path, content.as_bytes(), false).map_err(|error| {
         DatabaseError::Invalid(format!("failed to write knowledge file: {error}"))
     })?;
     let id = Uuid::new_v4().to_string();
@@ -173,7 +173,7 @@ pub async fn update_knowledge_item(
             DatabaseError::Invalid(format!("failed to create directory: {error}"))
         })?;
     }
-    std::fs::write(&new_path, content).map_err(|error| {
+    crate::atomic_fs::write_atomic(&new_path, content.as_bytes(), false).map_err(|error| {
         DatabaseError::Invalid(format!("failed to write knowledge file: {error}"))
     })?;
     if new_path != existing_path {
@@ -279,11 +279,30 @@ pub async fn list_knowledge_categories(
     .bind(offset)
     .fetch_all(db.pool())
     .await?;
+    if rows.is_empty() {
+        return Ok((Vec::new(), total));
+    }
+    let mut items_by_category = BTreeMap::<String, Vec<KnowledgeItem>>::new();
+    let mut item_query = QueryBuilder::<Sqlite>::new(
+        "SELECT id, category, title, file_path, '' AS content, created_at, updated_at FROM knowledge_base_items WHERE category IN (",
+    );
+    let mut separated = item_query.separated(", ");
+    for row in &rows {
+        separated.push_bind(row.get::<String, _>("category"));
+    }
+    item_query.push(") ORDER BY category, title");
+    for item_row in item_query.build().fetch_all(db.pool()).await? {
+        let item = item_from_row(item_row);
+        items_by_category
+            .entry(item.category.clone())
+            .or_default()
+            .push(item);
+    }
     let mut categories = Vec::with_capacity(rows.len());
     for row in rows {
         let category: String = row.get("category");
         let item_count: i64 = row.get("item_count");
-        let items = list_knowledge_items(db, &category, 0, 0, false).await?;
+        let items = items_by_category.remove(&category).unwrap_or_default();
         categories.push(json!({
             "category": category,
             "itemCount": item_count,

@@ -38,11 +38,25 @@ async fn test_app_with_channel(provider: &str, model: &str, base_url: &str) -> T
     test_app_with_channel_and_extra_recipes(provider, model, base_url, &[]).await
 }
 
+async fn test_app_with_memory_enabled() -> TestApp {
+    test_app_with_options("echo", "echo", "http://127.0.0.1:9/v1", &[], true).await
+}
+
 async fn test_app_with_channel_and_extra_recipes(
     provider: &str,
     model: &str,
     base_url: &str,
     extra_recipes: &[(&str, &str)],
+) -> TestApp {
+    test_app_with_options(provider, model, base_url, extra_recipes, false).await
+}
+
+async fn test_app_with_options(
+    provider: &str,
+    model: &str,
+    base_url: &str,
+    extra_recipes: &[(&str, &str)],
+    memory_enabled: bool,
 ) -> TestApp {
     let temp = tempfile::tempdir().expect("tempdir");
     let database_path = temp.path().join("conversations.db").display().to_string();
@@ -89,6 +103,11 @@ parameters:
     let quoted_knowledge = serde_json::to_string(&knowledge_path).expect("quoted knowledge path");
     let quoted_workspace = serde_json::to_string(&workspace_path).expect("quoted workspace path");
     let quoted_plugins = serde_json::to_string(&plugin_path).expect("quoted plugins path");
+    let memory_config = if memory_enabled {
+        "memory:\n  enabled: true\n"
+    } else {
+        ""
+    };
     std::fs::write(
         &config_path,
         format!(
@@ -100,6 +119,7 @@ parameters:
              agent:\n  workspace_root_dir: {quoted_workspace}\n\
              security:\n  tools_dir: {quoted_tools}\n  tool_description_mode: full\n\
              knowledge:\n  enabled: true\n  base_path: {quoted_knowledge}\n\
+             {memory_config}\
              unknown_legacy_module:\n  enabled: true\n"
         ),
     )
@@ -2340,6 +2360,91 @@ async fn vulnerability_workflow_lists_filters_stats_updates_and_archives() {
     assert_eq!(listed["total"], 1);
     assert_eq!(listed["vulnerabilities"][0]["id"], vulnerability_id);
 
+    let (status, host_filtered) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?host_q=example.test",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{host_filtered}");
+    assert_eq!(host_filtered["total"], 1);
+    let (status, host_missing) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?host_q=missing.example",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{host_missing}");
+    assert_eq!(host_missing["total"], 0);
+
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({"title": "Vulnerability filter conversation"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id");
+    let now = csai_server::db::sqlite_time_now();
+    sqlx::query(
+        "UPDATE vulnerabilities SET conversation_id = ? WHERE id = ?",
+    )
+    .bind(conversation_id)
+    .bind(vulnerability_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("bind vulnerability conversation");
+    sqlx::query(
+        "INSERT INTO batch_task_queues (id, title, status, created_at) VALUES ('queue-filter', 'Queue Filter Title', 'completed', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert queue");
+    sqlx::query(
+        "INSERT INTO batch_tasks (id, queue_id, message, conversation_id, status) VALUES ('task-filter', 'queue-filter', 'scan', ?, 'completed')",
+    )
+    .bind(conversation_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert task");
+    sqlx::query(
+        "INSERT INTO vulnerability_assessment_sources (vulnerability_id, assessment_id, assessment_name, step_id, step_title, conversation_id) VALUES (?, 'assessment-filter', 'Assessment Filter', 'step-filter', 'Step Filter', ?)",
+    )
+    .bind(vulnerability_id)
+    .bind(conversation_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert assessment source");
+    for (query, expected) in [
+        ("task_q=Queue%20Filter", 1),
+        ("task_q=missing", 0),
+        ("task_id=task-filter", 1),
+        ("assessment_id=assessment-filter", 1),
+        ("assessment_step_id=step-filter", 1),
+        ("task_q=Assessment%20Filter", 1),
+    ] {
+        let (status, filtered) = call(
+            &app,
+            Method::GET,
+            &format!("/api/vulnerabilities?{query}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {filtered}");
+        assert_eq!(
+            filtered["total"], expected,
+            "{query}: {filtered}"
+        );
+    }
+
     let (status, stats) = call(
         &app,
         Method::GET,
@@ -3456,6 +3561,40 @@ async fn operations_api_scopes_monitor_usage_and_audit_data() {
         call(&app, Method::GET, "/api/monitor", Some(&scoped_token), None).await;
     assert_eq!(status, StatusCode::OK, "{scoped_monitor}");
     assert_eq!(scoped_monitor["total"], 0);
+    sqlx::query(
+        "INSERT INTO projects(id, name, status, created_at, updated_at, owner_user_id) VALUES ('ops-owned-project', '所属项目', 'active', ?, ?, 'ops-user-id')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert owned project");
+    sqlx::query(
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('ops-project-conversation', '项目会话', ?, ?, 'ops-owned-project', ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(&admin_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project conversation");
+    sqlx::query(
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-project', 'http_request', '{}', 'completed', ?, ?, 'ops-project-conversation')",
+    )
+    .bind(&now)
+    .bind(&admin_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project execution");
+    let (status, inherited_monitor) =
+        call(&app, Method::GET, "/api/monitor", Some(&scoped_token), None).await;
+    assert_eq!(status, StatusCode::OK, "{inherited_monitor}");
+    assert_eq!(inherited_monitor["total"], 1, "{inherited_monitor}");
+    assert_eq!(
+        inherited_monitor["executions"][0]["id"],
+        "exec-project",
+        "{inherited_monitor}"
+    );
 
     let (status, scoped_audit) = call(
         &app,
@@ -9402,7 +9541,13 @@ async fn evidence_pagination_filters_visibility_before_slicing_pages() {
         .execute(app.state.db.pool())
         .await
         .expect("assign role");
-    for permission in ["chat:read", "chat:write", "monitor:read", "agent:execute"] {
+    for permission in [
+        "chat:read",
+        "chat:write",
+        "monitor:read",
+        "agent:execute",
+        "vulnerability:read",
+    ] {
         sqlx::query(
             "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('evidence-role', ?, ?)",
         )
@@ -9524,6 +9669,201 @@ async fn evidence_pagination_filters_visibility_before_slicing_pages() {
     assert_eq!(second["items"].as_array().map(Vec::len), Some(1));
     assert_eq!(second["items"][0]["id"], user_ids[1]);
     assert_eq!(second["has_more"], false);
+
+    sqlx::query(
+        "INSERT INTO vulnerabilities (id, conversation_id, owner_user_id, title, severity, status, created_at, updated_at) VALUES ('user-vuln', ?, 'evidence-user', 'User visible', 'high', 'open', ?, ?)",
+    )
+    .bind(user_conversation_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert user vulnerability");
+    sqlx::query(
+        "INSERT INTO vulnerabilities (id, owner_user_id, title, severity, status, created_at, updated_at) VALUES ('admin-vuln', 'admin', 'Admin only', 'high', 'open', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert admin vulnerability");
+    for evidence_id in &user_ids {
+        for vulnerability_id in ["user-vuln", "admin-vuln"] {
+            sqlx::query(
+                "INSERT INTO operation_evidence_bindings (evidence_id, vulnerability_id, role, note) VALUES (?, ?, 'proof', '')",
+            )
+            .bind(evidence_id)
+            .bind(vulnerability_id)
+            .execute(app.state.db.pool())
+            .await
+            .expect("insert evidence binding");
+        }
+    }
+    let (status, bound) = call(
+        &app,
+        Method::GET,
+        "/api/evidence?kind=http&vulnerability_id=user-vuln&limit=30",
+        Some(&user_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    let bound_items = bound["items"].as_array().expect("bound items");
+    assert_eq!(bound_items.len(), 2);
+    for item in bound_items {
+        let bindings = item["bindings"].as_array().expect("bindings");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0]["vulnerability_id"], "user-vuln");
+    }
+}
+
+#[tokio::test]
+async fn c2_event_filters_stream_and_delete_enforce_listener_scope() {
+    let app = test_app().await;
+    let now = csai_server::db::sqlite_time_now();
+    let password_hash = bcrypt::hash("scope-password", 4).expect("hash");
+    sqlx::query(
+        "INSERT INTO rbac_users (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at) VALUES ('c2-scope-user', 'c2-scope', 'C2 Scope', ?, 1, 0, ?, ?)",
+    )
+    .bind(password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert user");
+    sqlx::query(
+        "INSERT INTO rbac_roles (id, name, description, scope, is_system, created_at, updated_at) VALUES ('c2-scope-role', 'C2 Scope', '', 'assigned', 0, ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert role");
+    sqlx::query("INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('c2-scope-user', 'c2-scope-role', ?)")
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("assign role");
+    for permission in ["c2:read", "c2:delete"] {
+        sqlx::query("INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('c2-scope-role', ?, ?)")
+            .bind(permission)
+            .bind(&now)
+            .execute(app.state.db.pool())
+            .await
+            .expect("grant permission");
+    }
+    let admin_token = login(&app, "admin", "admin-password").await;
+    let user_token = login(&app, "c2-scope", "scope-password").await;
+    for (id, owner) in [
+        ("listener-user", "c2-scope-user"),
+        ("listener-admin", "admin"),
+    ] {
+        sqlx::query(
+            "INSERT INTO c2_listeners (id, name, type, bind_port, status, config_json, owner_user_id, created_at) VALUES (?, ?, 'http_beacon', 0, 'stopped', '{}', ?, ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(owner)
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("insert listener");
+    }
+    for (id, level, listener_id) in [
+        ("event-user", "info", Some("listener-user")),
+        ("event-admin", "warn", Some("listener-admin")),
+        ("event-orphan", "critical", None),
+    ] {
+        let data = listener_id
+            .map(|id| json!({"listener_id": id}).to_string())
+            .unwrap_or_else(|| "{}".into());
+        sqlx::query(
+            "INSERT INTO c2_events (id, level, category, message, data_json, created_at) VALUES (?, ?, 'scope', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(level)
+        .bind(format!("{id} message"))
+        .bind(data)
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("insert event");
+    }
+
+    let (status, visible) = call(
+        &app,
+        Method::GET,
+        "/api/c2/events?level=info,warn",
+        Some(&user_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{visible}");
+    let events = visible["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], "event-user");
+
+    let (status, grouped) = call(
+        &app,
+        Method::GET,
+        "/api/c2/events?level=warn,critical",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grouped}");
+    assert_eq!(grouped["events"].as_array().map(Vec::len), Some(2));
+
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/c2/events",
+        Some(&user_token),
+        Some(json!({"ids": ["event-admin"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        "/api/c2/events",
+        Some(&user_token),
+        Some(json!({"ids": ["event-user"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["deleted"], 1);
+
+    let stream_response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/c2/events/stream?level=info,warn")
+                .header(header::AUTHORIZATION, format!("Bearer {user_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("event stream response");
+    assert_eq!(stream_response.status(), StatusCode::OK);
+    let mut stream = stream_response.into_body().into_data_stream();
+    let connected = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.next(),
+    )
+    .await
+    .expect("connected frame timeout")
+    .expect("connected frame")
+    .expect("connected bytes");
+    assert!(String::from_utf8_lossy(&connected).contains(": connected"));
+    let leaked = tokio::time::timeout(
+        std::time::Duration::from_millis(700),
+        stream.next(),
+    )
+    .await;
+    assert!(leaked.is_err(), "inaccessible event leaked into SSE stream");
 }
 
 #[tokio::test]
@@ -12732,6 +13072,99 @@ async fn memory_endpoints_are_disabled_by_default() {
 }
 
 #[tokio::test]
+async fn memory_project_queries_require_project_access() {
+    let app = test_app_with_memory_enabled().await;
+    let now = csai_server::db::sqlite_time_now();
+    sqlx::query(
+        "INSERT INTO projects (id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-memory', '记忆项目', 'active', ?, ?, 'admin-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert memory project");
+    sqlx::query(
+        "INSERT INTO memory_atoms (id, scope, scope_id, kind, content, confidence, created_at, updated_at) VALUES ('atom-project', 'project', 'p-memory', 'fact', '仅项目成员可见', 'confirmed', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project memory");
+
+    let password_hash = bcrypt::hash("memory-user-secret", 4).expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES ('memory-user', 'memoryuser', '记忆用户', ?, 1, 0, ?, ?)
+        "#,
+    )
+    .bind(&password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert memory user");
+    sqlx::query(
+        "INSERT INTO rbac_roles (id, name, description, scope, is_system, created_at, updated_at) VALUES ('memory-role', '记忆角色', '', 'assigned', 0, ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert memory role");
+    sqlx::query(
+        "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('memory-user', 'memory-role', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("assign memory role");
+    sqlx::query(
+        "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('memory-role', 'knowledge:read', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("grant memory permission");
+
+    let token = login(&app, "memoryuser", "memory-user-secret").await;
+    let (status, denied) = call(
+        &app,
+        Method::GET,
+        "/api/memory/atoms?projectId=p-memory",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+    sqlx::query(
+        "INSERT INTO rbac_resource_assignments (id, user_id, resource_type, resource_id, created_at) VALUES ('assign-memory-project', 'memory-user', 'project', 'p-memory', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("assign memory project");
+    let (status, allowed) = call(
+        &app,
+        Method::GET,
+        "/api/memory/atoms?projectId=p-memory",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{allowed}");
+    assert!(
+        allowed["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "atom-project")),
+        "{allowed}"
+    );
+}
+
+#[tokio::test]
 async fn scope_discipline_gates_batch_and_deep_assessment() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
@@ -13184,7 +13617,12 @@ async fn methodology_coverage_is_user_scoped_and_binding_requires_vulnerability_
         .execute(app.state.db.pool())
         .await
         .expect("assign scoped role");
-    for permission in ["vulnerability:read", "vulnerability:write", "monitor:read"] {
+    for permission in [
+        "vulnerability:read",
+        "vulnerability:write",
+        "monitor:read",
+        "assessments:read",
+    ] {
         sqlx::query(
             "INSERT INTO rbac_role_permissions(role_id, permission_key, created_at) VALUES ('scope-role', ?, ?)",
         )
@@ -13218,6 +13656,14 @@ async fn methodology_coverage_is_user_scoped_and_binding_requires_vulnerability_
     .execute(app.state.db.pool())
     .await
     .expect("insert own conversation");
+    sqlx::query(
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-project-owned', '项目会话', ?, ?, 'p-own', 'admin-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project-owned conversation");
     sqlx::query(
         "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-other', '其他会话', ?, ?, 'p-other', 'admin-user')",
     )
@@ -13269,8 +13715,42 @@ async fn methodology_coverage_is_user_scoped_and_binding_requires_vulnerability_
     .execute(app.state.db.pool())
     .await
     .expect("insert binding");
+    let payload_text = r#"{"request_headers":{},"request_body":"","response_headers":{},"response_body":""}"#;
+    let sealed_payload =
+        csai_server::secrets::encrypt_for_state(&app.state, payload_text).expect("seal payload");
+    let payload_digest = hex::encode(Sha256::digest(payload_text.as_bytes()));
+    sqlx::query(
+        "UPDATE operation_evidence SET payload = ?, sha256 = ? WHERE id = 'ev-private'",
+    )
+    .bind(&sealed_payload)
+    .bind(&payload_digest)
+    .execute(app.state.db.pool())
+    .await
+    .expect("seal private evidence payload");
+    sqlx::query(
+        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev-project-owned', 'admin-user', 'p-own', 'c-project-owned', '', 'http', 'http_request', 'GET', 'https://own.example.test/project', 200, 'sha', ?, '{}')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project-owned evidence");
 
     let token = login(&app, "scopeuser", "scope-secret").await;
+    let (status, visible_evidence) = call(
+        &app,
+        Method::GET,
+        "/api/evidence?kind=http&limit=100",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{visible_evidence}");
+    assert!(
+        visible_evidence["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "ev-project-owned")),
+        "conversation access must inherit project ownership without project:read: {visible_evidence}"
+    );
     let (status, coverage) =
         call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{coverage}");
@@ -13333,4 +13813,752 @@ async fn methodology_coverage_is_user_scoped_and_binding_requires_vulnerability_
     .await
     .expect("binding count");
     assert_eq!(binding_count, 1, "out-of-scope unbind must not remove binding");
+
+    sqlx::query(
+        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-assigned', 'c-other', '越权证据测试', 'high', 'open', 'sql_injection', 'https://other.example.test/', 'p-other', 'admin-user', 'pending', 'L2', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert assigned vulnerability");
+    sqlx::query(
+        "INSERT INTO rbac_resource_assignments(id, user_id, resource_type, resource_id, created_at) VALUES ('assign-v', 'scope-user', 'vulnerability', 'v-assigned', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("assign vulnerability");
+    sqlx::query(
+        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev-bound-hidden', 'admin-user', 'p-other', 'c-other', '', 'http', 'http_request', 'GET', 'https://other.example.test/bound', 200, 'sha', ?, '{}')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert hidden bound evidence");
+    sqlx::query(
+        "INSERT INTO operation_evidence_bindings(evidence_id, vulnerability_id, role, note) VALUES ('ev-bound-hidden', 'v-assigned', 'proof', '')",
+    )
+    .execute(app.state.db.pool())
+    .await
+    .expect("bind hidden evidence");
+    sqlx::query(
+        "INSERT INTO deep_assessments(id, owner_user_id, project_id, name, status, payload, updated_at) VALUES ('da-private', 'admin-user', 'p-other', '私有测评', 'running', '{}', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert hidden assessment");
+    sqlx::query(
+        "INSERT INTO deep_assessment_sessions(task_id, step_id, conversation_id) VALUES ('da-private', 'question', 'c-other')",
+    )
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert hidden assessment session");
+    sqlx::query(
+        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev-candidate-hidden', 'admin-user', 'p-other', 'c-other', '', 'http', 'http_request', 'GET', 'https://other.example.test/candidate', 200, 'sha', ?, '{}')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert hidden candidate evidence");
+
+    let (status, lineage) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities/v-assigned/lineage",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lineage}");
+    assert_eq!(lineage["evidence_binding"]["bound_count"], 0, "{lineage}");
+    assert!(
+        lineage["bound_evidence"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["id"] != "ev-bound-hidden")),
+        "{lineage}"
+    );
+    assert!(
+        lineage["candidate_evidence"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["id"] != "ev-candidate-hidden")),
+        "{lineage}"
+    );
+
+    let (status, filtered) = call(
+        &app,
+        Method::GET,
+        "/api/evidence?kind=http&vulnerability_id=v-other",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "vulnerability filter must not reveal bindings for an inaccessible vulnerability: {filtered}"
+    );
+    let (status, filtered) = call(
+        &app,
+        Method::GET,
+        "/api/evidence?assessment_id=da-private",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "assessment filter must not reveal evidence for an inaccessible assessment: {filtered}"
+    );
+    let (status, detail) =
+        call(&app, Method::GET, "/api/evidence/ev-private", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["record"]["bindings"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "evidence detail must redact inaccessible vulnerability bindings: {detail}"
+    );
+
+    let (status, coverage) =
+        call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{coverage}");
+    let injection = coverage["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["key"] == "injection")
+        .unwrap();
+    assert_eq!(injection["vulnerability_count"], 2, "{coverage}");
+    assert_eq!(
+        injection["bound_evidence_count"], 0,
+        "hidden evidence must not affect coverage counts: {coverage}"
+    );
+}
+
+#[tokio::test]
+async fn project_ownership_inherits_scoped_resource_access() {
+    let app = test_app().await;
+    let admin_token = login(&app, "admin", "admin-password").await;
+    let now = csai_server::db::sqlite_time_now();
+    let password_hash = bcrypt::hash("project-owner-secret", 4).expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES ('project-owner', 'projectowner', '项目所有者', ?, 1, 0, ?, ?)
+        "#,
+    )
+    .bind(&password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project owner");
+    sqlx::query(
+        "INSERT INTO rbac_roles (id, name, description, scope, is_system, created_at, updated_at) VALUES ('project-owner-role', '项目所有者', '', 'assigned', 0, ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project owner role");
+    sqlx::query(
+        "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('project-owner', 'project-owner-role', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("assign project owner role");
+    for permission in [
+        "agent:execute",
+        "asset:read",
+        "assessments:read",
+        "assessments:write",
+        "c2:read",
+        "c2:write",
+        "hitl:read",
+        "mcp:read",
+        "monitor:read",
+        "project:read",
+        "tasks:read",
+        "vulnerability:read",
+        "webshell:read",
+        "workflow:write",
+        "workflow:read",
+    ] {
+        sqlx::query(
+            "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('project-owner-role', ?, ?)",
+        )
+        .bind(permission)
+        .bind(&now)
+        .execute(app.state.db.pool())
+        .await
+        .expect("grant project owner permission");
+    }
+    sqlx::query(
+        "INSERT INTO projects (id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-inherit', '继承项目', 'active', ?, ?, 'project-owner')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert inherited project");
+    sqlx::query(
+        "INSERT INTO projects (id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-other', 'Other project', 'active', ?, ?, 'admin-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert other project");
+    sqlx::query(
+        "INSERT INTO conversations (id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-other', 'Other conversation', ?, ?, 'p-other', 'admin-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert other conversation");
+    let workflow_graph = json!({
+        "nodes": [
+            { "id": "start", "type": "start", "label": "Start" },
+            {
+                "id": "output",
+                "type": "output",
+                "label": "Output",
+                "config": { "output_key": "result", "source": "message" }
+            }
+        ],
+        "edges": [
+            { "id": "edge-1", "source": "start", "target": "output" }
+        ]
+    });
+    sqlx::query(
+        "INSERT INTO workflow_definitions (id, name, description, version, graph_json, enabled, created_at, updated_at) VALUES ('wf-project-only', 'Project workflow', '', 1, ?, 1, ?, ?)",
+    )
+    .bind(workflow_graph.to_string())
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project workflow");
+    sqlx::query(
+        "INSERT INTO conversations (id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-inherit', '项目会话', ?, ?, 'p-inherit', 'admin-user')",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert project conversation");
+
+    let (status, imported) = call(
+        &app,
+        Method::POST,
+        "/api/assets/import",
+        Some(&admin_token),
+        Some(json!({
+            "assets": [{
+                "host": "https://project-only.example.test",
+                "project_id": "p-inherit"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+
+    let (status, assessment) = call(
+        &app,
+        Method::POST,
+        "/api/deep-assessments",
+        Some(&admin_token),
+        Some(json!({
+            "name": "Project assessment",
+            "objective": "Verify inherited project access",
+            "project_id": "p-inherit"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{assessment}");
+    let assessment_id = assessment["task"]["id"]
+        .as_str()
+        .expect("assessment id")
+        .to_owned();
+    let listener_port = reserve_port().await;
+    let (status, listener) = call(
+        &app,
+        Method::POST,
+        "/api/c2/listeners",
+        Some(&admin_token),
+        Some(json!({
+            "project_id": "p-inherit",
+            "name": "Inherited listener",
+            "type": "http",
+            "bind_host": "127.0.0.1",
+            "bind_port": listener_port
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    let listener_id = listener["listener"]["id"]
+        .as_str()
+        .expect("listener id")
+        .to_owned();
+    sqlx::query(
+        "INSERT INTO c2_sessions (id, listener_id, implant_uuid, hostname, username, os, arch, pid, is_admin, internal_ip, status, first_seen_at, last_check_in, metadata_json, note) VALUES ('session-inherit', ?, 'implant-inherit', 'host-inherit', 'operator', 'linux', 'x86_64', 1, 0, '10.0.0.9', 'active', ?, ?, '{}', '')",
+    )
+    .bind(&listener_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert inherited c2 session");
+
+    let (status, batch) = call(
+        &app,
+        Method::POST,
+        "/api/batch-tasks",
+        Some(&admin_token),
+        Some(json!({
+            "title": "Project batch",
+            "tasks": ["verify inherited batch access"],
+            "projectId": "p-inherit"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let queue_id = batch["queueId"]
+        .as_str()
+        .expect("batch queue id")
+        .to_owned();
+
+    let (status, connection) = call(
+        &app,
+        Method::POST,
+        "/api/webshell/connections",
+        Some(&admin_token),
+        Some(json!({
+            "project_id": "p-inherit",
+            "url": "http://project-only.example.test/shell.php",
+            "password": "webshell-secret",
+            "type": "php",
+            "method": "post"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{connection}");
+    let connection_id = connection["id"]
+        .as_str()
+        .expect("webshell connection id")
+        .to_owned();
+
+    sqlx::query(
+        "INSERT INTO asm_tasks (id, resource_id, resource_name, provider, project_id, conversation_id, owner_user_id, remote_task_id, created_at, updated_at) VALUES ('asmtask-inherit', 'asmres-inherit', 'Inherited', 'arl', 'p-inherit', 'c-inherit', 'admin-user', 'remote-inherit', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert inherited asm task");
+    sqlx::query(
+        "INSERT INTO workflow_runs (id, workflow_id, workflow_version, conversation_id, project_id, status, input_json, started_at) VALUES ('wf-inherit', 'workflow-inherit', 1, NULL, 'p-inherit', 'awaiting_hitl', '{}', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert inherited workflow run");
+    sqlx::query(
+        "INSERT INTO vulnerabilities (id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-inherit', 'c-inherit', '项目继承漏洞', 'high', 'open', 'sql_injection', 'https://project-only.example.test/', '', 'admin-user', 'pending', 'L2', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert inherited vulnerability");
+    sqlx::query(
+        "INSERT INTO hitl_interrupts (id, conversation_id, mode, tool_name, tool_call_id, payload, status, reviewer, created_at, decided_by) VALUES ('hitl-inherit', 'c-inherit', 'approval', 'dangerous_tool', 'call-inherit', '{}', 'pending', 'human', ?, 'human')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert inherited hitl interrupt");
+    sqlx::query(
+        "INSERT INTO asm_agent_continuations (id, task_ids_json, conversation_id, owner_user_id, trigger_source, behavior, delivery_mode, running_prompt, idle_prompt, status, agent_was_running, agent_started_at, consumed_task_ids_json, consumed_at, consumed_tool, attempts, last_error, ready_at, completed_at, created_at, updated_at) VALUES ('continuation-inherit', '[]', 'c-inherit', 'admin-user', 'task', 'auto', 'conversation', '', '', 'waiting', 0, NULL, '[]', NULL, '', 0, '', NULL, NULL, ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert inherited continuation");
+    sqlx::query(
+        "INSERT INTO tool_executions (id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-inherit', 'sqlmap', '{\"url\":\"https://project-only.example.test/\"}', 'completed', ?, 'admin-user', 'c-inherit')",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert inherited tool execution");
+
+    let owner_token = login(&app, "projectowner", "project-owner-secret").await;
+    let (status, assessments) = call(
+        &app,
+        Method::GET,
+        "/api/deep-assessments?limit=100",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assessments}");
+    assert!(
+        assessments["tasks"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == assessment_id)),
+        "{assessments}"
+    );
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/deep-assessments/{assessment_id}"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["task"]["id"], assessment_id);
+    let (status, listener) = call(
+        &app,
+        Method::GET,
+        &format!("/api/c2/listeners/{listener_id}"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listener}");
+    let (status, moved) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/c2/listeners/{listener_id}"),
+        Some(&owner_token),
+        Some(json!({ "project_id": "p-other" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{moved}");
+    let (status, cross_conversation_task) = call(
+        &app,
+        Method::POST,
+        "/api/c2/sessions/session-inherit/tasks",
+        Some(&owner_token),
+        Some(json!({
+            "task_type": "shell",
+            "payload": { "command": "id" },
+            "conversation_id": "c-other"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "{cross_conversation_task}"
+    );
+    let (status, denied_workflow) = call(
+        &app,
+        Method::POST,
+        "/api/workflows/wf-project-only/run",
+        Some(&owner_token),
+        Some(json!({
+            "inputs": {
+                "projectId": "p-other",
+                "message": "should be denied"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied_workflow}");
+    let (status, allowed_workflow) = call(
+        &app,
+        Method::POST,
+        "/api/workflows/wf-project-only/run",
+        Some(&owner_token),
+        Some(json!({
+            "inputs": {
+                "projectId": "p-inherit",
+                "message": "project owner may run"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{allowed_workflow}");
+    let asset_id: String = sqlx::query_scalar(
+        "SELECT id FROM assets WHERE project_id = 'p-inherit' LIMIT 1",
+    )
+    .fetch_one(app.state.db.pool())
+    .await
+    .expect("inherited asset id");
+    let (status, attached) = call(
+        &app,
+        Method::POST,
+        &format!("/api/deep-assessments/{assessment_id}/assets"),
+        Some(&owner_token),
+        Some(json!({ "asset_ids": [asset_id], "replace": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{attached}");
+    assert!(
+        attached["assets"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == asset_id)),
+        "{attached}"
+    );
+
+    let (status, queues) = call(
+        &app,
+        Method::GET,
+        "/api/batch-tasks?limit=100",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{queues}");
+    assert!(
+        queues["queues"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == queue_id)),
+        "{queues}"
+    );
+
+    let (status, connections) = call(
+        &app,
+        Method::GET,
+        "/api/webshell/connections",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{connections}");
+    assert!(
+        connections
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == connection_id)),
+        "{connections}"
+    );
+
+    let (status, stats) = call(
+        &app,
+        Method::GET,
+        "/api/assets/stats?days=7",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["total"], 1, "{stats}");
+    assert_eq!(stats["protocols"][0]["name"], "https", "{stats}");
+    assert_eq!(stats["protocols"][0]["count"], 1, "{stats}");
+
+    let (status, tasks) = call(
+        &app,
+        Method::GET,
+        "/api/asm/tasks?page_size=100",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tasks}");
+    assert!(
+        tasks["tasks"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "asmtask-inherit")),
+        "{tasks}"
+    );
+    let (status, task) = call(
+        &app,
+        Method::GET,
+        "/api/asm/tasks/asmtask-inherit",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+
+    let (status, run) = call(
+        &app,
+        Method::GET,
+        "/api/workflows/runs/wf-inherit",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let (status, pending) = call(
+        &app,
+        Method::GET,
+        "/api/workflows/runs/pending",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert!(
+        pending["runs"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "wf-inherit")),
+        "{pending}"
+    );
+
+    let (status, vulnerability) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities/v-inherit",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{vulnerability}");
+    assert_eq!(vulnerability["id"], "v-inherit");
+
+    let (status, hitl) = call(
+        &app,
+        Method::GET,
+        "/api/hitl/pending?pageSize=100",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{hitl}");
+    assert!(
+        hitl["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "hitl-inherit")),
+        "{hitl}"
+    );
+
+    let (status, continuations) = call(
+        &app,
+        Method::GET,
+        "/api/asm/agent-continuations?page_size=100",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{continuations}");
+    assert!(
+        continuations["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "continuation-inherit")),
+        "{continuations}"
+    );
+
+    let (status, timeline) = call(
+        &app,
+        Method::GET,
+        "/api/monitor/calls-timeline?range=7d",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{timeline}");
+    assert_eq!(timeline["summary"]["totalCalls"], 1, "{timeline}");
+
+    let summary = app
+        .state
+        .db
+        .project_dashboard_summary("project-owner", "assigned", 5)
+        .await
+        .unwrap_or_else(|error| panic!("dashboard query failed: {error:?}"));
+    assert_eq!(summary.open_vulnerabilities, 1);
+    let (status, dashboard) = call(
+        &app,
+        Method::GET,
+        "/api/projects/dashboard-summary",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dashboard}");
+    assert_eq!(dashboard["open_vulnerabilities"], 1, "{dashboard}");
+}
+
+#[tokio::test]
+async fn methodology_requires_monitor_permission_for_evidence_and_execution_counts() {
+    let app = test_app().await;
+    let now = csai_server::db::sqlite_time_now();
+    let password_hash = bcrypt::hash("vuln-only-secret", 4).expect("hash");
+    sqlx::query(
+        r#"
+        INSERT INTO rbac_users
+            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
+        VALUES ('vuln-only-user', 'vulnonly', '仅漏洞用户', ?, 1, 0, ?, ?)
+        "#,
+    )
+    .bind(&password_hash)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert vulnerability-only user");
+    sqlx::query(
+        "INSERT INTO rbac_roles(id, name, description, scope, is_system, created_at, updated_at) VALUES ('vuln-only-role', '仅漏洞读取', '', 'all', 0, ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert vulnerability-only role");
+    sqlx::query(
+        "INSERT INTO rbac_user_roles(user_id, role_id, created_at) VALUES ('vuln-only-user', 'vuln-only-role', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("assign vulnerability-only role");
+    sqlx::query(
+        "INSERT INTO rbac_role_permissions(role_id, permission_key, created_at) VALUES ('vuln-only-role', 'vulnerability:read', ?)",
+    )
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("grant vulnerability read");
+    for sql in [
+        "INSERT INTO projects(id, name, status, created_at, updated_at, owner_user_id) VALUES ('p1', '项目', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'admin-user')",
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c1', '会话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'p1', 'admin-user')",
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec1', 'sqlmap', '{}', 'completed', '2026-01-01T00:01:00Z', 'admin-user', 'c1')",
+        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v1', 'c1', 'SQL注入', 'high', 'open', 'sql_injection', 'https://example.test/', 'p1', 'admin-user', 'pending', 'L2', '2026-01-01T00:02:00Z', '2026-01-01T00:02:00Z')",
+        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev1', 'admin-user', 'p1', 'c1', 'exec1', 'http', 'http_request', 'GET', 'https://example.test/', 200, 'sha', '2026-01-01T00:03:00Z', '{}')",
+        "INSERT INTO operation_evidence_bindings(evidence_id, vulnerability_id, role, note) VALUES ('ev1', 'v1', 'proof', '')",
+    ] {
+        sqlx::query(sql)
+            .execute(app.state.db.pool())
+            .await
+            .expect("insert methodology fixture");
+    }
+
+    let token = login(&app, "vulnonly", "vuln-only-secret").await;
+    let (status, lineage) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities/v1/lineage",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lineage}");
+    assert_eq!(lineage["bound_evidence"].as_array().map(Vec::len), Some(0));
+    assert_eq!(lineage["tool_executions"].as_array().map(Vec::len), Some(0));
+    assert_eq!(lineage["evidence_binding"]["bound_count"], 0);
+
+    let (status, coverage) =
+        call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{coverage}");
+    let injection = coverage["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["key"] == "injection")
+        .unwrap();
+    assert_eq!(injection["vulnerability_count"], 1, "{coverage}");
+    assert_eq!(injection["tool_execution_count"], 0, "{coverage}");
+    assert_eq!(injection["bound_evidence_count"], 0, "{coverage}");
 }

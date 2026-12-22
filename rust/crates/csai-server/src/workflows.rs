@@ -1106,18 +1106,33 @@ async fn run_allowed(
         return Ok(true);
     }
     let conversation_id = run["conversation_id"].as_str().unwrap_or_default();
-    if conversation_id.is_empty() {
-        return Ok(false);
+    if !conversation_id.is_empty()
+        && state
+            .db
+            .user_can_access(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                "conversation",
+                conversation_id,
+            )
+            .await?
+    {
+        return Ok(true);
     }
-    Ok(state
-        .db
-        .user_can_access(
-            &authenticated.0.user.id,
-            &authenticated.0.scope,
-            "conversation",
-            conversation_id,
-        )
-        .await?)
+    let project_id = run["project_id"].as_str().unwrap_or_default();
+    if !project_id.is_empty()
+        && state
+            .db
+            .user_can_access_project(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                project_id,
+            )
+            .await?
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub async fn get_workflow_run(
@@ -2698,6 +2713,22 @@ pub async fn run_workflow(
             .await?
     {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
+    }
+    if let Some(project_id) = inputs.get("projectId").and_then(Value::as_str) {
+        let project_id = project_id.trim();
+        if !project_id.is_empty()
+            && authenticated.0.scope != "all"
+            && !state
+                .db
+                .user_can_access_project(
+                    &authenticated.0.user.id,
+                    &authenticated.0.scope,
+                    project_id,
+                )
+                .await?
+        {
+            return Err(ApiError::Forbidden("无权访问该资源".into()));
+        }
     }
     let run_id = uuid::Uuid::new_v4().to_string();
     let now = crate::db::sqlite_time_now();

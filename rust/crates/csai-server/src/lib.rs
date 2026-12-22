@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "512"]
 
+mod atomic_fs;
+
 pub mod asm;
 pub mod access;
 pub mod asm_upstream;

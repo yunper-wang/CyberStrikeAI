@@ -20,19 +20,30 @@ fn memory_config(state: &AppState) -> Result<crate::config::LongTermMemoryConfig
     Ok(config)
 }
 
-fn memory_context(
+async fn memory_context(
     state: &AppState,
     authenticated: &Authenticated,
     project_id: Option<&str>,
 ) -> Result<crate::long_term_memory::MemoryContext, ApiError> {
     let config = memory_config(state)?;
+    let project_id = project_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(project_id) = project_id.as_deref() {
+        crate::access::ensure_project_access(
+            state,
+            &authenticated.0,
+            project_id,
+            None,
+            crate::access::MissingResource::Allow,
+        )
+        .await?;
+    }
     Ok(crate::long_term_memory::MemoryContext {
         user_id: authenticated.0.user.id.clone(),
         team_id: config.team_id,
-        project_id: project_id
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
+        project_id,
     })
 }
 
@@ -42,7 +53,7 @@ pub(super) async fn memory_status(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "knowledge:read")?;
     let config = memory_config(&state)?;
-    let context = memory_context(&state, &authenticated, None)?;
+    let context = memory_context(&state, &authenticated, None).await?;
     let count = crate::long_term_memory::count_atoms(&state.db, &context).await?;
     Ok(Json(json!({
         "enabled": true,
@@ -60,7 +71,7 @@ pub(super) async fn list_memory_atoms(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "knowledge:read")?;
     let config = memory_config(&state)?;
-    let context = memory_context(&state, &authenticated, query.project_id.as_deref())?;
+    let context = memory_context(&state, &authenticated, query.project_id.as_deref()).await?;
     let atoms = if let Some(search) = query
         .q
         .as_deref()
@@ -81,7 +92,7 @@ pub(super) async fn delete_memory_atom(
     Query(query): Query<MemoryQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "knowledge:write")?;
-    let context = memory_context(&state, &authenticated, query.project_id.as_deref())?;
+    let context = memory_context(&state, &authenticated, query.project_id.as_deref()).await?;
     let deleted =
         crate::long_term_memory::delete_atom_scoped(&state.db, &atom_id, &context).await?;
     if !deleted {

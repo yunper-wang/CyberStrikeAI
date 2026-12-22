@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use serde::Serialize;
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 use uuid::Uuid;
 
 use crate::db::{Database, DatabaseError, sqlite_time_now};
@@ -232,6 +234,20 @@ impl Database {
                  SELECT 1 FROM rbac_resource_assignments ra
                  WHERE ra.user_id = ? AND ra.resource_type = 'batch_task'
                    AND ra.resource_id = q.id
+             )
+             OR (
+                 COALESCE(q.project_id, '') != ''
+                 AND (
+                     EXISTS (
+                         SELECT 1 FROM projects p
+                         WHERE p.id = q.project_id AND COALESCE(p.owner_user_id, '') = ?
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM rbac_resource_assignments pa
+                         WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                           AND pa.resource_id = q.project_id
+                     )
+                 )
              ))
         "#;
         let keyword = format!("%{}%", filter.keyword);
@@ -245,6 +261,8 @@ impl Database {
             "#
         ))
         .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(&filter.status)
@@ -268,6 +286,8 @@ impl Database {
         .bind(scope)
         .bind(user_id)
         .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
         .bind(&filter.status)
         .bind(&filter.status)
         .bind(&filter.status)
@@ -276,21 +296,36 @@ impl Database {
         .bind(&keyword)
         .fetch_one(self.pool())
         .await?;
+        let queue_ids = rows
+            .iter()
+            .map(|row| row.get::<String, _>("id"))
+            .collect::<Vec<_>>();
+        let mut tasks_by_queue = HashMap::<String, Vec<BatchTask>>::new();
+        if !queue_ids.is_empty() {
+            let mut task_query = QueryBuilder::<Sqlite>::new(
+                "SELECT queue_id, id, message, COALESCE(conversation_id, '') AS conversation_id, status, started_at, completed_at, COALESCE(error, '') AS error, COALESCE(result, '') AS result FROM batch_tasks WHERE queue_id IN (",
+            );
+            let mut separated = task_query.separated(", ");
+            for queue_id in &queue_ids {
+                separated.push_bind(queue_id);
+            }
+            task_query.push(") ORDER BY queue_id, rowid ASC");
+            let task_rows = task_query.build().fetch_all(self.pool()).await?;
+            for task_row in task_rows {
+                let queue_id: String = task_row.get("queue_id");
+                tasks_by_queue
+                    .entry(queue_id)
+                    .or_default()
+                    .push(task_from_row(task_row));
+            }
+        }
         let mut queues = Vec::with_capacity(rows.len());
         for row in rows {
             let id: String = row.get("id");
-            let tasks = self.batch_tasks(&id).await?;
+            let tasks = tasks_by_queue.remove(&id).unwrap_or_default();
             queues.push(queue_from_row(row, tasks));
         }
         Ok((queues, total))
-    }
-
-    async fn batch_tasks(&self, queue_id: &str) -> Result<Vec<BatchTask>, DatabaseError> {
-        Ok(self
-            .get_batch_queue(queue_id)
-            .await?
-            .map(|queue| queue.tasks)
-            .unwrap_or_default())
     }
 
     pub async fn batch_queue_access(
@@ -311,10 +346,26 @@ impl Database {
                        SELECT 1 FROM rbac_resource_assignments ra
                        WHERE ra.user_id = ? AND ra.resource_type = 'batch_task'
                          AND ra.resource_id = q.id
+                   )
+                   OR (
+                       COALESCE(q.project_id, '') != ''
+                       AND (
+                           EXISTS (
+                               SELECT 1 FROM projects p
+                               WHERE p.id = q.project_id AND COALESCE(p.owner_user_id, '') = ?
+                           )
+                           OR EXISTS (
+                               SELECT 1 FROM rbac_resource_assignments pa
+                               WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                 AND pa.resource_id = q.project_id
+                           )
+                       )
                    ))
             "#,
         )
         .bind(id)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .fetch_one(self.pool())
@@ -513,6 +564,37 @@ impl Database {
         .await?
         .rows_affected();
         Ok(result > 0)
+    }
+
+    pub async fn recover_interrupted_batch_queue(
+        &self,
+        queue_id: &str,
+        reason: &str,
+    ) -> Result<u64, DatabaseError> {
+        let now = sqlite_time_now();
+        let mut transaction = self.pool().begin().await?;
+        let recovered = sqlx::query(
+            r#"
+            UPDATE batch_tasks
+            SET status = 'failed', completed_at = ?, error = ?
+            WHERE queue_id = ? AND status = 'running'
+            "#,
+        )
+        .bind(&now)
+        .bind(reason)
+        .bind(queue_id)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        sqlx::query(
+            "UPDATE batch_task_queues SET last_run_error = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(reason)
+        .bind(queue_id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(recovered)
     }
 
     pub async fn pause_batch_queue(&self, id: &str) -> Result<bool, DatabaseError> {

@@ -96,14 +96,7 @@ pub fn write_previous_metadata(target: &Path, metadata: &Value) -> Result<(), St
     let path = previous_metadata_path(target);
     let bytes = serde_json::to_vec_pretty(metadata)
         .map_err(|error| format!("failed to serialize update metadata: {error}"))?;
-    let temporary = with_suffix(&path, ".tmp");
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
-    if path.exists() {
-        std::fs::remove_file(&path)
-            .map_err(|error| format!("failed to replace {}: {error}", path.display()))?;
-    }
-    std::fs::rename(&temporary, &path)
+    crate::atomic_fs::write_atomic(&path, &bytes, false)
         .map_err(|error| format!("failed to publish {}: {error}", path.display()))
 }
 
@@ -190,8 +183,9 @@ fn copy_atomic(source: &Path, destination: &Path) -> Result<(), String> {
         &format!(".tmp-{}", uuid::Uuid::new_v4().simple()),
     );
     copy_file(source, &temporary)?;
-    if destination.exists() {
+    if cfg!(windows) && destination.exists() {
         std::fs::remove_file(destination).map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
             format!(
                 "failed to replace destination {}: {error}",
                 destination.display()
@@ -233,6 +227,14 @@ fn copy_file(source: &Path, destination: &Path) -> Result<(), String> {
             )
         })?;
     }
+    std::fs::File::open(destination)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| {
+            format!(
+                "failed to flush {}: {error}",
+                destination.display()
+            )
+        })?;
     Ok(())
 }
 

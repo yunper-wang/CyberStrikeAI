@@ -21,7 +21,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 
 use crate::db::sqlite_time_now;
 use crate::server::{ApiError, AppState, Authenticated, ensure_permission as require};
@@ -178,10 +178,15 @@ impl StageCounts {
     }
 }
 
-async fn compute_counts(state: &AppState, scope: &Scope) -> Result<Vec<StageCounts>, ApiError> {
+async fn compute_counts(
+    state: &AppState,
+    session: &crate::auth::Session,
+    scope: &Scope,
+) -> Result<Vec<StageCounts>, ApiError> {
     // 所有统计都遵守当前用户的资源范围；无项目/会话时也不能跨用户聚合。
-    let tool_rows = sqlx::query(
-        r#"
+    let tool_rows = if session.has_permission("monitor:read") {
+        sqlx::query(
+            r#"
         SELECT t.tool_name AS tool_name, substr(t.arguments, 1, 1000) AS arguments
         FROM tool_executions t
         LEFT JOIN conversations c ON c.id = t.conversation_id
@@ -217,19 +222,22 @@ async fn compute_counts(state: &AppState, scope: &Scope) -> Result<Vec<StageCoun
                    )
                )))
         "#,
-    )
-    .bind(&scope.conversation_id)
-    .bind(&scope.conversation_id)
-    .bind(&scope.project_id)
-    .bind(&scope.project_id)
-    .bind(&scope.access_scope)
-    .bind(&scope.user_id)
-    .bind(&scope.user_id)
-    .bind(&scope.user_id)
-    .bind(&scope.user_id)
-    .bind(&scope.user_id)
-    .fetch_all(state.db.pool())
-    .await?;
+        )
+        .bind(&scope.conversation_id)
+        .bind(&scope.conversation_id)
+        .bind(&scope.project_id)
+        .bind(&scope.project_id)
+        .bind(&scope.access_scope)
+        .bind(&scope.user_id)
+        .bind(&scope.user_id)
+        .bind(&scope.user_id)
+        .bind(&scope.user_id)
+        .bind(&scope.user_id)
+        .fetch_all(state.db.pool())
+        .await?
+    } else {
+        Vec::new()
+    };
     let vuln_rows = sqlx::query(
         r#"
         SELECT v.id, COALESCE(v.vulnerability_type, '') AS vtype, v.title,
@@ -255,16 +263,24 @@ async fn compute_counts(state: &AppState, scope: &Scope) -> Result<Vec<StageCoun
                          AND pa.resource_id = v.project_id
                    )
                ))
-               OR (COALESCE(v.conversation_id, '') != '' AND (
-                   EXISTS (
-                       SELECT 1 FROM conversations c
-                       WHERE c.id = v.conversation_id AND COALESCE(c.owner_user_id, '') = ?
-                   )
-                   OR EXISTS (
-                       SELECT 1 FROM rbac_resource_assignments ca
-                       WHERE ca.user_id = ? AND ca.resource_type = 'conversation'
-                         AND ca.resource_id = v.conversation_id
-                   )
+               OR (COALESCE(v.conversation_id, '') != '' AND EXISTS (
+                   SELECT 1 FROM conversations c
+                   LEFT JOIN projects cp ON cp.id = c.project_id
+                   WHERE c.id = v.conversation_id
+                     AND (
+                         COALESCE(c.owner_user_id, '') = ?
+                         OR EXISTS (
+                             SELECT 1 FROM rbac_resource_assignments ca
+                             WHERE ca.user_id = ? AND ca.resource_type = 'conversation'
+                               AND ca.resource_id = c.id
+                         )
+                         OR COALESCE(cp.owner_user_id, '') = ?
+                         OR EXISTS (
+                             SELECT 1 FROM rbac_resource_assignments cpa
+                             WHERE cpa.user_id = ? AND cpa.resource_type = 'project'
+                               AND cpa.resource_id = cp.id
+                         )
+                     )
                )))
         "#,
     )
@@ -279,14 +295,21 @@ async fn compute_counts(state: &AppState, scope: &Scope) -> Result<Vec<StageCoun
     .bind(&scope.user_id)
     .bind(&scope.user_id)
     .bind(&scope.user_id)
+    .bind(&scope.user_id)
+    .bind(&scope.user_id)
     .fetch_all(state.db.pool())
     .await?;
     // 已绑定证据计数（按漏洞归属阶段）：绑定关系是真实留痕，未绑定的不计。
-    let binding_rows = sqlx::query(
-        "SELECT vulnerability_id, COUNT(*) AS n FROM operation_evidence_bindings GROUP BY vulnerability_id",
-    )
-    .fetch_all(state.db.pool())
-    .await?;
+    // 证据可见性必须逐条应用，避免可从统计数字旁路获知无权查看的证据。
+    let mut binding_query = QueryBuilder::<Sqlite>::new(
+        "SELECT b.vulnerability_id, COUNT(*) AS n \
+         FROM operation_evidence_bindings b \
+         JOIN operation_evidence e ON e.id = b.evidence_id \
+         WHERE 1 = 1",
+    );
+    crate::evidence::push_visibility_filter(&mut binding_query, session);
+    binding_query.push(" GROUP BY b.vulnerability_id");
+    let binding_rows = binding_query.build().fetch_all(state.db.pool()).await?;
     let bindings: BTreeMap<String, i64> = binding_rows
         .iter()
         .map(|row| (row.get::<String, _>("vulnerability_id"), row.get::<i64, _>("n")))
@@ -315,16 +338,24 @@ async fn compute_counts(state: &AppState, scope: &Scope) -> Result<Vec<StageCoun
                          AND pa.resource_id = v.project_id
                    )
                ))
-               OR (COALESCE(v.conversation_id, '') != '' AND (
-                   EXISTS (
-                       SELECT 1 FROM conversations c
-                       WHERE c.id = v.conversation_id AND COALESCE(c.owner_user_id, '') = ?
-                   )
-                   OR EXISTS (
-                       SELECT 1 FROM rbac_resource_assignments ca
-                       WHERE ca.user_id = ? AND ca.resource_type = 'conversation'
-                         AND ca.resource_id = v.conversation_id
-                   )
+               OR (COALESCE(v.conversation_id, '') != '' AND EXISTS (
+                   SELECT 1 FROM conversations c
+                   LEFT JOIN projects cp ON cp.id = c.project_id
+                   WHERE c.id = v.conversation_id
+                     AND (
+                         COALESCE(c.owner_user_id, '') = ?
+                         OR EXISTS (
+                             SELECT 1 FROM rbac_resource_assignments ca
+                             WHERE ca.user_id = ? AND ca.resource_type = 'conversation'
+                               AND ca.resource_id = c.id
+                         )
+                         OR COALESCE(cp.owner_user_id, '') = ?
+                         OR EXISTS (
+                             SELECT 1 FROM rbac_resource_assignments cpa
+                             WHERE cpa.user_id = ? AND cpa.resource_type = 'project'
+                               AND cpa.resource_id = cp.id
+                         )
+                     )
                )))
         "#,
     )
@@ -333,6 +364,8 @@ async fn compute_counts(state: &AppState, scope: &Scope) -> Result<Vec<StageCoun
     .bind(&scope.project_id)
     .bind(&scope.project_id)
     .bind(&scope.access_scope)
+    .bind(&scope.user_id)
+    .bind(&scope.user_id)
     .bind(&scope.user_id)
     .bind(&scope.user_id)
     .bind(&scope.user_id)
@@ -412,8 +445,12 @@ async fn load_marks(
         .collect())
 }
 
-async fn coverage_payload(state: &AppState, scope: &Scope) -> Result<Value, ApiError> {
-    let counts = compute_counts(state, scope).await?;
+async fn coverage_payload(
+    state: &AppState,
+    session: &crate::auth::Session,
+    scope: &Scope,
+) -> Result<Value, ApiError> {
+    let counts = compute_counts(state, session, scope).await?;
     let marks = load_marks(state, scope).await?;
     let mut tested = 0i64;
     let mut untested = 0i64;
@@ -475,7 +512,9 @@ pub async fn get_coverage(
         query.conversation_id.as_deref(),
     )
     .await?;
-    Ok(Json(coverage_payload(&state, &scope).await?))
+    Ok(Json(
+        coverage_payload(&state, &authenticated.0, &scope).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -511,7 +550,7 @@ pub async fn put_coverage_mark(
         if reason.chars().count() > 500 {
             return Err(ApiError::BadRequest("不适用说明过长（上限 500 字）".into()));
         }
-        let counts = compute_counts(&state, &scope).await?;
+        let counts = compute_counts(&state, &authenticated.0, &scope).await?;
         let index = STAGES.iter().position(|s| s.key == stage.key).unwrap_or(0);
         if counts[index].total() > 0 {
             return Err(ApiError::Conflict(
@@ -548,7 +587,9 @@ pub async fn put_coverage_mark(
         .execute(state.db.pool())
         .await?;
     }
-    Ok(Json(coverage_payload(&state, &scope).await?))
+        Ok(Json(
+            coverage_payload(&state, &authenticated.0, &scope).await?,
+        ))
 }
 
 /// 漏洞血缘：来源线索 / 工具执行 / 会话 / 证据绑定，只回真实关联。
@@ -648,33 +689,35 @@ pub async fn vulnerability_lineage(
     .bind(&id)
     .fetch_all(state.db.pool())
     .await?;
-    let bound_evidence = bound_rows
-        .iter()
-        .map(|row| {
-            json!({
-                "id": row.get::<String, _>("id"),
-                "kind": row.get::<String, _>("kind"),
-                "source": row.get::<String, _>("source"),
-                "method": row.get::<String, _>("method"),
-                "url": row.get::<String, _>("url"),
-                "status": row.get::<i64, _>("status"),
-                "duration_ms": row.get::<i64, _>("duration_ms"),
-                "truncated": row.get::<i64, _>("truncated") != 0,
-                "sha256": row.get::<String, _>("sha256"),
-                "created_at": row.get::<String, _>("created_at"),
-                "conversation_id": row.get::<String, _>("conversation_id"),
-                "project_id": row.get::<String, _>("project_id"),
-                "execution_id": row.get::<String, _>("execution_id"),
-                "role": row.get::<String, _>("role"),
-                "note": row.get::<String, _>("note"),
-            })
-        })
-        .collect::<Vec<_>>();
-    let linked_execution_ids: BTreeSet<String> = bound_rows
-        .iter()
-        .map(|row| row.get::<String, _>("execution_id"))
-        .filter(|value| !value.is_empty())
-        .collect();
+    let mut bound_evidence = Vec::new();
+    let mut linked_execution_ids = BTreeSet::new();
+    for row in &bound_rows {
+        let evidence_id: String = row.get("id");
+        if !crate::evidence::evidence_is_visible(&state, &authenticated.0, &evidence_id).await? {
+            continue;
+        }
+        let execution_id: String = row.get("execution_id");
+        if !execution_id.is_empty() {
+            linked_execution_ids.insert(execution_id.clone());
+        }
+        bound_evidence.push(json!({
+            "id": evidence_id,
+            "kind": row.get::<String, _>("kind"),
+            "source": row.get::<String, _>("source"),
+            "method": row.get::<String, _>("method"),
+            "url": row.get::<String, _>("url"),
+            "status": row.get::<i64, _>("status"),
+            "duration_ms": row.get::<i64, _>("duration_ms"),
+            "truncated": row.get::<i64, _>("truncated") != 0,
+            "sha256": row.get::<String, _>("sha256"),
+            "created_at": row.get::<String, _>("created_at"),
+            "conversation_id": row.get::<String, _>("conversation_id"),
+            "project_id": row.get::<String, _>("project_id"),
+            "execution_id": execution_id,
+            "role": row.get::<String, _>("role"),
+            "note": row.get::<String, _>("note"),
+        }));
+    }
 
     // 可绑定候选：同会话或同项目的 HTTP 证据（未绑定本漏洞），口径与 bind 一致。
     let candidate_rows = sqlx::query(
@@ -696,73 +739,77 @@ pub async fn vulnerability_lineage(
     .bind(&id)
     .fetch_all(state.db.pool())
     .await?;
-    let candidate_evidence = candidate_rows
-        .iter()
-        .map(|row| {
-            let source: String = row.get("source");
-            json!({
-                "id": row.get::<String, _>("id"),
-                "kind": row.get::<String, _>("kind"),
-                "source": source,
-                "method": row.get::<String, _>("method"),
-                "url": row.get::<String, _>("url"),
-                "status": row.get::<i64, _>("status"),
-                "created_at": row.get::<String, _>("created_at"),
-                "conversation_id": row.get::<String, _>("conversation_id"),
-                "project_id": row.get::<String, _>("project_id"),
-                "execution_id": row.get::<String, _>("execution_id"),
-                // web_fetch 来源仅可作 supporting（与 bind_evidence 口径一致）。
-                "bindable": !archived,
-                "supporting_only": source == "web_fetch",
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut candidate_evidence = Vec::new();
+    for row in &candidate_rows {
+        let evidence_id: String = row.get("id");
+        if !crate::evidence::evidence_is_visible(&state, &authenticated.0, &evidence_id).await? {
+            continue;
+        }
+        let source: String = row.get("source");
+        candidate_evidence.push(json!({
+            "id": evidence_id,
+            "kind": row.get::<String, _>("kind"),
+            "source": source,
+            "method": row.get::<String, _>("method"),
+            "url": row.get::<String, _>("url"),
+            "status": row.get::<i64, _>("status"),
+            "created_at": row.get::<String, _>("created_at"),
+            "conversation_id": row.get::<String, _>("conversation_id"),
+            "project_id": row.get::<String, _>("project_id"),
+            "execution_id": row.get::<String, _>("execution_id"),
+            // web_fetch 来源仅可作 supporting（与 bind_evidence 口径一致）。
+            "bindable": !archived,
+            "supporting_only": source == "web_fetch",
+        }));
+    }
 
     // 工具执行：证据 execution_id 直连（basis=evidence_execution）优先，
     // 其余同会话执行标 basis=same_conversation，不冒充直连因果。
     let mut executions = Vec::new();
     let mut seen_executions = BTreeSet::new();
-    for execution_id in &linked_execution_ids {
-        if let Some(row) = sqlx::query(
-            "SELECT id, tool_name, status, start_time, end_time, COALESCE(conversation_id, '') AS conversation_id FROM tool_executions WHERE id = ?",
-        )
-        .bind(execution_id)
-        .fetch_optional(state.db.pool())
-        .await?
-        {
-            seen_executions.insert(execution_id.clone());
-            executions.push(json!({
-                "id": row.get::<String, _>("id"),
-                "tool_name": row.get::<String, _>("tool_name"),
-                "status": row.get::<String, _>("status"),
-                "start_time": row.get::<String, _>("start_time"),
-                "end_time": row.get::<Option<String>, _>("end_time"),
-                "conversation_id": row.get::<String, _>("conversation_id"),
-                "basis": "evidence_execution",
-            }));
-        }
-    }
-    if !conversation_id.is_empty() {
-        let rows = sqlx::query(
-            "SELECT id, tool_name, status, start_time, end_time FROM tool_executions WHERE conversation_id = ? ORDER BY start_time ASC LIMIT 50",
-        )
-        .bind(&conversation_id)
-        .fetch_all(state.db.pool())
-        .await?;
-        for row in &rows {
-            let execution_id: String = row.get("id");
-            if seen_executions.contains(&execution_id) {
-                continue;
+    if authenticated.0.has_permission("monitor:read") {
+        for execution_id in &linked_execution_ids {
+            if let Some(row) = sqlx::query(
+                "SELECT id, tool_name, status, start_time, end_time, COALESCE(conversation_id, '') AS conversation_id FROM tool_executions WHERE id = ?",
+            )
+            .bind(execution_id)
+            .fetch_optional(state.db.pool())
+            .await?
+            {
+                seen_executions.insert(execution_id.clone());
+                executions.push(json!({
+                    "id": row.get::<String, _>("id"),
+                    "tool_name": row.get::<String, _>("tool_name"),
+                    "status": row.get::<String, _>("status"),
+                    "start_time": row.get::<String, _>("start_time"),
+                    "end_time": row.get::<Option<String>, _>("end_time"),
+                    "conversation_id": row.get::<String, _>("conversation_id"),
+                    "basis": "evidence_execution",
+                }));
             }
-            executions.push(json!({
-                "id": execution_id,
-                "tool_name": row.get::<String, _>("tool_name"),
-                "status": row.get::<String, _>("status"),
-                "start_time": row.get::<String, _>("start_time"),
-                "end_time": row.get::<Option<String>, _>("end_time"),
-                "conversation_id": conversation_id,
-                "basis": "same_conversation",
-            }));
+        }
+        if !conversation_id.is_empty() {
+            let rows = sqlx::query(
+                "SELECT id, tool_name, status, start_time, end_time FROM tool_executions WHERE conversation_id = ? ORDER BY start_time ASC LIMIT 50",
+            )
+            .bind(&conversation_id)
+            .fetch_all(state.db.pool())
+            .await?;
+            for row in &rows {
+                let execution_id: String = row.get("id");
+                if seen_executions.contains(&execution_id) {
+                    continue;
+                }
+                executions.push(json!({
+                    "id": execution_id,
+                    "tool_name": row.get::<String, _>("tool_name"),
+                    "status": row.get::<String, _>("status"),
+                    "start_time": row.get::<String, _>("start_time"),
+                    "end_time": row.get::<Option<String>, _>("end_time"),
+                    "conversation_id": conversation_id,
+                    "basis": "same_conversation",
+                }));
+            }
         }
     }
 
@@ -869,7 +916,7 @@ pub async fn vulnerability_lineage(
         "related_facts": related_facts,
         "assets": assets,
         "evidence_binding": {
-            "bound_count": bound_rows.len(),
+            "bound_count": bound_evidence.len(),
             "has_inline_request_response": has_request || has_response,
             "boundary": "流量留痕仅覆盖经平台 HTTP 工具/证据导入且已记录的请求响应（operation_evidence），以及漏洞上手工填写的请求/响应证据；浏览器、外部工具或未开启记录的流量不会自动留痕。未绑定即显示未绑定，不代表已全量留痕。",
         },

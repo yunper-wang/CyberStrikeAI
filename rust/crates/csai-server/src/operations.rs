@@ -340,7 +340,15 @@ impl Database {
                           AND ra.resource_id = te.conversation_id)
              OR (COALESCE(te.conversation_id, '') != '' AND EXISTS (
                     SELECT 1 FROM conversations c
-                    WHERE c.id = te.conversation_id AND COALESCE(c.owner_user_id, '') = ?
+                    LEFT JOIN projects p ON p.id = c.project_id
+                    WHERE c.id = te.conversation_id
+                      AND (COALESCE(c.owner_user_id, '') = ?
+                           OR COALESCE(p.owner_user_id, '') = ?
+                           OR EXISTS (
+                               SELECT 1 FROM rbac_resource_assignments pa
+                               WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                 AND pa.resource_id = p.id
+                           ))
                )))
         "#;
         let rows = sqlx::query(&format!(
@@ -354,6 +362,8 @@ impl Database {
             "#
         ))
         .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(user_id)
@@ -374,6 +384,8 @@ impl Database {
             "#
         ))
         .bind(scope)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(user_id)
@@ -468,11 +480,16 @@ impl Database {
         let access = r#"
             (? = 'all'
              OR EXISTS (SELECT 1 FROM conversations c
+                        LEFT JOIN projects p ON p.id = c.project_id
                         WHERE c.id = u.conversation_id
                           AND (COALESCE(c.owner_user_id, '') = ?
                                OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra
                                           WHERE ra.user_id = ? AND ra.resource_type = 'conversation'
-                                            AND ra.resource_id = c.id))))
+                                            AND ra.resource_id = c.id)
+                               OR COALESCE(p.owner_user_id, '') = ?
+                               OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa
+                                          WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                            AND pa.resource_id = p.id))))
         "#;
         let base_where = format!(
             r#"
@@ -551,6 +568,8 @@ impl Database {
         .bind(scope)
         .bind(user_id)
         .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
         .bind(conversation_id)
         .bind(conversation_id)
         .bind(project_id)
@@ -582,6 +601,8 @@ impl Database {
             .bind(scope)
             .bind(user_id)
             .bind(user_id)
+            .bind(user_id)
+            .bind(user_id)
             .bind(conversation_id)
             .bind(conversation_id)
             .bind(project_id)
@@ -610,11 +631,16 @@ impl Database {
             FROM model_token_usage u
             WHERE (? = 'all'
                    OR EXISTS (SELECT 1 FROM conversations c
+                              LEFT JOIN projects p ON p.id = c.project_id
                               WHERE c.id = u.conversation_id
                                 AND (COALESCE(c.owner_user_id, '') = ?
                                      OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra
                                                 WHERE ra.user_id = ? AND ra.resource_type = 'conversation'
-                                                  AND ra.resource_id = c.id))))
+                                                  AND ra.resource_id = c.id)
+                                     OR COALESCE(p.owner_user_id, '') = ?
+                                     OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa
+                                                WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                                  AND pa.resource_id = p.id))))
               AND (? = '' OR u.conversation_id = ?)
               AND (? = '' OR COALESCE(u.project_id, '') = ?)
               AND datetime(u.created_at) >= datetime('now', ?)
@@ -624,6 +650,8 @@ impl Database {
         );
         let rows = sqlx::query(&sql)
             .bind(scope)
+            .bind(user_id)
+            .bind(user_id)
             .bind(user_id)
             .bind(user_id)
             .bind(conversation_id)

@@ -555,38 +555,43 @@ impl Database {
             JOIN robot_user_bindings b ON b.rbac_user_id = s.user_id AND b.enabled = 1
             WHERE s.enabled = 1
               AND b.platform IN ('telegram', 'slack', 'discord', 'wecom', 'lark')
-              AND (
-                    EXISTS (SELECT 1 FROM vulnerabilities v
-                            WHERE v.id = ? AND COALESCE(v.owner_user_id, '') = s.user_id)
-                 OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra
-                            WHERE ra.user_id = s.user_id
-                              AND ra.resource_type = 'vulnerability'
-                              AND ra.resource_id = ?)
-                 OR (? <> '' AND (
-                        EXISTS (SELECT 1 FROM projects p
-                                WHERE p.id = ? AND p.owner_user_id = s.user_id)
-                     OR EXISTS (SELECT 1 FROM rbac_resource_assignments pra
-                                WHERE pra.user_id = s.user_id
-                                  AND pra.resource_type = 'project'
-                                  AND pra.resource_id = ?)))
-                 OR (? <> '' AND (
-                        EXISTS (SELECT 1 FROM conversations c
-                                WHERE c.id = ? AND c.owner_user_id = s.user_id)
-                     OR EXISTS (SELECT 1 FROM rbac_resource_assignments cra
-                                WHERE cra.user_id = s.user_id
-                                  AND cra.resource_type = 'conversation'
-                                  AND cra.resource_id = ?)))
+              AND EXISTS (
+                    SELECT 1 FROM vulnerabilities v
+                    WHERE v.id = ?
+                      AND (
+                          COALESCE(v.owner_user_id, '') = s.user_id
+                          OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra
+                                     WHERE ra.user_id = s.user_id
+                                       AND ra.resource_type = 'vulnerability'
+                                       AND ra.resource_id = v.id)
+                          OR (COALESCE(v.project_id, '') != '' AND (
+                              EXISTS (SELECT 1 FROM projects p
+                                      WHERE p.id = v.project_id
+                                        AND COALESCE(p.owner_user_id, '') = s.user_id)
+                              OR EXISTS (SELECT 1 FROM rbac_resource_assignments pra
+                                         WHERE pra.user_id = s.user_id
+                                           AND pra.resource_type = 'project'
+                                           AND pra.resource_id = v.project_id)))
+                          OR (COALESCE(v.conversation_id, '') != '' AND (
+                              EXISTS (SELECT 1 FROM conversations c
+                                      LEFT JOIN projects cp ON cp.id = c.project_id
+                                      WHERE c.id = v.conversation_id
+                                        AND (
+                                            COALESCE(c.owner_user_id, '') = s.user_id
+                                            OR EXISTS (SELECT 1 FROM rbac_resource_assignments cra
+                                                       WHERE cra.user_id = s.user_id
+                                                         AND cra.resource_type = 'conversation'
+                                                         AND cra.resource_id = c.id)
+                                            OR COALESCE(cp.owner_user_id, '') = s.user_id
+                                            OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpra
+                                                       WHERE cpra.user_id = s.user_id
+                                                         AND cpra.resource_type = 'project'
+                                                         AND cpra.resource_id = cp.id))))
+                      )
               )
             "#,
         )
         .bind(&vulnerability.id)
-        .bind(&vulnerability.id)
-        .bind(&vulnerability.project_id)
-        .bind(&vulnerability.project_id)
-        .bind(&vulnerability.project_id)
-        .bind(&vulnerability.conversation_id)
-        .bind(&vulnerability.conversation_id)
-        .bind(&vulnerability.conversation_id)
         .fetch_all(self.pool())
         .await?;
         let now = sqlite_time_now();
@@ -666,15 +671,25 @@ impl Database {
                                            WHERE pa.user_id = ? AND pa.resource_type = 'project'
                                              AND pa.resource_id = v.project_id)))
                        OR (COALESCE(v.conversation_id, '') != ''
-                           AND (EXISTS (SELECT 1 FROM conversations c
-                                        WHERE c.id = v.conversation_id AND c.owner_user_id = ?)
-                                OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca
-                                           WHERE ca.user_id = ? AND ca.resource_type = 'conversation'
-                                             AND ca.resource_id = v.conversation_id))))
+                           AND EXISTS (SELECT 1 FROM conversations c
+                                       LEFT JOIN projects cp ON cp.id = c.project_id
+                                       WHERE c.id = v.conversation_id
+                                         AND (COALESCE(c.owner_user_id, '') = ?
+                                              OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca
+                                                         WHERE ca.user_id = ?
+                                                           AND ca.resource_type = 'conversation'
+                                                           AND ca.resource_id = c.id)
+                                              OR COALESCE(cp.owner_user_id, '') = ?
+                                              OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpa
+                                                         WHERE cpa.user_id = ?
+                                                           AND cpa.resource_type = 'project'
+                                                           AND cpa.resource_id = cp.id)))))
             )
             "#,
         )
         .bind(id)
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(user_id)
@@ -1897,62 +1912,78 @@ fn push_vulnerability_where(
         query
             .push(
                 " AND (EXISTS (SELECT 1 FROM json_each(v.targets_json) jt \
-                               WHERE LOWER(COALESCE(json_extract(jt.value, '$.host'), '')) LIKE ? \
-                                 AND (COALESCE(json_extract(jt.value, '$.group_host'), 1) = 1 \
-                                      OR COALESCE(v.target, '') = '')) \
-                       OR LOWER(COALESCE(v.target, '')) LIKE ?)",
+                               WHERE LOWER(COALESCE(json_extract(jt.value, '$.host'), '')) LIKE ",
             )
             .push_bind(pattern.clone())
-            .push_bind(pattern);
+            .push(
+                " \
+                                 AND (COALESCE(json_extract(jt.value, '$.group_host'), 1) = 1 \
+                                      OR COALESCE(v.target, '') = '')) \
+                       OR LOWER(COALESCE(v.target, '')) LIKE ",
+            )
+            .push_bind(pattern)
+            .push(")");
     }
     if !filter.task_q.trim().is_empty() {
         let pattern = format!("%{}%", filter.task_q.trim().to_ascii_lowercase());
         query
             .push(
-                " AND (LOWER(COALESCE(v.task_tag, '')) LIKE ? \
+                " AND (LOWER(COALESCE(v.task_tag, '')) LIKE ",
+            )
+            .push_bind(pattern.clone())
+            .push(
+                " \
                        OR EXISTS (SELECT 1 FROM batch_tasks bt \
                                   LEFT JOIN batch_task_queues bq ON bq.id = bt.queue_id \
                                   WHERE bt.conversation_id = v.conversation_id \
-                                    AND (LOWER(bt.id) LIKE ? OR LOWER(bt.queue_id) LIKE ? \
-                                         OR LOWER(COALESCE(bq.title, '')) LIKE ?)) \
+                                    AND (LOWER(bt.id) LIKE ",
+            )
+            .push_bind(pattern.clone())
+            .push(" OR LOWER(bt.queue_id) LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR LOWER(COALESCE(bq.title, '')) LIKE ")
+            .push_bind(pattern.clone())
+            .push(
+                ")) \
                        OR EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
                                   LEFT JOIN deep_assessments d ON d.id = src.assessment_id \
                                   WHERE src.vulnerability_id = v.id \
-                                    AND (LOWER(COALESCE(d.name, src.assessment_name, '')) LIKE ? \
-                                         OR LOWER(src.assessment_id) LIKE ?)))",
+                                    AND (LOWER(COALESCE(d.name, src.assessment_name, '')) LIKE ",
             )
             .push_bind(pattern.clone())
-            .push_bind(pattern.clone())
-            .push_bind(pattern.clone())
-            .push_bind(pattern.clone())
-            .push_bind(pattern.clone())
-            .push_bind(pattern);
+            .push(" OR LOWER(src.assessment_id) LIKE ")
+            .push_bind(pattern)
+            .push(")))");
     }
     if !filter.task_id.trim().is_empty() {
         query
             .push(
                 " AND EXISTS (SELECT 1 FROM batch_tasks bt \
                                WHERE bt.conversation_id = v.conversation_id \
-                                 AND (bt.id = ? OR bt.queue_id = ?))",
+                                 AND (bt.id = ",
             )
             .push_bind(filter.task_id.trim().to_owned())
-            .push_bind(filter.task_id.trim().to_owned());
+            .push(" OR bt.queue_id = ")
+            .push_bind(filter.task_id.trim().to_owned())
+            .push("))");
     }
     if !filter.assessment_id.trim().is_empty() {
         query
             .push(
                 " AND EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
-                               WHERE src.vulnerability_id = v.id AND src.assessment_id = ?)",
+                               WHERE src.vulnerability_id = v.id AND src.assessment_id = ",
             )
-            .push_bind(filter.assessment_id.trim().to_owned());
+            .push_bind(filter.assessment_id.trim().to_owned())
+            .push(")");
     }
     if !filter.assessment_step_id.trim().is_empty() {
         query
             .push(
                 " AND EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
-                               WHERE src.vulnerability_id = v.id AND src.step_id = ?)",
+                               WHERE src.vulnerability_id = v.id AND src.step_id = ",
             )
-            .push_bind(filter.assessment_step_id.trim().to_owned());
+            .push_bind(filter.assessment_step_id.trim().to_owned())
+            .push(")");
     }
     if !filter.case_id.trim().is_empty() {
         query
@@ -1985,23 +2016,40 @@ fn push_vulnerability_where(
             .push("))");
     }
     if scope != "all" {
-        query
-            .push(" AND (COALESCE(v.owner_user_id, '') = ")
-            .push_bind(user_id.to_owned())
-            .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra WHERE ra.user_id = ")
-            .push_bind(user_id.to_owned())
-            .push(" AND ra.resource_type = 'vulnerability' AND ra.resource_id = v.id)")
-            .push(" OR (COALESCE(v.project_id, '') != '' AND (EXISTS (SELECT 1 FROM projects p3 WHERE p3.id = v.project_id AND p3.owner_user_id = ")
-            .push_bind(user_id.to_owned())
-            .push(") OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa WHERE pa.user_id = ")
-            .push_bind(user_id.to_owned())
-            .push(" AND pa.resource_type = 'project' AND pa.resource_id = v.project_id)))")
-            .push(" OR (COALESCE(v.conversation_id, '') != '' AND (EXISTS (SELECT 1 FROM conversations c WHERE c.id = v.conversation_id AND c.owner_user_id = ")
-            .push_bind(user_id.to_owned())
-            .push(") OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca WHERE ca.user_id = ")
-            .push_bind(user_id.to_owned())
-            .push(" AND ca.resource_type = 'conversation' AND ca.resource_id = v.conversation_id))))");
+        query.push(" AND ");
+        push_vulnerability_access(query, user_id, scope);
     }
+}
+
+pub(crate) fn push_vulnerability_access(
+    query: &mut QueryBuilder<'_, Sqlite>,
+    user_id: &str,
+    scope: &str,
+) {
+    if scope == "all" {
+        query.push("1 = 1");
+        return;
+    }
+    query
+        .push("(COALESCE(v.owner_user_id, '') = ")
+        .push_bind(user_id.to_owned())
+        .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra WHERE ra.user_id = ")
+        .push_bind(user_id.to_owned())
+        .push(" AND ra.resource_type = 'vulnerability' AND ra.resource_id = v.id)")
+        .push(" OR (COALESCE(v.project_id, '') != '' AND (EXISTS (SELECT 1 FROM projects p3 WHERE p3.id = v.project_id AND p3.owner_user_id = ")
+        .push_bind(user_id.to_owned())
+        .push(") OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa WHERE pa.user_id = ")
+        .push_bind(user_id.to_owned())
+        .push(" AND pa.resource_type = 'project' AND pa.resource_id = v.project_id)))")
+        .push(" OR (COALESCE(v.conversation_id, '') != '' AND EXISTS (SELECT 1 FROM conversations c LEFT JOIN projects cp ON cp.id = c.project_id WHERE c.id = v.conversation_id AND (COALESCE(c.owner_user_id, '') = ")
+        .push_bind(user_id.to_owned())
+        .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca WHERE ca.user_id = ")
+        .push_bind(user_id.to_owned())
+        .push(" AND ca.resource_type = 'conversation' AND ca.resource_id = c.id) OR COALESCE(cp.owner_user_id, '') = ")
+        .push_bind(user_id.to_owned())
+        .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpa WHERE cpa.user_id = ")
+        .push_bind(user_id.to_owned())
+        .push(" AND cpa.resource_type = 'project' AND cpa.resource_id = cp.id)))))");
 }
 
 fn vulnerability_from_row(row: sqlx::sqlite::SqliteRow) -> Vulnerability {

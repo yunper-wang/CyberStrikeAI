@@ -1,4 +1,7 @@
 use super::*;
+use sqlx::{QueryBuilder, Sqlite};
+
+const ASSIGNED_CONVERSATION_ACCESS: &str = "(owner_user_id = ? OR EXISTS (SELECT 1 FROM conversations c LEFT JOIN projects p ON p.id = c.project_id WHERE c.id = asm_agent_continuations.conversation_id AND (COALESCE(c.owner_user_id, '') = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra WHERE ra.user_id = ? AND ra.resource_type = 'conversation' AND ra.resource_id = c.id) OR COALESCE(p.owner_user_id, '') = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa WHERE pa.user_id = ? AND pa.resource_type = 'project' AND pa.resource_id = p.id))))";
 
 pub async fn list_continuations(
     State(state): State<AppState>,
@@ -56,10 +59,10 @@ pub async fn list_continuations(
     match scope {
         "all" => {}
         "assigned" => {
-            conditions.push(
-                "(owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra WHERE ra.user_id = ? AND ra.resource_type = 'conversation' AND ra.resource_id = asm_agent_continuations.conversation_id))"
-                    .into(),
-            );
+            conditions.push(ASSIGNED_CONVERSATION_ACCESS.into());
+            binds.push(authenticated.0.user.id.clone());
+            binds.push(authenticated.0.user.id.clone());
+            binds.push(authenticated.0.user.id.clone());
             binds.push(authenticated.0.user.id.clone());
             binds.push(authenticated.0.user.id.clone());
         }
@@ -95,21 +98,67 @@ pub async fn list_continuations(
         .fetch_all(state.db.pool())
         .await
         .map_err(DatabaseError::from)?;
+    let parsed = rows
+        .iter()
+        .map(continuation_from_row)
+        .collect::<Vec<_>>();
+    let task_ids = parsed
+        .iter()
+        .flat_map(|item| continuation_task_ids(&item.task_ids_json))
+        .collect::<HashSet<_>>();
+    let conversation_ids = parsed
+        .iter()
+        .map(|item| item.conversation_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect::<HashSet<_>>();
+    let mut tasks_by_id = HashMap::new();
+    if !task_ids.is_empty() {
+        let mut task_query = QueryBuilder::<Sqlite>::new(TASK_SELECT);
+        task_query.push(" WHERE id IN (");
+        let mut separated = task_query.separated(", ");
+        for task_id in &task_ids {
+            separated.push_bind(task_id);
+        }
+        task_query.push(")");
+        for task in task_query
+            .build()
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(DatabaseError::from)?
+        {
+            tasks_by_id.insert(task.get::<String, _>("id"), task);
+        }
+    }
+    let mut conversation_titles = HashMap::new();
+    if !conversation_ids.is_empty() {
+        let mut conversation_query =
+            QueryBuilder::<Sqlite>::new("SELECT id, title FROM conversations WHERE id IN (");
+        let mut separated = conversation_query.separated(", ");
+        for conversation_id in &conversation_ids {
+            separated.push_bind(conversation_id);
+        }
+        conversation_query.push(")");
+        for conversation in conversation_query
+            .build()
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(DatabaseError::from)?
+        {
+            conversation_titles.insert(
+                conversation.get::<String, _>("id"),
+                conversation.get::<String, _>("title"),
+            );
+        }
+    }
     let mut items = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let item = continuation_from_row(row);
+    for item in parsed {
         let consumed = continuation_task_set(&item.consumed_task_ids_json);
         let mut tasks = Vec::new();
         for task_id in continuation_task_ids(&item.task_ids_json) {
-            let Some(task) = sqlx::query(&format!("{TASK_SELECT} WHERE id = ?"))
-                .bind(&task_id)
-                .fetch_optional(state.db.pool())
-                .await
-                .map_err(DatabaseError::from)?
-            else {
+            let Some(task) = tasks_by_id.get(&task_id) else {
                 continue;
             };
-            let view = task_json(&task);
+            let view = task_json(task);
             tasks.push(json!({
                 "id": task.get::<String, _>("id"),
                 "remote_task_id": task.get::<String, _>("remote_task_id"),
@@ -125,14 +174,10 @@ pub async fn list_continuations(
                 "execution_profile": view.get("execution_profile").cloned().unwrap_or(Value::Null),
             }));
         }
-        let conversation_title =
-            sqlx::query_scalar::<_, String>("SELECT title FROM conversations WHERE id = ?")
-                .bind(&item.conversation_id)
-                .fetch_optional(state.db.pool())
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+        let conversation_title = conversation_titles
+            .get(&item.conversation_id)
+            .cloned()
+            .unwrap_or_default();
         let phase = continuation_history_phase(&item, &tasks);
         let interaction_mode = continuation_interaction_mode(&item);
         items.push(json!({
@@ -163,10 +208,10 @@ pub async fn list_continuations(
     match scope {
         "all" => {}
         "assigned" => {
-            status_conditions.push(
-                "(owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra WHERE ra.user_id = ? AND ra.resource_type = 'conversation' AND ra.resource_id = asm_agent_continuations.conversation_id))"
-                    .to_string(),
-            );
+            status_conditions.push(ASSIGNED_CONVERSATION_ACCESS.to_string());
+            status_binds.push(authenticated.0.user.id.clone());
+            status_binds.push(authenticated.0.user.id.clone());
+            status_binds.push(authenticated.0.user.id.clone());
             status_binds.push(authenticated.0.user.id.clone());
             status_binds.push(authenticated.0.user.id.clone());
         }

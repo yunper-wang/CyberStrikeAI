@@ -1,5 +1,32 @@
 use super::*;
 
+const EXECUTION_ACCESS_SQL: &str = r#"
+    (? = 'all'
+     OR COALESCE(owner_user_id, '') = ?
+     OR (
+         COALESCE(conversation_id, '') != ''
+         AND EXISTS (
+             SELECT 1 FROM conversations c
+             LEFT JOIN projects p ON p.id = c.project_id
+             WHERE c.id = tool_executions.conversation_id
+               AND (
+                   COALESCE(c.owner_user_id, '') = ?
+                   OR EXISTS (
+                       SELECT 1 FROM rbac_resource_assignments ca
+                       WHERE ca.user_id = ? AND ca.resource_type = 'conversation'
+                         AND ca.resource_id = c.id
+                   )
+                   OR COALESCE(p.owner_user_id, '') = ?
+                   OR EXISTS (
+                       SELECT 1 FROM rbac_resource_assignments pa
+                       WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                         AND pa.resource_id = p.id
+                   )
+               )
+         )
+     ))
+"#;
+
 pub(super) async fn conversation_plan_tasks(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -68,11 +95,15 @@ pub(super) async fn cancel_monitor_execution(
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated, "monitor:write")?;
-    let conversation_id = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT conversation_id FROM tool_executions WHERE id = ? AND (? = 'all' OR owner_user_id = ?)",
-    )
+    let conversation_id = sqlx::query_scalar::<_, Option<String>>(&format!(
+        "SELECT conversation_id FROM tool_executions WHERE id = ? AND {EXECUTION_ACCESS_SQL}"
+    ))
     .bind(&id)
     .bind(&authenticated.0.scope)
+    .bind(&authenticated.0.user.id)
+    .bind(&authenticated.0.user.id)
+    .bind(&authenticated.0.user.id)
+    .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .fetch_optional(state.db.pool())
     .await
@@ -112,11 +143,15 @@ pub(super) async fn delete_monitor_executions(
     let ids = string_ids(&payload, "ids")?;
     let mut deleted = 0_u64;
     for id in ids {
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM tool_executions WHERE id = ? AND (? = 'all' OR owner_user_id = ?)",
-        )
+        let exists = sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT COUNT(*) FROM tool_executions WHERE id = ? AND {EXECUTION_ACCESS_SQL}"
+        ))
         .bind(&id)
         .bind(&authenticated.0.scope)
+        .bind(&authenticated.0.user.id)
+        .bind(&authenticated.0.user.id)
+        .bind(&authenticated.0.user.id)
+        .bind(&authenticated.0.user.id)
         .bind(&authenticated.0.user.id)
         .fetch_one(state.db.pool())
         .await
@@ -143,11 +178,15 @@ pub(super) async fn batch_monitor_execution_names(
     let ids = string_ids(&payload, "ids")?;
     let mut result = serde_json::Map::new();
     for id in ids {
-        let row = sqlx::query(
-            "SELECT tool_name, status FROM tool_executions WHERE id = ? AND (? = 'all' OR owner_user_id = ?)",
-        )
+        let row = sqlx::query(&format!(
+            "SELECT tool_name, status FROM tool_executions WHERE id = ? AND {EXECUTION_ACCESS_SQL}"
+        ))
         .bind(&id)
         .bind(&authenticated.0.scope)
+        .bind(&authenticated.0.user.id)
+        .bind(&authenticated.0.user.id)
+        .bind(&authenticated.0.user.id)
+        .bind(&authenticated.0.user.id)
         .bind(&authenticated.0.user.id)
         .fetch_optional(state.db.pool())
         .await
@@ -178,12 +217,16 @@ pub(super) async fn monitor_calls_timeline(
         "7d" => ("-7 days", "%Y-%m-%dT%H:00:00Z"),
         _ => return Err(ApiError::BadRequest("range must be 24h, 7d, or 30d".into())),
     };
-    let rows = sqlx::query(
-        "SELECT strftime(?, start_time) AS bucket, COUNT(*) AS total, SUM(CASE WHEN status IN ('failed','timeout','cancelled') THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS blocked FROM tool_executions WHERE start_time >= datetime('now', ?) AND (? = 'all' OR owner_user_id = ?) GROUP BY bucket ORDER BY bucket ASC",
-    )
+    let rows = sqlx::query(&format!(
+        "SELECT strftime(?, start_time) AS bucket, COUNT(*) AS total, SUM(CASE WHEN status IN ('failed','timeout','cancelled') THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS blocked FROM tool_executions WHERE start_time >= datetime('now', ?) AND {EXECUTION_ACCESS_SQL} GROUP BY bucket ORDER BY bucket ASC"
+    ))
     .bind(bucket)
     .bind(modifier)
     .bind(&authenticated.0.scope)
+    .bind(&authenticated.0.user.id)
+    .bind(&authenticated.0.user.id)
+    .bind(&authenticated.0.user.id)
+    .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .fetch_all(state.db.pool())
     .await

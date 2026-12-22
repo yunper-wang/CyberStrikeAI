@@ -173,7 +173,7 @@ impl AppState {
         .await?;
         let _ = shared.runtime.set(runtime.clone());
         let state = Self { shared, runtime };
-        crate::deep_assessment_runtime::resume_running_tasks(state.clone());
+        crate::deep_assessment_runtime::resume_running_tasks(&state).await;
         Ok(state)
     }
 }

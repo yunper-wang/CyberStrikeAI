@@ -484,18 +484,15 @@ pub async fn screenshot_content(
         return Err(ApiError::Forbidden("missing permission: mcp:read".into()));
     }
     let row = sqlx::query(
-        "SELECT s.file_path, s.content_type, t.owner_user_id FROM asm_screenshots s JOIN asm_tasks t ON t.id = s.task_id WHERE s.id = ?",
+        "SELECT s.file_path, s.content_type, s.task_id FROM asm_screenshots s WHERE s.id = ?",
     )
     .bind(&id)
     .fetch_optional(state.db.pool())
     .await
     .map_err(DatabaseError::from)?
     .ok_or_else(|| ApiError::NotFound("ASM screenshot not found".into()))?;
-    if authenticated.0.scope != "all"
-        && row.get::<String, _>("owner_user_id") != authenticated.0.user.id
-    {
-        return Err(ApiError::Forbidden("无权访问该资源".into()));
-    }
+    let task_id: String = row.get("task_id");
+    task_row(&state, &authenticated, &task_id).await?;
     let path: String = row.get("file_path");
     let base = tokio::fs::canonicalize(asm_screenshot_root(&state))
         .await
