@@ -119,7 +119,7 @@ export async function installMock(page, overrides = {}, options = {}) {
   page.__mockRequests = [];
   if (options.authenticated !== false) {
     await page.addInitScript(session => {
-      localStorage.setItem('cyberstrike-auth', JSON.stringify(session));
+      sessionStorage.setItem('cyberstrike-auth', JSON.stringify(session));
     }, MOCK_SESSION);
   }
   await page.route('**/api/**', async route => {
@@ -133,6 +133,14 @@ export async function installMock(page, overrides = {}, options = {}) {
       // 未注册：记录并回通用空形状，避免页面因 501 误报；页面组应在此补真实形状
       page.__unmocked.push(key);
       payload = request.method() === 'GET' ? list([]) : {};
+    }
+    // BUG-19 后标记已读会回读服务端，mock 需有状态：已读后 summary 未读归零
+    if (key === 'POST /notifications/read' && routes['GET /notifications/summary']) {
+      const summary = routes['GET /notifications/summary'];
+      routes['GET /notifications/summary'] = {
+        ...summary, unread: 0,
+        items: (summary.items || []).map(item => ({ ...item, read: true }))
+      };
     }
     if (typeof payload === 'function') payload = await payload(route, request);
     if (payload === undefined) return; // handler 已自行 fulfill

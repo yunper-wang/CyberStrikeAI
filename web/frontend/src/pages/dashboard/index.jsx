@@ -76,14 +76,14 @@ function SectionState({ section, emptyTitle, emptyDescription, onRetry, children
   return children;
 }
 
-function Kpi({ label, value, sub, scope, icon, tone, onClick, loading }) {
+function Kpi({ label, value, sub, scope, icon, tone, onClick, loading, error }) {
   return (
     <button type="button" className="stat" onClick={onClick} aria-label={`${label}，点击查看详情`}>
       <span className="stat-label">{icon ? <Icon name={icon} size={15} /> : null}{label}</span>
       <span className="stat-value" style={tone ? { color: `var(--${tone})` } : undefined}>
-        {loading ? '…' : value}
+        {loading ? '…' : error ? '暂不可用' : value}
       </span>
-      <span className="stat-sub">{loading ? '正在刷新…' : sub || ''}</span>
+      <span className="stat-sub">{loading ? '正在刷新…' : error ? '数据加载失败，点击查看或用上方重试' : sub || ''}</span>
       {scope ? <span className="stat-scope">{scope}</span> : null}
     </button>
   );
@@ -123,9 +123,11 @@ export default function DashboardPage() {
       }
       return next;
     });
+    let anyOk = false; // BUG-18 全失败不更新「最近更新」
     await Promise.all(SECTIONS.map(async ([key, fetcher]) => {
       try {
         const data = await fetcher();
+        anyOk = true;
         if (seq === seqRef.current) {
           // 知识库未启用是配置状态，不是加载失败：不计入失败分区
           const disabled = key === 'knowledgeStats' && data?.enabled === false;
@@ -143,19 +145,23 @@ export default function DashboardPage() {
     }));
     if (seq === seqRef.current) {
       setRefreshing(false);
-      setUpdatedAt(new Date().toISOString());
+      if (anyOk) setUpdatedAt(new Date().toISOString());
     }
   }, []);
 
   const loadSection = useCallback(async key => {
     const entry = SECTIONS.find(([k]) => k === key);
     if (!entry) return;
+    const seq = ++seqRef.current; // BUG-18 与全量刷新共享 seq，旧结果不覆盖重试
     setSections(prev => ({ ...prev, [key]: { status: 'loading' } }));
     try {
       const data = await entry[1]();
+      if (seq !== seqRef.current) return;
       const disabled = key === 'knowledgeStats' && data?.enabled === false;
       setSections(prev => ({ ...prev, [key]: disabled ? { status: 'disabled' } : { status: 'ok', data } }));
+      setUpdatedAt(new Date().toISOString());
     } catch (err) {
+      if (seq !== seqRef.current) return;
       const disabled = key === 'knowledgeStats' && isKnowledgeDisabledError(err);
       setSections(prev => ({
         ...prev,
@@ -169,15 +175,23 @@ export default function DashboardPage() {
     if (!autoRefresh) { setNextRefreshAt(null); return undefined; }
     setNextRefreshAt(Date.now() + 60000);
     const timer = setInterval(() => {
+      if (document.hidden) return; // BUG-24 后台不轮询
       setNextRefreshAt(Date.now() + 60000);
       load();
     }, 60000);
-    return () => clearInterval(timer);
+    // BUG-44: 回前台立即校准，不等下一个 60 秒周期。
+    const onVisible = () => { if (!document.hidden) load(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [autoRefresh, load]);
 
   const data = useCallback(
     key => (sections[key]?.status === 'ok' ? sections[key].data : null), [sections]);
   const isLoading = key => !sections[key] || sections[key].status === 'loading';
+  const isError = key => sections[key]?.status === 'error'; // BUG-43 错误态与真空值区分
   const failedCount = SECTIONS.filter(([key]) => sections[key]?.status === 'error').length;
   const allFailed = failedCount === SECTIONS.length;
 
@@ -211,16 +225,16 @@ export default function DashboardPage() {
   }, [data, critical, pendingHigh, pendingVerification, failedCalls]);
 
   const capabilities = [
-    { id: 'tools', label: '可用工具', value: data('toolsConfig')?.total, go: () => navigate('mcp', { tab: 'management' }) },
+    { id: 'tools', section: 'toolsConfig', label: '可用工具', value: data('toolsConfig')?.total, go: () => navigate('mcp', { tab: 'management' }) },
     sections.knowledgeStats?.status === 'disabled'
       ? { id: 'knowledge', label: '知识条目', valueText: '未启用', go: () => navigate('settings', { section: 'knowledge' }) }
       : { id: 'knowledge', label: '知识条目', value: data('knowledgeStats')?.total_items ?? data('knowledgeStats')?.total, go: () => navigate('knowledge', { tab: 'management' }) },
-    { id: 'skills', label: '技能', value: data('skillsStats')?.total_skills, go: () => navigate('skills', { tab: 'management' }) },
-    { id: 'roles', label: '角色', value: countOf(data('roles'), 'roles'), go: () => navigate('roles-management') },
-    { id: 'agents', label: '智能体', value: countOf(data('agents'), 'agents'), go: () => navigate('agents', { tab: 'catalog' }) },
-    { id: 'webshell', label: 'WebShell 连接', value: countOf(data('webshell'), 'connections'), go: () => navigate('webshell') },
-    { id: 'listeners', label: 'C2 监听器', value: countOf(data('c2Listeners'), 'listeners'), go: () => navigate('c2', { tab: 'listeners' }) },
-    { id: 'sessions', label: 'C2 会话', value: countOf(data('c2Sessions'), 'sessions', 'items'), go: () => navigate('c2', { tab: 'sessions' }) }
+    { id: 'skills', section: 'skillsStats', label: '技能', value: data('skillsStats')?.total_skills, go: () => navigate('skills', { tab: 'management' }) },
+    { id: 'roles', section: 'roles', label: '角色', value: countOf(data('roles'), 'roles'), go: () => navigate('roles-management') },
+    { id: 'agents', section: 'agents', label: '智能体', value: countOf(data('agents'), 'agents'), go: () => navigate('agents', { tab: 'catalog' }) },
+    { id: 'webshell', section: 'webshell', label: 'WebShell 连接', value: countOf(data('webshell'), 'connections'), go: () => navigate('webshell') },
+    { id: 'listeners', section: 'c2Listeners', label: 'C2 监听器', value: countOf(data('c2Listeners'), 'listeners'), go: () => navigate('c2', { tab: 'listeners' }) },
+    { id: 'sessions', section: 'c2Sessions', label: 'C2 会话', value: countOf(data('c2Sessions'), 'sessions', 'items'), go: () => navigate('c2', { tab: 'sessions' }) }
   ];
 
   const vulnStats = data('vulnStats');
@@ -298,12 +312,12 @@ export default function DashboardPage() {
       </section>
 
       <div className="dash-kpis">
-        <Kpi label="运行中任务" icon="checklist" loading={isLoading('agentTasks')}
+        <Kpi label="运行中任务" icon="checklist" loading={isLoading('agentTasks')} error={isError('agentTasks')}
           value={showCount(countOf(data('agentTasks'), 'tasks'))}
           sub={`批量队列运行中 ${showCount(data('batchQueues')?.total)} 个`}
           scope="当前快照 · Agent 任务列表口径"
           onClick={() => navigate('tasks')} />
-        <Kpi label="漏洞总数" icon="shield" loading={isLoading('vulnStats')}
+        <Kpi label="漏洞总数" icon="shield" loading={isLoading('vulnStats')} error={isError('vulnStats')}
           value={showCount(vulnStats?.total)} tone={critical > 0 ? 'danger' : undefined}
           sub={pendingVerification === null
             ? `待处理高危 ${showCount(pendingHigh)} 个`
@@ -311,18 +325,18 @@ export default function DashboardPage() {
           scope="全部状态累计 · 非时间窗"
           onClick={() => navigate('vulnerabilities',
             pendingVerification > 0 ? { verification_status: 'pending' } : undefined)} />
-        <Kpi label="工具调用" icon="terminal" loading={isLoading('monitorStats')}
+        <Kpi label="工具调用" icon="terminal" loading={isLoading('monitorStats')} error={isError('monitorStats')}
           value={showCount(monitorSummary.totalCalls)}
           sub={`涉及 ${showCount(monitorSummary.toolCount)} 个工具`}
           scope="监控接口累计口径"
           onClick={() => navigate('mcp', { tab: 'monitor' })} />
-        <Kpi label="执行成功率" icon="check" loading={isLoading('monitorStats')}
+        <Kpi label="执行成功率" icon="check" loading={isLoading('monitorStats')} error={isError('monitorStats')}
           value={successRate === null ? '—' : formatPercent(successRate, { ratio: true })}
           tone={successRate !== null && successRate < 0.8 ? 'warning' : undefined}
           sub={effectiveCalls === null ? '暂无调用结果数据' : effectiveCalls === 0 ? '暂无工具调用' : `失败 ${showCount(failedCalls)} 次`}
           scope="成功 ÷（成功 + 失败）"
           onClick={() => navigate('mcp', { tab: 'monitor' })} />
-        <Kpi label="Token 用量（7 天）" icon="bolt" loading={isLoading('tokenUsage')}
+        <Kpi label="Token 用量（7 天）" icon="bolt" loading={isLoading('tokenUsage')} error={isError('tokenUsage')}
           value={showCount(data('tokenUsage')?.summary?.totalTokens)}
           sub={`模型调用 ${showCount(data('tokenUsage')?.summary?.modelCalls ?? data('tokenUsage')?.summary?.calls)} 次`}
           scope="时间窗：近 7 天"
@@ -389,7 +403,7 @@ export default function DashboardPage() {
               {capabilities.map(item => (
                 <button key={item.id} type="button" className="cap-row" onClick={item.go}>
                   <span className="cap-label">{item.label}</span>
-                  <span className="cap-value">{item.valueText || (refreshing && item.value === undefined ? '…' : showCount(item.value))}</span>
+                  <span className="cap-value">{item.valueText || (item.section && isError(item.section) ? '暂不可用' : refreshing && item.value === undefined ? '…' : showCount(item.value))}</span>
                 </button>
               ))}
             </div>

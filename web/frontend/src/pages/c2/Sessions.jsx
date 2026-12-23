@@ -108,7 +108,7 @@ export default function SessionsPanel({ selectedId, onSelect, canWrite, canDelet
   useEffect(() => { load(false); }, [load]);
   useEffect(() => {
     if (!autoRefresh) return undefined;
-    const timer = setInterval(() => load(true), 10000);
+    const timer = setInterval(() => { if (!document.hidden) load(true); }, 10000); // BUG-44
     return () => clearInterval(timer);
   }, [autoRefresh, load]);
 
@@ -239,12 +239,20 @@ function SessionDetail({ session, canWrite, canDelete, onChanged, onDeleted }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [history, setHistory] = useState([]);
 
+  const detailSeqRef = useRef(0);
+  const [detailDegraded, setDetailDegraded] = useState(false);
   const loadDetail = useCallback(async () => {
+    const seq = ++detailSeqRef.current; // BUG-23
+    const sid = session.id;
     try {
-      const payload = await getSession(session.id);
+      const payload = await getSession(sid);
+      if (seq !== detailSeqRef.current) return;
       const inner = payload?.session || payload;
       if (inner && typeof inner === 'object') setDetail({ ...session, ...inner });
-    } catch { /* 详情拉取失败时用列表行数据 */ }
+      setDetailDegraded(false);
+    } catch {
+      if (seq === detailSeqRef.current) setDetailDegraded(true); // BUG-35
+    }
   }, [session]);
 
   useEffect(() => { loadDetail(); }, [loadDetail]);
@@ -344,6 +352,7 @@ function SessionDetail({ session, canWrite, canDelete, onChanged, onDeleted }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, paddingTop: 2 }}>
+      {detailDegraded ? <Alert tone="warning">会话详情加载失败，以下为列表行数据（可能不完整）。</Alert> : null}
       <Toolbar>
         <strong className="ellipsis" style={{ maxWidth: 360 }}>{detail.hostname || '未知主机'}</strong>
         <Tag tone={meta.tone} dot>{meta.label}</Tag>
@@ -603,7 +612,7 @@ function SessionTasks({ session }) {
 
   useEffect(() => { load(false); }, [load]);
   useEffect(() => {
-    const timer = setInterval(() => load(true), 5000);
+    const timer = setInterval(() => { if (!document.hidden) load(true); }, 5000); // BUG-44
     return () => clearInterval(timer);
   }, [load]);
 

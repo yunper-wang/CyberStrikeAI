@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::db::{DatabaseError, UserAuthRow, sqlite_time_now};
@@ -53,8 +54,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/robot/wechat/qrcode/verify", post(wechat_verify_code))
         .route("/api/robot/wechat/status", get(wechat_status))
         .route("/api/robot/wecom", get(wecom_verify).post(wecom_message))
-        .route("/api/robot/dingtalk", post(dingtalk_message))
-        .route("/api/robot/lark", post(lark_message))
 }
 
 pub(crate) fn robot_config(state: &AppState, platform: &str) -> Value {
@@ -1265,6 +1264,12 @@ async fn wechat_status(
     })))
 }
 
+fn wecom_signature_matches(expected: &str, supplied: &str) -> bool {
+    // BE-022 恒定时间比较
+    expected.len() == supplied.len()
+        && bool::from(expected.as_bytes().ct_eq(supplied.as_bytes()))
+}
+
 fn wecom_signature(token: &str, timestamp: &str, nonce: &str, payload: &str) -> String {
     let mut values = [token, timestamp, nonce, payload];
     values.sort_unstable();
@@ -1308,7 +1313,7 @@ fn wecom_key(encoded: &str) -> Result<Vec<u8>, ApiError> {
     Ok(decoded)
 }
 
-fn wecom_decrypt(encoded_key: &str, encrypted: &str) -> Result<Vec<u8>, ApiError> {
+fn wecom_decrypt(encoded_key: &str, encrypted: &str) -> Result<(Vec<u8>, String), ApiError> {
     let key = wecom_key(encoded_key)?;
     let mut buffer = base64::engine::general_purpose::STANDARD
         .decode(encrypted.trim())
@@ -1337,7 +1342,8 @@ fn wecom_decrypt(encoded_key: &str, encrypted: &str) -> Result<Vec<u8>, ApiError
             "wecom message length exceeds payload".into(),
         ));
     }
-    Ok(plaintext[20..20 + length].to_vec())
+    let receive_id = String::from_utf8_lossy(&plaintext[20 + length..]).into_owned();
+    Ok((plaintext[20..20 + length].to_vec(), receive_id))
 }
 
 fn wecom_encrypt(encoded_key: &str, message: &[u8], corp_id: &str) -> Result<String, ApiError> {
@@ -1383,14 +1389,14 @@ async fn wecom_verify(
     let timestamp = query.get("timestamp").cloned().unwrap_or_default();
     let nonce = query.get("nonce").cloned().unwrap_or_default();
     let echo = query.get("echostr").cloned().unwrap_or_default();
-    if echo.is_empty() || signature != wecom_signature(&token, &timestamp, &nonce, &echo) {
+    if echo.is_empty() || !wecom_signature_matches(&wecom_signature(&token, &timestamp, &nonce, &echo), &signature) {
         return Err(ApiError::Forbidden("invalid wecom signature".into()));
     }
     let encoding_key = config_text(&config, "encoding_aes_key");
     let response = if encoding_key.is_empty() {
         echo
     } else {
-        String::from_utf8(wecom_decrypt(&encoding_key, &echo)?)
+        String::from_utf8(wecom_decrypt(&encoding_key, &echo)?.0)
             .map_err(|_| ApiError::BadRequest("wecom echostr is not utf-8".into()))?
     };
     Ok((
@@ -1418,22 +1424,36 @@ async fn wecom_message(
     let nonce = query.get("nonce").cloned().unwrap_or_default();
     let body = String::from_utf8_lossy(&body).into_owned();
     let encrypted = xml_tag(&body, "Encrypt").unwrap_or_default();
+    let encoding_key = config_text(&config, "encoding_aes_key");
+    // BE-022: 明文模式签名不覆盖 body，默认拒绝；须显式 allow_plaintext 才放行
+    let allow_plaintext = config
+        .get("allow_plaintext")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if encrypted.is_empty() && !allow_plaintext {
+        return Err(ApiError::Forbidden(
+            "plaintext wecom callback is not allowed; configure encryption or allow_plaintext".into(),
+        ));
+    }
     if signature.is_empty()
-        || signature != wecom_signature(&token, &timestamp, &nonce, &encrypted)
+        || !wecom_signature_matches(
+            &wecom_signature(&token, &timestamp, &nonce, &encrypted),
+            &signature,
+        )
         || !wecom_accept_fresh_request(&state.robot_runtime, &timestamp, &nonce, &signature)
     {
         return Err(ApiError::Forbidden("invalid wecom signature".into()));
     }
-    let encoding_key = config_text(&config, "encoding_aes_key");
-    if !encoding_key.is_empty() && encrypted.is_empty() {
-        return Err(ApiError::Forbidden(
-            "plaintext wecom callback is not allowed when encryption is enabled".into(),
-        ));
-    }
     let message = if encrypted.is_empty() {
         body
     } else if !encoding_key.is_empty() {
-        String::from_utf8(wecom_decrypt(&encoding_key, &encrypted)?)
+        let (plain, receive_id) = wecom_decrypt(&encoding_key, &encrypted)?;
+        // BE-022: 校验解密尾部 corp/receiveid 与配置一致
+        let corp_id = config_text(&config, "corp_id");
+        if !corp_id.is_empty() && receive_id != corp_id {
+            return Err(ApiError::Forbidden("wecom corp_id mismatch".into()));
+        }
+        String::from_utf8(plain)
             .map_err(|_| ApiError::BadRequest("wecom message is not utf-8".into()))?
     } else {
         return Err(ApiError::BadRequest(
@@ -1443,6 +1463,10 @@ async fn wecom_message(
     let from_user = xml_tag(&message, "FromUserName").unwrap_or_default();
     let to_user = xml_tag(&message, "ToUserName").unwrap_or_default();
     let content = xml_tag(&message, "Content").unwrap_or_default();
+    let corp_id = config_text(&config, "corp_id");
+    if !corp_id.is_empty() && !to_user.is_empty() && to_user != corp_id {
+        return Err(ApiError::Forbidden("wecom ToUserName mismatch".into())); // BE-022
+    }
     let reply = robot_reply(&state, "wecom", &from_user, &content).await?;
     let response = if encoding_key.is_empty() {
         format!(
@@ -1483,44 +1507,6 @@ fn xml_tag(input: &str, tag: &str) -> Option<String> {
     )
 }
 
-async fn dingtalk_message(
-    State(state): State<AppState>,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let config = robot_config(&state, "dingtalk");
-    if !config_enabled(&config) {
-        return Ok(Json(json!({})));
-    }
-    let _ = &state;
-    Ok(Json(
-        json!({"message": "ok", "received": payload.get("msgtype").is_some()}),
-    ))
-}
-
-async fn lark_message(
-    State(state): State<AppState>,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let config = robot_config(&state, "lark");
-    if !config_enabled(&config) {
-        return Ok(Json(json!({})));
-    }
-    if let Some(challenge) = payload.get("challenge").and_then(Value::as_str) {
-        let expected = config_text(&config, "verify_token");
-        let received = payload
-            .get("token")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !expected.is_empty() && expected != received {
-            return Err(ApiError::Forbidden(
-                "invalid lark verification token".into(),
-            ));
-        }
-        return Ok(Json(json!({"challenge": challenge})));
-    }
-    Ok(Json(json!({})))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1533,7 +1519,7 @@ mod tests {
             wecom_encrypt(encoded_key, b"<xml>hello</xml>", "corp-id").expect("encrypt");
         assert_ne!(ciphertext, "<xml>hello</xml>");
         assert_eq!(
-            wecom_decrypt(encoded_key, &ciphertext).expect("decrypt"),
+            wecom_decrypt(encoded_key, &ciphertext).expect("decrypt").0,
             b"<xml>hello</xml>"
         );
     }

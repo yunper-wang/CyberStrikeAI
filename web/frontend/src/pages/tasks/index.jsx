@@ -4,7 +4,7 @@ import { useAuth } from '../../lib/auth.jsx';
 import { navigate, useQuery } from '../../lib/router.js';
 import { formatDuration, formatNumber, formatTime } from '../../lib/format.js';
 import {
-  Button, Card, Confirm, Drawer, ErrorState, Field, Input, PageHeader,
+  Alert, Button, Card, Confirm, Drawer, ErrorState, Field, Input, PageHeader,
   SearchInput, Select, Stat, Switch, Table, Tabs, Tag, Textarea, Toolbar,
   useToast
 } from '../../components/ui.jsx';
@@ -68,7 +68,7 @@ function QueueList({ query, patch }) {
   const detailId = (query.id || '').trim();
 
   const overview = useResource(
-    () => api.get('/batch-tasks', { limit: 100, page: 1 }).catch(() => null), []);
+    () => api.get('/batch-tasks', { limit: 100, page: 1 }), []);
   const list = useResource(
     () => api.get('/batch-tasks', {
       limit: pageSize, page,
@@ -195,6 +195,10 @@ function QueueList({ query, patch }) {
             <Button icon="refresh" loading={list.loading}
               onClick={() => { list.reload(); overview.reload(true); }}>刷新</Button>
           </Toolbar>
+          {overview.error ? (
+            <Alert tone="error">任务概览加载失败：{errorMessage(overview.error)}（运行状态可能不完整）
+              <Button size="sm" onClick={() => overview.reload()}>重试</Button></Alert>
+          ) : null}
           {selectedIds.length ? (
             <div role="toolbar" aria-label="批量操作" style={{
               display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center',
@@ -487,8 +491,17 @@ function QueueForm({ onClose, onCreated }) {
     setErrors(nextErrors);
     const firstKey = ['tasksText', 'cronExpr', 'concurrency'].find(k => nextErrors[k]);
     if (firstKey || nextErrors.discipline) {
-      toast.error('请修正标红的字段后再创建');
+      // BUG-R10: 范围外拦截在创建按钮处直接报具体目标，并滚到表单内错误处。
+      const outside = nextErrors.discipline?.outside;
+      toast.error(outside || '请修正标红的字段后再创建');
       if (firstKey) document.getElementById(`task-${firstKey}`)?.focus();
+      else if (outside) {
+        requestAnimationFrame(() => {
+          const el = document.getElementById('scope-outside-error');
+          el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el?.focus?.();
+        });
+      }
       return;
     }
     const concurrency = rawConcurrency;

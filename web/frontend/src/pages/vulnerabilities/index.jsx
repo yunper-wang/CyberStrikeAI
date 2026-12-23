@@ -45,7 +45,7 @@ export default function VulnerabilitiesPage() {
   const { hasPermission } = useAuth();
   const [query, patch] = useQuery();
   const canWrite = hasPermission('vulnerability:write');
-  const canDelete = hasPermission('vulnerability:delete') || canWrite;
+  const canDelete = hasPermission('vulnerability:delete');
 
   const filters = useMemo(() => ({
     q: query.q || '',

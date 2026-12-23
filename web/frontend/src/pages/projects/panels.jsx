@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '../../lib/http.js';
 import { navigate } from '../../lib/router.js';
 import { formatTime } from '../../lib/format.js';
@@ -30,7 +30,7 @@ function FactForm({ projectId, factKey, onClose, onSaved }) {
   const [loading, setLoading] = useState(editing);
   const [loadError, setLoadError] = useState(null);
   const [saving, setSaving] = useState(false);
-  const update = patch => setForm(prev => ({ ...prev, ...patch }));
+  const update = patch => setForm(prev => ({ ...prev, ...patch })); // R4: 不得引用未定义 formDirtyRef（曾致输入抛错不落字段）
 
   useEffect(() => {
     if (!editing) return undefined;
@@ -65,6 +65,10 @@ function FactForm({ projectId, factKey, onClose, onSaved }) {
     const summary = form.summary.trim();
     const nextErrors = {};
     if (!key) nextErrors.fact_key = '请填写 fact_key';
+    else if (key.length > 128 || !/^[A-Za-z0-9][A-Za-z0-9._/:-]*$/.test(key)) {
+      // BUG-R4: 保存前校验并标红，不再静默失败。
+      nextErrors.fact_key = 'fact_key 须以字母/数字开头，仅含字母、数字及 . _ / : -，最长 128 字符';
+    }
     if (!summary) nextErrors.summary = '请填写摘要';
     if (form.confidence === 'confirmed' && !form.confirmation_note.trim()) {
       nextErrors.confirmation_note = '升级为已确认需要填写审核说明';
@@ -708,8 +712,15 @@ export function SettingsPanel({ project, canWrite, canDelete, onChanged, onDelet
   const [confirm, setConfirm] = useState(null);
   const [confirmLoading, setConfirmLoading] = useState(false);
 
+  const formProjectIdRef = useRef(null);
+  const formDirtyRef = useRef(false);
   useEffect(() => {
     if (!project) return;
+    const switching = formProjectIdRef.current !== String(project.id);
+    // BUG-28 同项目刷新不覆盖脏修改；切换项目才全量同步
+    if (!switching && formDirtyRef.current) return;
+    formProjectIdRef.current = String(project.id);
+    formDirtyRef.current = false;
     setForm({
       name: project.name || '',
       description: project.description || '',
@@ -725,10 +736,10 @@ export function SettingsPanel({ project, canWrite, canDelete, onChanged, onDelet
   const constraints = Array.isArray(scope?.constraints) ? scope.constraints : [];
   const constraintsEditable = constraints.every(
     r => r && typeof r === 'object' && !Array.isArray(r));
-  const updateScope = patch => setForm(prev => {
+  const updateScope = patch => { formDirtyRef.current = true; setForm(prev => {
     const current = readScope(prev.scope_json);
     return current ? { ...prev, scope_json: JSON.stringify({ ...current, ...patch }, null, 2) } : prev;
-  });
+  }); };
 
   const [settingsErrors, setSettingsErrors] = useState({});
   const save = async () => {
@@ -757,6 +768,7 @@ export function SettingsPanel({ project, canWrite, canDelete, onChanged, onDelet
         pinned: Boolean(form.pinned)
       });
       toast.success('项目设置已保存');
+      formDirtyRef.current = false;
       onChanged?.();
     } catch (err) {
       toast.error(errorMessage(err, '保存项目设置失败'));

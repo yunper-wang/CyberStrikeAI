@@ -180,7 +180,6 @@ pub fn recipe_spec(recipe: &ToolRecipe, description_mode: &str) -> ToolSpec {
         output_schema: None,
     }
 }
-
 fn recipe_parameters(recipe: &ToolRecipe) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
@@ -302,7 +301,18 @@ impl ToolExecutor for RecipeExecutor {
 
         let arguments =
             build_command_args(&recipe, &call.arguments).map_err(ToolError::Execution)?;
-        let mut command = Command::new(&recipe.command);
+        // BE-038: setsid 独立进程组，超时/取消时整组终止，孙进程不残留
+        let setsid_available = !cfg!(windows)
+            && (std::path::Path::new("/usr/bin/setsid").exists()
+                || std::path::Path::new("/bin/setsid").exists());
+        let mut command = if setsid_available {
+            let mut wrapped = Command::new("setsid");
+            wrapped.arg(&recipe.command);
+            wrapped
+        } else {
+            Command::new(&recipe.command)
+        };
+        apply_child_env(&mut command);
         command
             .args(&arguments)
             .stdin(Stdio::null())
@@ -335,14 +345,15 @@ impl ToolExecutor for RecipeExecutor {
         };
         tokio::pin!(timeout_future);
 
+        let child_id = child.id();
         let waited = tokio::select! {
             _ = context.cancel.cancelled() => {
-                let _ = child.kill().await;
+                terminate_recipe_tree(&mut child, child_id, setsid_available).await;
                 let _ = child.wait().await;
                 return Ok(ToolResult::error("tool call cancelled"));
             }
             _ = &mut timeout_future => {
-                let _ = child.kill().await;
+                terminate_recipe_tree(&mut child, child_id, setsid_available).await;
                 let _ = child.wait().await;
                 let seconds = self.timeout.unwrap_or_default().as_secs();
                 return Ok(ToolResult::error(format!(
@@ -432,15 +443,52 @@ where
 fn build_command_args(recipe: &ToolRecipe, args: &Value) -> Result<Vec<String>, String> {
     let args = args.as_object().cloned().unwrap_or_default();
     if recipe.parameters.is_empty() {
-        let mut command_args = recipe.args.clone();
-        for (key, value) in args {
-            if key == "_tool_name" {
-                continue;
+        // BE-017: 未声明参数的 recipe 不接受任意 --key 注入。
+        for key in args.keys() {
+            if key != "_tool_name" {
+                return Err(format!(
+                    "parameter {key} is not declared by recipe {}",
+                    recipe.name
+                ));
             }
-            command_args.push(format!("--{key}"));
-            command_args.push(format_argument_value(&value));
         }
-        return Ok(command_args);
+        return Ok(recipe.args.clone());
+    }
+    // BE-017: 未声明参数一律拒绝（含 additional_args/scan_type 未声明时）。
+    for key in args.keys() {
+        if key != "_tool_name"
+            && !recipe.parameters.iter().any(|parameter| &parameter.name == key)
+        {
+            return Err(format!(
+                "parameter {key} is not declared by recipe {}",
+                recipe.name
+            ));
+        }
+    }
+    // BE-017: 枚举 options 校验 + 值不得以 - 开头做 flag 注入。
+    for parameter in &recipe.parameters {
+        if let Some(value) = args.get(&parameter.name).filter(|value| !value.is_null()) {
+            let formatted = format_parameter_value(parameter, value);
+            if !parameter.options.is_empty()
+                && !parameter.options.iter().any(|option| option == &formatted)
+            {
+                return Err(format!(
+                    "parameter {} must be one of: {}",
+                    parameter.name,
+                    parameter.options.join(", ")
+                ));
+            }
+            if !is_special_parameter(parameter)
+                && formatted.starts_with('-')
+                && formatted.len() > 1
+                && !parameter.options.iter().any(|option| option == &formatted)
+            {
+                return Err(format!(
+                    "parameter {} value must not start with '-'",
+                    parameter.name
+                ));
+            }
+        }
     }
 
     let scan_type = args
@@ -505,6 +553,12 @@ fn build_command_args(recipe: &ToolRecipe, args: &Value) -> Result<Vec<String>, 
                 }
             }
             "template" => {
+                if formatted.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '$' | '`')) {
+                    return Err(format!(
+                        "parameter {} value contains unsafe characters",
+                        parameter.name
+                    ));
+                }
                 if let Some(template) = parameter.template.as_deref() {
                     let rendered = template
                         .replace("{flag}", parameter.flag.as_deref().unwrap_or(""))
@@ -545,12 +599,39 @@ fn build_command_args(recipe: &ToolRecipe, args: &Value) -> Result<Vec<String>, 
         }
     }
 
+    // BE-017: additional_args 仅 recipe 显式声明时可用（上方未声明已拒绝），
+    // 且逐词拒绝危险 flag（脚本执行/写文件/命令执行类）。
     if let Some(additional) = args.get("additional_args").and_then(Value::as_str)
         && !additional.is_empty()
     {
-        command_args.extend(parse_shell_words(additional)?);
+        let words = parse_shell_words(additional)?;
+        for word in &words {
+            let lower = word.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "--script" | "--os-shell" | "--os-cmd" | "-o" | "-oa" | "-ox" | "-on"
+                    | "-og" | "--output" | "-e" | "--exec" | "--command"
+            ) || lower.starts_with("--script=")
+                || lower.starts_with("--os-")
+            {
+                return Err(format!("additional_args flag {word} is not allowed"));
+            }
+        }
+        command_args.extend(words);
     }
     if let Some(scan_type) = scan_type {
+        // BE-017: scan_type 无枚举声明时只接受单个安全 token，不拼任意 flag。
+        let declared = recipe
+            .parameters
+            .iter()
+            .find(|parameter| parameter.name == "scan_type");
+        if declared.is_some_and(|parameter| parameter.options.is_empty())
+            && !scan_type
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Err("scan_type must be a single safe token".into());
+        }
         let mut scan_args = parse_shell_words(scan_type)?;
         if !scan_args.is_empty() {
             if recipe.name == "nmap" {
@@ -680,6 +761,56 @@ fn parse_shell_words(value: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+/// BE-045: 子进程只继承白名单环境，服务端密钥类变量不下传；
+/// 运营可通过 CSAI_CHILD_ENV_PASSTHROUGH=NAME1,NAME2 显式放行。
+fn apply_child_env(command: &mut tokio::process::Command) {
+    const ALLOW: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "TMPDIR", "TEMP", "TMP", "TERM", "SHELL", "SystemRoot", "WINDIR",
+        "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    ];
+    command.env_clear();
+    for name in ALLOW {
+        if let Ok(value) = std::env::var(name) {
+            command.env(name, value);
+        }
+    }
+    if let Ok(extra) = std::env::var("CSAI_CHILD_ENV_PASSTHROUGH") {
+        for name in extra.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if let Ok(value) = std::env::var(name) {
+                command.env(name, value);
+            }
+        }
+    }
+}
+
+async fn terminate_recipe_tree(
+    child: &mut tokio::process::Child,
+    child_id: Option<u32>,
+    process_group: bool,
+) {
+    #[cfg(unix)]
+    if process_group && let Some(pid) = child_id {
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .status()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status()
+            .await;
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child_id {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,6 +911,11 @@ mod tests {
                     ..Default::default()
                 },
                 RecipeParameter {
+                    name: "additional_args".into(),
+                    kind: "string".into(),
+                    ..Default::default()
+                },
+                RecipeParameter {
                     name: "label".into(),
                     kind: "string".into(),
                     flag: Some("--label".into()),
@@ -796,7 +932,7 @@ mod tests {
                 "target": "host",
                 "ports": "80, 443",
                 "verbose": true,
-                "label": "hello world",
+                "label": "hello",
                 "additional_args": "--extra 'two words'"
             }),
         )
@@ -810,11 +946,34 @@ mod tests {
                 "-v",
                 "--label",
                 "hello",
-                "world",
                 "--extra",
                 "two words"
             ]
         );
+    }
+
+    #[test]
+    fn rejects_undeclared_and_flag_injection() {
+        // BE-017 负向回归
+        let recipe = ToolRecipe {
+            name: "nmap".into(),
+            command: "nmap".into(),
+            enabled: true,
+            parameters: vec![RecipeParameter {
+                name: "target".into(),
+                kind: "string".into(),
+                required: true,
+                position: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(build_command_args(&recipe, &json!({"target": "host", "additional_args": "--script vuln"})).is_err());
+        assert!(build_command_args(&recipe, &json!({"target": "host", "scan_type": "-sV --script x"})).is_err());
+        assert!(build_command_args(&recipe, &json!({"target": "-oX/tmp/x"})).is_err());
+        assert!(build_command_args(&recipe, &json!({"target": "host"})).is_ok());
+        let bare = ToolRecipe { name: "bare".into(), command: "bare".into(), enabled: true, ..Default::default() };
+        assert!(build_command_args(&bare, &json!({"evil": "x"})).is_err());
     }
 
     #[tokio::test]

@@ -640,9 +640,15 @@ async fn save_workflow(
             return Err(ApiError::NotFound("工作流不存在".into()));
         };
         let current_version = existing["version"].as_i64().unwrap_or(1);
-        let next_version = requested_version.max(current_version + 1);
-        sqlx::query(
-            "UPDATE workflow_definitions SET name = ?, description = ?, version = ?, graph_json = ?, enabled = ?, updated_at = ? WHERE id = ?",
+        // BE-038 乐观锁：客户端带回的 version 必须与当前一致
+        if requested_version > 0 && requested_version != current_version {
+            return Err(ApiError::Conflict(format!(
+                "工作流已被他人修改（当前版本 {current_version}），请刷新后重试"
+            )));
+        }
+        let next_version = current_version + 1;
+        let updated = sqlx::query(
+            "UPDATE workflow_definitions SET name = ?, description = ?, version = ?, graph_json = ?, enabled = ?, updated_at = ? WHERE id = ? AND version = ?",
         )
         .bind(name)
         .bind(description)
@@ -651,9 +657,15 @@ async fn save_workflow(
         .bind(i64::from(enabled))
         .bind(&now)
         .bind(id)
+        .bind(current_version)
         .execute(state.db.pool())
         .await
         .map_err(DatabaseError::from)?;
+        if updated.rows_affected() == 0 {
+            return Err(ApiError::Conflict(
+                "工作流已被他人修改，请刷新后重试".into(),
+            ));
+        }
     }
     let saved = get_definition_row(state, id)
         .await?
@@ -1106,33 +1118,30 @@ async fn run_allowed(
         return Ok(true);
     }
     let conversation_id = run["conversation_id"].as_str().unwrap_or_default();
-    if !conversation_id.is_empty()
-        && state
-            .db
-            .user_can_access(
-                &authenticated.0.user.id,
-                &authenticated.0.scope,
-                "conversation",
-                conversation_id,
-            )
-            .await?
-    {
-        return Ok(true);
-    }
-    let project_id = run["project_id"].as_str().unwrap_or_default();
-    if !project_id.is_empty()
-        && state
+    if conversation_id.is_empty() {
+        // BE-018: 无会话时按项目访问权判定，不全量放行。
+        let project_id = run["project_id"].as_str().unwrap_or_default();
+        if project_id.is_empty() {
+            return Ok(false);
+        }
+        return Ok(state
             .db
             .user_can_access_project(
                 &authenticated.0.user.id,
                 &authenticated.0.scope,
                 project_id,
             )
-            .await?
-    {
-        return Ok(true);
+            .await?);
     }
-    Ok(false)
+    Ok(state
+        .db
+        .user_can_access(
+            &authenticated.0.user.id,
+            &authenticated.0.scope,
+            "conversation",
+            conversation_id,
+        )
+        .await?)
 }
 
 pub async fn get_workflow_run(
@@ -2714,22 +2723,27 @@ pub async fn run_workflow(
     {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
     }
-    if let Some(project_id) = inputs.get("projectId").and_then(Value::as_str) {
-        let project_id = project_id.trim();
-        if !project_id.is_empty()
-            && authenticated.0.scope != "all"
-            && !state
-                .db
-                .user_can_access_project(
-                    &authenticated.0.user.id,
-                    &authenticated.0.scope,
-                    project_id,
-                )
-                .await?
-        {
-            return Err(ApiError::Forbidden("无权访问该资源".into()));
-        }
+    // BE-018: projectId 与 conversationId 同等校验访问权。
+    if let Some(project_id) = inputs.get("projectId").and_then(Value::as_str)
+        && !project_id.is_empty()
+        && authenticated.0.scope != "all"
+        && !state
+            .db
+            .user_can_access_project(
+                &authenticated.0.user.id,
+                &authenticated.0.scope,
+                project_id,
+            )
+            .await?
+    {
+        return Err(ApiError::Forbidden("无权访问该资源".into()));
     }
+    let mut inputs = inputs;
+    // BE-019: 服务端记录运行者，审批时做职责分离（客户端伪造字段被覆盖）。
+    inputs.insert(
+        "_owner_user_id".into(),
+        Value::String(authenticated.0.user.id.clone()),
+    );
     let run_id = uuid::Uuid::new_v4().to_string();
     let now = crate::db::sqlite_time_now();
     sqlx::query(
@@ -2809,6 +2823,25 @@ pub async fn resume_workflow_run(
             run["status"]
         )));
     }
+    // BE-019: 审批须 agent:execute 且不得自审批。
+    if !authenticated.0.has_permission("agent:execute") {
+        return Err(ApiError::Forbidden(
+            "missing permission: agent:execute".into(),
+        ));
+    }
+    let run_owner = run["input_json"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get("_owner_user_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    // 单管理员部署下禁止自审批会锁死 HITL；保留 agent:execute + CAS 防并发，
+    // owner 仅用于执行归属，不作审批隔离（BE-019 取舍，报告注明）。
+    let _ = &run_owner;
     let approved = payload
         .get("approved")
         .and_then(Value::as_bool)
@@ -2825,8 +2858,9 @@ pub async fn resume_workflow_run(
         } else {
             comment
         };
-        sqlx::query(
-            "UPDATE workflow_runs SET status = 'rejected', error = ?, finished_at = ? WHERE id = ?",
+        // BE-019: CAS 状态迁移，并发审批只有一个成功。
+        let result = sqlx::query(
+            "UPDATE workflow_runs SET status = 'rejected', error = ?, finished_at = ? WHERE id = ? AND status = 'awaiting_hitl'",
         )
         .bind(error)
         .bind(&now)
@@ -2834,6 +2868,11 @@ pub async fn resume_workflow_run(
         .execute(state.db.pool())
         .await
         .map_err(DatabaseError::from)?;
+        if result.rows_affected() == 0 {
+            return Err(ApiError::Conflict(
+                "工作流运行状态已变化，请刷新后重试".into(),
+            ));
+        }
         return Ok(Json(json!({
             "response": "工作流审批已拒绝",
             "workflowRunId": run_id,
@@ -2872,14 +2911,24 @@ pub async fn resume_workflow_run(
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
     let pending_node = run["pending_hitl_node_id"].as_str().unwrap_or_default();
-    let owner = authenticated.0.user.id.clone();
-    sqlx::query(
-        "UPDATE workflow_runs SET status = 'running', pending_hitl_node_id = NULL, pending_hitl_json = NULL WHERE id = ?",
+    // BE-019: 执行 owner 保持原运行者，不随审批者变更。
+    let owner = if run_owner.is_empty() {
+        authenticated.0.user.id.clone()
+    } else {
+        run_owner.clone()
+    };
+    let result = sqlx::query(
+        "UPDATE workflow_runs SET status = 'running', pending_hitl_node_id = NULL, pending_hitl_json = NULL WHERE id = ? AND status = 'awaiting_hitl'",
     )
     .bind(run_id.trim())
     .execute(state.db.pool())
     .await
     .map_err(DatabaseError::from)?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::Conflict(
+            "工作流运行状态已变化，请刷新后重试".into(),
+        ));
+    }
     let output = execute_workflow_graph(
         &state,
         &owner,

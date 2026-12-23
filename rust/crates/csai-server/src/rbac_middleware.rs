@@ -157,7 +157,7 @@ pub(crate) fn permission_for_request(method: &Method, matched_path: &str) -> Opt
                 "hitl:write"
             }
         }
-        "/deep-assessments/{id}/question" if *method == Method::POST => "assessments:read",
+        "/deep-assessments/{id}/question" if *method == Method::POST => "assessments:write", // BE-044 可能触发执行/成本
         _ if path.starts_with("/deep-assessments") => crud_permission(method, "assessments"),
         _ if path.starts_with("/agent-loop") || path.starts_with("/batch-tasks") => {
             crud_permission(method, "tasks")
@@ -177,7 +177,7 @@ pub(crate) fn permission_for_request(method: &Method, matched_path: &str) -> Opt
                 "notification:write"
             }
         }
-        "/tool-guard/test" if *method == Method::POST => "config:read",
+        "/tool-guard/test" if *method == Method::POST => "config:write", // BE-044
         "/tool-guard" => crud_permission(method, "config"),
         _ if path.starts_with("/config") => {
             if read {
@@ -249,8 +249,6 @@ fn is_public_or_external(path: &str) -> bool {
         || path == "/api/auth/logout"
         || path == "/api/auth/validate"
         || path == "/api/robot/wecom"
-        || path == "/api/robot/dingtalk"
-        || path == "/api/robot/lark"
         || path.starts_with("/api/plugins/gateway/")
         || path.starts_with("/api/plugins/embed/")
         || path.starts_with("/api/plugins/proxy/")
@@ -356,7 +354,7 @@ mod tests {
         );
         assert_eq!(
             permission_for_request(&Method::POST, "/api/tool-guard/test"),
-            Some("config:read")
+            Some("config:write") // BE-044
         );
         assert_eq!(
             permission_for_request(&Method::GET, "/api/config"),

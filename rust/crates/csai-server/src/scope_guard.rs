@@ -50,11 +50,24 @@ impl ScopeDiscipline {
 
     /// 已确认且快照与当前清单一致才算授权有效。
     pub fn authorization_valid(&self) -> bool {
-        self.authorization_confirmed
+        if !(self.authorization_confirmed
             && !self.authorized_targets.is_empty()
             && !self.authorizer.trim().is_empty()
-            && !self.scope_hash.is_empty()
-            && self.scope_hash == self.current_scope_hash()
+            && !self.scope_hash.is_empty())
+        {
+            return false;
+        }
+        if self.scope_hash == self.current_scope_hash() {
+            return true;
+        }
+        // BE-025 存量兼容：旧哈希仅在材料无换行/控制字符（无碰撞构造空间）时接受
+        let material_clean = !self.authorizer.chars().any(char::is_control)
+            && self
+                .authorized_targets
+                .iter()
+                .all(|target| !target.chars().any(char::is_control));
+        material_clean
+            && self.scope_hash == legacy_scope_hash(&self.authorized_targets, &self.authorizer)
     }
 
     pub fn missing_acceptance(&self) -> Vec<String> {
@@ -63,6 +76,17 @@ impl ScopeDiscipline {
 }
 
 pub fn scope_hash(targets: &[String], authorizer: &str) -> String {
+    // BE-025: 结构化序列化（长度/边界明确），换行拼接碰撞不再成立
+    let material = serde_json::json!({
+        "v": 2,
+        "authorizer": authorizer.trim(),
+        "targets": targets,
+    })
+    .to_string();
+    hex::encode(Sha256::digest(material.as_bytes()))
+}
+
+fn legacy_scope_hash(targets: &[String], authorizer: &str) -> String {
     let mut material = String::from("scope-v1\n");
     material.push_str(authorizer.trim());
     material.push('\n');
@@ -77,7 +101,13 @@ pub fn missing_acceptance(items: &[AcceptanceItem]) -> Vec<String> {
     items
         .iter()
         .filter(|item| !item.achieved)
-        .map(|item| item.text.clone())
+        .map(|item| {
+            if item.text.trim().is_empty() {
+                "未命名验收条目".to_owned() // R6 明细不为空
+            } else {
+                item.text.clone()
+            }
+        })
         .collect()
 }
 
@@ -149,12 +179,36 @@ fn parse_ipv4(host: &str) -> Option<u32> {
     Some(value)
 }
 
+fn parse_decimal_ipv4(host: &str) -> Option<u32> {
+    // BE-004: 十进制/十六进制整数 IP 形态（2130706433 / 0x7f000001）。
+    if let Some(hex) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if host.len() >= 7 && host.bytes().all(|b| b.is_ascii_digit()) {
+        return host.parse::<u32>().ok();
+    }
+    None
+}
+
 fn valid_host(host: &str) -> bool {
-    if parse_ipv4(host).is_some() {
+    if parse_ipv4(host).is_some() || parse_decimal_ipv4(host).is_some() {
         return true;
     }
-    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+    // BE-004: localhost / IPv6 / 内网单标签主机（dc01、web-01）可授权可提取。
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if host.is_empty() || host.len() > 253 {
         return false;
+    }
+    if !host.contains('.') {
+        return host.len() <= 63
+            && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !host.starts_with('-') && !host.ends_with('-')
+            && host.bytes().any(|b| b.is_ascii_digit() || b == b'-');
     }
     let labels: Vec<&str> = host.split('.').collect();
     let tld = labels[labels.len() - 1];
@@ -170,6 +224,45 @@ fn valid_host(host: &str) -> bool {
             && !label.starts_with('-')
             && !label.ends_with('-')
     })
+}
+
+/// BE-006: 路径前缀归一化——percent-decode + dot-segment 消解，防 /admin/%2e%2e/secret 绕过。
+fn normalize_path_prefix(path: &str) -> String {
+    if path.is_empty() || path == "/" {
+        return String::new();
+    }
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(value) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
+                16,
+            )
+        {
+            decoded.push(value);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&decoded).replace('\\', "/");
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => { segments.pop(); }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
 }
 
 fn parse_target(entry: &str) -> Result<ParsedTarget, String> {
@@ -220,6 +313,31 @@ fn parse_target(entry: &str) -> Result<ParsedTarget, String> {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
     };
+    // BE-004: [IPv6]:port 形态
+    if let Some(stripped) = authority.strip_prefix('[')
+        && let Some((ip_text, after)) = stripped.split_once(']')
+    {
+            let ip: std::net::Ipv6Addr = ip_text
+                .parse()
+                .map_err(|_| "IPv6 地址不合法".to_owned())?;
+            let port = if after.is_empty() {
+                None
+            } else if let Some(port_text) = after.strip_prefix(':') {
+                let port: u16 = port_text.parse().map_err(|_| "端口不合法".to_owned())?;
+                if port == 0 { return Err("端口不合法".into()); }
+                Some(port)
+            } else {
+                return Err("目标格式不合法".into());
+            };
+            return Ok(ParsedTarget {
+                host: ip.to_string(),
+                port,
+                scheme,
+                path_prefix: normalize_path_prefix(path),
+                wildcard: false,
+                cidr: None,
+            });
+    }
     let (host_part, port) = match authority.rsplit_once(':') {
         Some((host, port_text)) if !port_text.is_empty()
             && port_text.bytes().all(|b| b.is_ascii_digit()) =>
@@ -242,8 +360,13 @@ fn parse_target(entry: &str) -> Result<ParsedTarget, String> {
         return Err("通配只支持 *.域名 形式".into());
     }
     if !valid_host(&host) {
-        return Err("不是合法的域名或 IPv4 地址".into());
+        return Err("不是合法的域名或 IP 地址".into());
     }
+    // BE-004: 整数 IP 归一为点分十进制再比对。
+    let host = match parse_decimal_ipv4(&host) {
+        Some(value) => std::net::Ipv4Addr::from(value).to_string(),
+        None => host,
+    };
     if wildcard && parse_ipv4(&host).is_some() {
         return Err("IP 不支持通配".into());
     }
@@ -251,11 +374,7 @@ fn parse_target(entry: &str) -> Result<ParsedTarget, String> {
         host,
         port,
         scheme,
-        path_prefix: if path == "/" {
-            String::new()
-        } else {
-            path.trim_end_matches('/').to_owned()
-        },
+        path_prefix: normalize_path_prefix(path),
         wildcard,
         cidr: None,
     })
@@ -279,7 +398,18 @@ fn target_matches(candidate: &ParsedTarget, authorized: &ParsedTarget) -> bool {
         } else {
             u32::MAX << (32 - bits as u32)
         };
-        return ip & mask == network & mask;
+        if ip & mask != network & mask {
+            return false;
+        }
+        // BE-006: 候选也是 CIDR 时须为授权子集（前缀不宽于授权）。
+        if let Some((_, candidate_bits)) = candidate.cidr {
+            return candidate_bits >= bits;
+        }
+        return true;
+    }
+    // BE-006: 候选通配须授权也通配，裸域名不授权 *.域名。
+    if candidate.wildcard && !authorized.wildcard {
+        return false;
     }
     if candidate.cidr.is_some() {
         return false;
@@ -347,12 +477,12 @@ const FILE_EXTENSIONS: &[&str] = &[
 /// 邮箱、文件名（常见扩展名）不算目标，避免误拦。
 pub fn extract_targets(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut push = |candidate: String| {
+    fn push(out: &mut Vec<String>, candidate: String) {
         let candidate = normalize_entry(&candidate);
         if parse_target(&candidate).is_ok() && !out.contains(&candidate) {
             out.push(candidate);
         }
-    };
+    }
     for raw in text.split(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -362,16 +492,57 @@ pub fn extract_targets(text: &str) -> Vec<String> {
             )
     }) {
         let token = raw
-            .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '!' | '?' | '.' | '…' | '·'))
-            .trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if token.is_empty() || token.contains('@') {
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '!' | '?' | '…' | '·'))
+            .trim_end_matches(['.', ',', ';', '!', '?']);
+        if token.is_empty() {
             continue;
         }
+        // BE-004: 粘连赋值 url=https://… 取等号右侧。
+        let token = match token.split_once('=') {
+            Some((_, rhs)) if rhs.contains("://") || valid_host(rhs.split('/').next().unwrap_or_default()) => rhs,
+            _ => token,
+        };
         if token.contains("://") {
-            push(token.to_owned());
+            // BE-004: 剥离 userinfo 后取 host（https://user@evil/ 不再漏检）。
+            let cleaned = match token.split_once("://") {
+                Some((scheme, rest)) => {
+                    let (authority, path) = match rest.find('/') {
+                        Some(index) => (&rest[..index], &rest[index..]),
+                        None => (rest, ""),
+                    };
+                    let authority = authority.rsplit('@').next().unwrap_or(authority);
+                    format!("{scheme}://{authority}{path}")
+                }
+                None => token.to_owned(),
+            };
+            if parse_target(&normalize_entry(&cleaned)).is_ok() {
+                push(&mut out, cleaned);
+            } else {
+                // BE-004: 疑似目标但解析失败（非 http scheme 等）也进清单，
+                // target_in_scope 判 false 从而 fail-closed 拦截，而非静默忽略。
+                let candidate = cleaned.to_ascii_lowercase();
+                if !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+            }
             continue;
         }
-        // 裸主机 token：host[:port][/path]，路径部分可含任意非空白。
+        if token.contains('@') {
+            // 纯邮箱形态（无路径/端口）不算目标；带路径或端口的 user@host 按目标提取。
+            let after = token.rsplit('@').next().unwrap_or_default();
+            if after.contains('/') || after.contains(':') {
+                push(&mut out, after.to_owned());
+            }
+            continue;
+        }
+        // IPv6 裸形态 [::1]:8080/path（方括号在 split 时已被切分，处理 ::1 形态）
+        if token.contains("::") {
+            let candidate = token.trim_matches(|c| c == '[' || c == ']');
+            if candidate.parse::<std::net::Ipv6Addr>().is_ok() {
+                push(&mut out, format!("[{candidate}]"));
+                continue;
+            }
+        }
         let authority = token.split('/').next().unwrap_or_default();
         let host = authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority);
         let host = host.strip_prefix("*.").unwrap_or(host);
@@ -382,7 +553,7 @@ pub fn extract_targets(text: &str) -> Vec<String> {
         if parse_ipv4(host).is_none() && FILE_EXTENSIONS.contains(&tld.as_str()) {
             continue;
         }
-        push(token.to_owned());
+        push(&mut out, token.to_owned());
     }
     out
 }
@@ -412,8 +583,12 @@ pub fn validate_budgets(time_budget_minutes: i64, cost_budget_cents: i64) -> Res
 
 /// 解析验收条目输入：接受字符串数组或对象数组；保留既有达成状态由调用方合并。
 pub fn parse_acceptance_items(raw: &Value) -> Result<Vec<AcceptanceItem>, String> {
-    let Some(items) = raw.as_array() else {
+    if raw.is_null() {
         return Ok(Vec::new());
+    }
+    let Some(items) = raw.as_array() else {
+        // BE-024: 畸形验收字段显式报错，不静默丢弃
+        return Err("验收条目格式不合法：须为数组".into());
     };
     let mut out: Vec<AcceptanceItem> = Vec::new();
     for (index, item) in items.iter().enumerate() {
@@ -483,52 +658,47 @@ pub fn parse_acceptance_items(raw: &Value) -> Result<Vec<AcceptanceItem>, String
     Ok(out)
 }
 
-/// 合并验收条目更新：新达成记录达成者/时间，取消达成清空；条目文本变更视为新条目需重新达成。
+/// 合并验收条目更新：新达成必须带 evidence_note，达成者/时间服务端填写
+/// （BE-024，客户端传值不采信）；取消达成清空；文本变更视为新条目。
+/// 存量已达成（同文本）保留原达成记录，不追溯要求证据说明。
 pub fn merge_acceptance_items(
     existing: &[AcceptanceItem],
     incoming: Vec<AcceptanceItem>,
     actor: &str,
     now: &str,
-) -> Vec<AcceptanceItem> {
-    incoming
-        .into_iter()
-        .map(|mut item| {
-            let previous = existing.iter().find(|old| old.id == item.id);
-            let same_text = previous.is_some_and(|old| old.text == item.text);
-            if item.achieved && same_text {
-                if let Some(old) = previous.filter(|old| old.achieved) {
-                    if item.achieved_by.is_empty() {
-                        item.achieved_by = old.achieved_by.clone();
-                    }
-                    if item.achieved_at.is_empty() {
-                        item.achieved_at = old.achieved_at.clone();
-                    }
-                }
-                if item.achieved_by.is_empty() {
-                    item.achieved_by = actor.to_owned();
-                }
-                if item.achieved_at.is_empty() {
-                    item.achieved_at = now.to_owned();
-                }
-            } else if item.achieved && previous.is_some() && !same_text {
-                // 文本已变更：旧达成不沿用，须以新文本重新确认达成。
-                item.achieved = false;
-                item.achieved_by.clear();
-                item.achieved_at.clear();
-            } else if item.achieved {
-                if item.achieved_by.is_empty() {
-                    item.achieved_by = actor.to_owned();
-                }
-                if item.achieved_at.is_empty() {
-                    item.achieved_at = now.to_owned();
-                }
-            } else {
-                item.achieved_by.clear();
-                item.achieved_at.clear();
+) -> Result<Vec<AcceptanceItem>, String> {
+    let mut out = Vec::with_capacity(incoming.len());
+    for mut item in incoming {
+        let previous = existing.iter().find(|old| old.id == item.id);
+        let same_text = previous.is_some_and(|old| old.text == item.text);
+        if item.achieved && same_text && previous.is_some_and(|old| old.achieved) {
+            // 存量已达成：保留服务端原记录，忽略客户端伪造的达成者/时间
+            let old = previous.expect("checked");
+            item.achieved_by = old.achieved_by.clone();
+            item.achieved_at = old.achieved_at.clone();
+            if item.evidence_note.trim().is_empty() {
+                item.evidence_note = old.evidence_note.clone();
             }
-            item
-        })
-        .collect()
+        } else if item.achieved && previous.is_some() && !same_text {
+            item.achieved = false;
+            item.achieved_by.clear();
+            item.achieved_at.clear();
+        } else if item.achieved {
+            if item.evidence_note.trim().is_empty() {
+                return Err(format!(
+                    "验收条目「{}」标记达成必须填写证据说明",
+                    item.text
+                ));
+            }
+            item.achieved_by = actor.to_owned();
+            item.achieved_at = now.to_owned();
+        } else {
+            item.achieved_by.clear();
+            item.achieved_at.clear();
+        }
+        out.push(item);
+    }
+    Ok(out)
 }
 
 /// 从创建/更新请求组装纪律字段。
@@ -550,6 +720,9 @@ pub fn build_discipline(
     validate_budgets(time_budget_minutes, cost_budget_cents)?;
     let targets = normalize_targets(authorized_targets)?;
     let authorizer = authorizer.trim().to_owned();
+    if authorizer.chars().any(char::is_control) {
+        return Err("授权人不能包含控制字符".into()); // BE-025
+    }
     let items = parse_acceptance_items(acceptance_items)?;
     let any_field = !targets.is_empty()
         || !authorizer.is_empty()
@@ -574,7 +747,7 @@ pub fn build_discipline(
         items,
         actor,
         &now,
-    );
+    )?;
     let mut discipline = ScopeDiscipline {
         authorized_targets: targets,
         authorizer,
@@ -680,6 +853,38 @@ mod tests {
     }
 
     #[test]
+    fn fail_closed_extraction_and_matching() {
+        // BE-004/006 负向回归
+        let authorized = targets(&["example.com", "10.0.0.0/24", "https://app.example.net/admin"]);
+        for text in [
+            "访问 https://user@evil.example.net/",
+            "访问 http://localhost/admin",
+            "访问 http://[::1]/",
+            "访问 http://dc01/",
+            "访问 ftp://outside.example.net/",
+            "url=https://evil.example.net",
+            "访问 https://2130706433/",
+        ] {
+            assert!(
+                !out_of_scope_targets(&[text], &authorized).is_empty(),
+                "{text} should be flagged"
+            );
+        }
+        assert!(!target_in_scope("10.0.0.0/8", &authorized));
+        assert!(target_in_scope("10.0.0.0/25", &authorized));
+        assert!(!target_in_scope("*.example.com", &authorized));
+        assert!(!target_in_scope(
+            "https://app.example.net/admin/%2e%2e/secret",
+            &authorized
+        ));
+        assert!(target_in_scope("https://app.example.net/admin/users", &authorized));
+        // localhost / IPv6 可加入授权清单
+        let local = targets(&["localhost", "[::1]"]);
+        assert!(target_in_scope("http://localhost:8080/x", &local));
+        assert!(target_in_scope("http://[::1]/x", &local));
+    }
+
+    #[test]
     fn hash_changes_with_scope_or_authorizer() {
         let base = scope_hash(&targets(&["example.com"]), "张三");
         assert_ne!(base, scope_hash(&targets(&["example.com", "a.example.org"]), "张三"));
@@ -707,7 +912,8 @@ mod tests {
             }],
             "乙",
             "t1",
-        );
+        )
+        .unwrap();
         assert!(!merged[0].achieved);
         let merged = merge_acceptance_items(
             &existing,
@@ -719,7 +925,8 @@ mod tests {
             }],
             "乙",
             "t1",
-        );
+        )
+        .unwrap();
         assert!(merged[0].achieved);
         assert_eq!(merged[0].achieved_by, "甲");
     }

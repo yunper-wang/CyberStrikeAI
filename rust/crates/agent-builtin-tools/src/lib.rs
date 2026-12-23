@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -728,6 +729,7 @@ impl ToolExecutor for ShellTool {
             };
             (process, setsid_available)
         };
+        apply_child_env(&mut process);
         process
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -773,6 +775,30 @@ impl ToolExecutor for ShellTool {
     }
 }
 
+
+/// BE-045: 子进程只继承白名单环境，服务端密钥类变量不下传；
+/// 运营可通过 CSAI_CHILD_ENV_PASSTHROUGH=NAME1,NAME2 显式放行。
+fn apply_child_env(command: &mut tokio::process::Command) {
+    const ALLOW: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "TMPDIR", "TEMP", "TMP", "TERM", "SHELL", "SystemRoot", "WINDIR",
+        "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    ];
+    command.env_clear();
+    for name in ALLOW {
+        if let Ok(value) = std::env::var(name) {
+            command.env(name, value);
+        }
+    }
+    if let Ok(extra) = std::env::var("CSAI_CHILD_ENV_PASSTHROUGH") {
+        for name in extra.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if let Ok(value) = std::env::var(name) {
+                command.env(name, value);
+            }
+        }
+    }
+}
+
 async fn terminate_process_tree(
     child: &mut tokio::process::Child,
     child_id: Option<u32>,
@@ -799,6 +825,62 @@ async fn terminate_process_tree(
             .await;
     }
     let _ = child.kill().await;
+}
+
+
+/// BE-002: SSRF 防护（与 csai-server evidence::validate_target 同口径）：
+/// 私网/回环/链路本地/元数据地址拒绝，DNS 失败 fail-closed，解析地址 pinning。
+fn http_fetch_is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            ip.is_private() || ip.is_loopback() || ip.is_link_local()
+                || ip.is_broadcast() || ip.is_unspecified() || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && matches!(o[1], 18 | 19)) || o[0] >= 240
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.to_ipv4_mapped()
+                    .is_some_and(|m| http_fetch_is_private_ip(IpAddr::V4(m)))
+        }
+    }
+}
+
+async fn http_fetch_validate(url: &reqwest::Url) -> Result<Vec<SocketAddr>, String> {
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("only http and https URLs are supported".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL credentials are not allowed".into());
+    }
+    let raw_host = url.host_str().unwrap_or_default();
+    let host = raw_host.strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']')).unwrap_or(raw_host);
+    let domain = host.trim_end_matches('.');
+    if domain.eq_ignore_ascii_case("localhost")
+        || domain.to_ascii_lowercase().ends_with(".localhost") {
+        return Err("private or loopback targets are not allowed".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if http_fetch_is_private_ip(ip) {
+            return Err("private or loopback targets are not allowed".into());
+        }
+        return Ok(Vec::new());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((domain, port)).await
+        .map_err(|_| "target DNS resolution failed; request refused".to_string())?
+        .collect();
+    if addresses.is_empty() {
+        return Err("target has no usable address".into());
+    }
+    if addresses.iter().any(|a| http_fetch_is_private_ip(a.ip())) {
+        return Err("target resolves to a private or loopback address".into());
+    }
+    Ok(addresses)
 }
 
 struct HttpFetchTool;
@@ -831,14 +913,37 @@ impl ToolExecutor for HttpFetchTool {
                 .and_then(Value::as_u64)
                 .unwrap_or(512 * 1024)
                 .clamp(1, MAX_TEXT_BYTES as u64) as usize;
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(timeout))
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .build()
-                .map_err(|error| error.to_string())?;
-            let mut response = tokio::select! {
-                response = client.get(url).send() => response.map_err(|error| error.to_string())?,
-                _ = context.cancel.cancelled() => return Err("tool call cancelled".into()),
+            // BE-002: 逐跳校验重定向 + IP pinning，最多 5 跳。
+            let mut current_url = url;
+            let mut hops = 0u32;
+            let mut response = loop {
+                let pinned = http_fetch_validate(&current_url).await?;
+                let mut builder = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(timeout))
+                    .redirect(reqwest::redirect::Policy::none());
+                if !pinned.is_empty()
+                    && let Some(host) = current_url.host_str()
+                {
+                    builder = builder.resolve_to_addrs(host.trim_end_matches('.'), &pinned);
+                }
+                let client = builder.build().map_err(|error| error.to_string())?;
+                let resp = tokio::select! {
+                    response = client.get(current_url.clone()).send() =>
+                        response.map_err(|error| error.to_string())?,
+                    _ = context.cancel.cancelled() => return Err("tool call cancelled".into()),
+                };
+                if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                    && let Some(location) = resp.headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    hops += 1;
+                    if hops > 5 { return Err("too many redirects".into()); }
+                    current_url = current_url.join(location)
+                        .map_err(|_| "invalid redirect location".to_string())?;
+                    continue;
+                }
+                break resp;
             };
             let status = response.status().as_u16();
             let content_type = response
@@ -1365,5 +1470,19 @@ mod tests {
             .await;
         assert!(result.is_error);
         assert!(result.content.contains("cancelled"));
+    }
+    #[tokio::test]
+    async fn http_fetch_rejects_private_targets() {
+        // BE-002 负向回归
+        for target in [
+            "http://127.0.0.1:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
+            "http://localhost/admin",
+            "http://10.0.0.1/",
+        ] {
+            let url = reqwest::Url::parse(target).unwrap();
+            assert!(http_fetch_validate(&url).await.is_err(), "{target}");
+        }
     }
 }

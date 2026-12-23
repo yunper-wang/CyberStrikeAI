@@ -82,6 +82,9 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "files:delete",
     "attackchain:read",
     "attackchain:write",
+    "attackchain:delete", // BE-044
+    "audit:write",
+    "storage:delete",
     "fofa:execute",
     "openapi:read",
     "update:read",
@@ -119,6 +122,14 @@ impl Session {
     pub fn has_permission(&self, permission: &str) -> bool {
         self.permission_set.contains(permission)
     }
+
+    /// BE-012: 指定权限的 scope（缺失时回落 assigned，fail-closed）。
+    pub fn scope_for(&self, permission: &str) -> &str {
+        self.permission_scopes
+            .get(permission)
+            .map(String::as_str)
+            .unwrap_or("assigned")
+    }
 }
 
 #[derive(Clone)]
@@ -127,12 +138,20 @@ pub struct AuthService {
     duration_hours: u64,
     version: String,
     sessions: Arc<RwLock<HashMap<String, Session>>>,
+    /// BE-011: 已撤销 token 摘要黑名单（DB 删除失败也不复活，进程内）。
+    revoked_digests: Arc<RwLock<HashMap<String, u64>>>,
+    /// BE-011: 已撤销全部会话的用户（新登录后清除）。
+    revoked_users: Arc<RwLock<HashSet<String>>>,
+    // 登录失败限流落库（rbac_login_failures，见 db.rs）：进程内计数时
+    // --reset-admin-password 独立进程清不掉运行中服务的锁定（2026-12-23）。
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("invalid username or password")]
     InvalidCredentials,
+    #[error("too many failed login attempts, try again later")]
+    RateLimited,
     #[error("user is disabled")]
     Disabled,
     #[error("current password is incorrect")]
@@ -154,6 +173,8 @@ impl AuthService {
             duration_hours: duration_hours.max(1),
             version: version.into(),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            revoked_digests: Arc::new(RwLock::new(HashMap::new())),
+            revoked_users: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -198,25 +219,58 @@ impl AuthService {
         }
         let hash =
             bcrypt::hash(password, 12).map_err(|error| AuthError::Hash(error.to_string()))?;
-        if !self.db.update_builtin_admin_password_hash(&hash).await? {
-            self.db
+        if !self.db.update_builtin_admin_password_hash(&hash).await?
+            && !self
+                .db
                 .bootstrap_admin("admin", &hash, ALL_PERMISSIONS)
-                .await?;
+                .await?
+        {
+            return Err(AuthError::Hash(
+                "admin account not found; password was not reset".into(),
+            ));
         }
+        // 落库清除：运行中服务进程下一次登录即解锁（跨进程有效）。
+        self.db.clear_login_failures("admin").await?;
         self.revoke_all_sessions().await;
         Ok(generated)
     }
 
     pub async fn login(&self, username: &str, password: &str) -> Result<Session, AuthError> {
-        let username = username.trim();
-        let row = self
-            .db
-            .find_user_for_auth(username)
-            .await?
-            .ok_or(AuthError::InvalidCredentials)?;
+        // BE-021: 与创建用户一致 lowercase 规范化
+        let username = username.trim().to_ascii_lowercase();
+        let now = unix_now();
+        if self.db.login_locked_until(&username).await? > now as i64 {
+            return Err(AuthError::RateLimited);
+        }
+        let row = match self.db.find_user_for_auth(&username).await? {
+            Some(row) => row,
+            None => {
+                // BE-021: 不存在用户也走 bcrypt，消除时序枚举
+                let _ = bcrypt::verify(password, DUMMY_BCRYPT_HASH);
+                self.record_login_failure(&username).await;
+                return Err(AuthError::InvalidCredentials);
+            }
+        };
         if !verify_password(password, &row.password_hash) {
+            self.record_login_failure(&username).await;
             return Err(AuthError::InvalidCredentials);
         }
+        // BE-048: 旧 sha256 单轮哈希登录成功后自动升级 bcrypt（用实际
+        // 校验通过的口令形态：原样优先，trim 回退命中则以 trim 后为准，
+        // 与存量哈希口径一致，不改变用户下次输入习惯）。升级失败不阻断登录。
+        if row.password_hash.starts_with("sha256$") {
+            let effective = if verify_password_exact(password, &row.password_hash) {
+                password
+            } else {
+                password.trim()
+            };
+            if effective.chars().count() >= 8
+                && let Ok(upgraded) = bcrypt::hash(effective, 12)
+            {
+                let _ = self.db.update_password_hash(&row.id, &upgraded).await;
+            }
+        }
+        let _ = self.db.clear_login_failures(&username).await;
         if !row.enabled {
             return Err(AuthError::Disabled);
         }
@@ -227,28 +281,54 @@ impl AuthService {
         self.db
             .create_auth_session(&token_digest(&token), &session.user.id, expires_unix as i64)
             .await?;
+        if let Ok(mut sessions) = self.sessions.write() {
+            sessions.retain(|_, session| session.expires_unix > now);
+            sessions.insert(token.clone(), session.clone());
+        }
+        if let Ok(mut revoked) = self.revoked_digests.write() {
+            revoked.retain(|_, expires| *expires > now);
+        }
         let _ = self
             .db
             .delete_expired_auth_sessions(Utc::now().timestamp())
             .await;
-        self.sessions
-            .write()
-            .map_err(|_| AuthError::Hash("session lock poisoned".into()))?
-            .insert(token, session.clone());
+        if let Ok(mut revoked) = self.revoked_users.write() {
+            revoked.remove(&session.user.id);
+        }
         Ok(session)
     }
 
-    pub async fn validate(&self, token: &str) -> Option<Session> {
-        let now = unix_now();
-        if let Ok(sessions) = self.sessions.read()
-            && let Some(session) = sessions.get(token).cloned()
-            && session.expires_unix > now
-        {
-            return Some(session);
-        }
+    async fn record_login_failure(&self, username: &str) {
+        // BE-021: 5 分钟窗口内 10 次失败锁定 5 分钟（落库，跨进程一致）。
+        // 记录失败不改变本次登录结果（已是 InvalidCredentials）。
+        let _ = self
+            .db
+            .record_login_failure(username, unix_now() as i64)
+            .await;
+    }
 
+    pub async fn validate(&self, token: &str) -> Option<Session> {
+        // BE-011: 每次校验复查 DB 会话存在性、用户启用与最新权限/scope，
+        // 缓存命中不再绕过禁用/权限回收；撤销黑名单优先。
+        let now = unix_now();
         let digest = token_digest(token);
+        if self
+            .revoked_digests
+            .read()
+            .map(|set| set.contains_key(&digest))
+            .unwrap_or(true)
+        {
+            return None;
+        }
         let (user_id, expires_at) = self.db.find_auth_session(&digest).await.ok()??;
+        if self
+            .revoked_users
+            .read()
+            .map(|set| set.contains(&user_id))
+            .unwrap_or(true)
+        {
+            return None;
+        }
         if expires_at <= now as i64 {
             let _ = self.db.delete_auth_session(&digest).await;
             if let Ok(mut sessions) = self.sessions.write() {
@@ -259,32 +339,75 @@ impl AuthService {
         let row = self.db.find_user_for_auth_by_id(&user_id).await.ok()??;
         if !row.enabled {
             let _ = self.db.delete_auth_session(&digest).await;
+            if let Ok(mut sessions) = self.sessions.write() {
+                sessions.remove(token);
+            }
             return None;
         }
         let session = session_from_user(token.to_owned(), row, expires_at as u64);
-        self.sessions
-            .write()
-            .ok()?
-            .insert(token.to_owned(), session.clone());
+        if let Ok(mut sessions) = self.sessions.write() {
+            sessions.insert(token.to_owned(), session.clone());
+        }
         Some(session)
     }
 
     pub async fn logout(&self, token: &str) {
+        // BE-011: 先入黑名单，DB 删除失败 token 也不复活。
+        let now = unix_now();
+        let expires = self
+            .sessions
+            .read()
+            .ok()
+            .and_then(|sessions| sessions.get(token).map(|session| session.expires_unix))
+            .unwrap_or_else(|| now.saturating_add(self.duration_hours.saturating_mul(3600)));
         if let Ok(mut sessions) = self.sessions.write() {
             sessions.remove(token);
+        }
+        if let Ok(mut revoked) = self.revoked_digests.write() {
+            revoked.retain(|_, expires_at| *expires_at > now);
+            revoked.insert(token_digest(token), expires);
         }
         let _ = self.db.delete_auth_session(&token_digest(token)).await;
     }
 
     pub async fn revoke_user_sessions(&self, user_id: &str) {
+        let now = unix_now();
+        if let Ok(mut revoked) = self.revoked_users.write() {
+            revoked.insert(user_id.to_owned());
+        }
         if let Ok(mut sessions) = self.sessions.write() {
+            let removed: Vec<(String, u64)> = sessions
+                .iter()
+                .filter(|(_, session)| session.user.id == user_id)
+                .map(|(token, session)| (token_digest(token), session.expires_unix))
+                .collect();
+            if let Ok(mut digests) = self.revoked_digests.write() {
+                digests.retain(|_, expires| *expires > now);
+                digests.extend(removed);
+            }
             sessions.retain(|_, session| session.user.id != user_id);
         }
         let _ = self.db.delete_auth_sessions_for_user(user_id).await;
     }
 
     pub async fn revoke_all_sessions(&self) {
+        let now = unix_now();
         if let Ok(mut sessions) = self.sessions.write() {
+            let removed: Vec<(String, u64)> = sessions
+                .iter()
+                .map(|(token, session)| (token_digest(token), session.expires_unix))
+                .collect();
+            let users: Vec<String> = sessions
+                .values()
+                .map(|session| session.user.id.clone())
+                .collect();
+            if let Ok(mut digests) = self.revoked_digests.write() {
+                digests.retain(|_, expires| *expires > now);
+                digests.extend(removed);
+            }
+            if let Ok(mut revoked) = self.revoked_users.write() {
+                revoked.extend(users);
+            }
             sessions.clear();
         }
         let _ = self.db.delete_all_auth_sessions().await;
@@ -333,10 +456,15 @@ pub(crate) fn session_from_user(
         values.sort();
         values
     };
-    let permission_scopes = permissions
-        .iter()
-        .map(|permission| (permission.clone(), row.scope.clone()))
-        .collect::<BTreeMap<_, _>>();
+    // BE-012: 使用每权限 scope，不再把最高 scope 赋给全部权限。
+    let permission_scopes = if row.permission_scopes.is_empty() {
+        permissions
+            .iter()
+            .map(|permission| (permission.clone(), row.scope.clone()))
+            .collect::<BTreeMap<_, _>>()
+    } else {
+        row.permission_scopes.clone()
+    };
     Session {
         token,
         expires_at,
@@ -354,12 +482,24 @@ pub(crate) fn session_from_user(
     }
 }
 
+/// BE-021 dummy bcrypt（cost 12，与真实哈希同量级）。
+const DUMMY_BCRYPT_HASH: &str =
+    "$2y$12$r1dIE1ws5ZrpWuCEwhg6ZOyn6TxXhqqEH7x3o4UN8skRwXOmLw/KW";
+
 fn token_digest(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
 pub fn verify_password(password: &str, encoded: &str) -> bool {
-    let password = password.trim();
+    // BE-021: 不再静默 trim；存量以 trim 后哈希的账号用 trim 回退兼容
+    if verify_password_exact(password, encoded) {
+        return true;
+    }
+    let trimmed = password.trim();
+    trimmed != password && verify_password_exact(trimmed, encoded)
+}
+
+fn verify_password_exact(password: &str, encoded: &str) -> bool {
     if encoded.starts_with("$2a$") || encoded.starts_with("$2b$") || encoded.starts_with("$2y$") {
         return bcrypt::verify(password, encoded).unwrap_or(false);
     }
@@ -384,7 +524,6 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
 }
 
 pub fn hash_password(password: &str) -> Result<String, AuthError> {
-    let password = password.trim();
     if password.chars().count() < 8 {
         return Err(AuthError::WeakPassword);
     }
@@ -442,5 +581,100 @@ mod tests {
             .unwrap();
         let after_change = AuthService::new(database, 24, "test");
         assert!(after_change.validate(&second.token).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reset_admin_password_updates_non_builtin_admin() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect(directory.path().join("reset.db"))
+            .await
+            .unwrap();
+        let auth = AuthService::new(database.clone(), 24, "test");
+        auth.bootstrap_admin(Some("old-admin-pass")).await.unwrap();
+        sqlx::query("UPDATE rbac_users SET is_builtin = 0 WHERE username = 'admin'")
+            .execute(database.pool())
+            .await
+            .unwrap();
+        let generated = auth
+            .reset_admin_password(Some("new-admin-pass"))
+            .await
+            .unwrap();
+        assert_eq!(generated, "new-admin-pass");
+        assert!(auth.login("admin", "old-admin-pass").await.is_err());
+        auth.login("admin", "new-admin-pass").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_unlocks_rate_limit_across_processes_and_reenables_admin() {
+        // 2026-12-23：限流原为进程内计数，--reset-admin-password 独立进程
+        // 清不掉运行中服务的锁定，重置后新密码仍被拒；禁用态同理。
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect(directory.path().join("lock.db"))
+            .await
+            .unwrap();
+        let server = AuthService::new(database.clone(), 24, "test");
+        server.bootstrap_admin(Some("old-admin-pass")).await.unwrap();
+        // 服务进程内 10 次失败触发锁定，正确密码也被拒（RateLimited）。
+        for _ in 0..10 {
+            assert!(server.login("admin", "wrong-pass-1").await.is_err());
+        }
+        assert!(matches!(
+            server.login("admin", "old-admin-pass").await,
+            Err(AuthError::RateLimited)
+        ));
+        // 独立进程（新 AuthService 实例）重置：清锁 + 重新启用禁用中的 admin。
+        sqlx::query("UPDATE rbac_users SET enabled = 0 WHERE username = 'admin'")
+            .execute(database.pool())
+            .await
+            .unwrap();
+        let reset_process = AuthService::new(database.clone(), 24, "test");
+        reset_process
+            .reset_admin_password(Some("new-admin-pass"))
+            .await
+            .unwrap();
+        // 原服务进程立即可用新密码登录（不再被旧锁定/禁用挡住）。
+        server.login("admin", "new-admin-pass").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_sha256_password_upgrades_to_bcrypt_be048() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect(directory.path().join("legacy.db"))
+            .await
+            .unwrap();
+        let auth = AuthService::new(database.clone(), 24, "test");
+        auth.bootstrap_admin(Some("admin-test-pass")).await.unwrap();
+        // 构造旧 sha256$salt$hash 口令并写入 admin。
+        let salt = [7u8; 8];
+        let mut hasher = Sha256::new();
+        hasher.update(salt);
+        hasher.update(b"legacy-pass-1");
+        let legacy = format!(
+            "sha256${}${}",
+            hex::encode(salt),
+            hex::encode(hasher.finalize())
+        );
+        sqlx::query("UPDATE rbac_users SET password_hash = ? WHERE username = 'admin'")
+            .bind(&legacy)
+            .execute(database.pool())
+            .await
+            .unwrap();
+        assert!(auth.login("admin", "wrong-pass-1").await.is_err());
+        auth.login("admin", "legacy-pass-1").await.unwrap();
+        let stored: String =
+            sqlx::query_scalar("SELECT password_hash FROM rbac_users WHERE username = 'admin'")
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert!(stored.starts_with("$2"), "upgraded hash: {stored}");
+        // 升级后仍可登录。
+        auth.login("admin", "legacy-pass-1").await.unwrap();
+    }
+
+    #[test]
+    fn dummy_bcrypt_hash_is_valid_and_uses_cost_12() {
+        let hash = DUMMY_BCRYPT_HASH;
+        assert_eq!(hash.len(), 60);
+        assert!(!bcrypt::verify("wrong-pass-1", hash).expect("dummy hash must verify"));
     }
 }

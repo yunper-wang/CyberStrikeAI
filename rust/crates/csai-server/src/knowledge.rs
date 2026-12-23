@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::Row;
 use uuid::Uuid;
 
 use crate::config::KnowledgeConfig;
@@ -162,6 +162,8 @@ pub async fn update_knowledge_item(
         .await?
         .ok_or_else(|| DatabaseError::Invalid("knowledge item not found".into()))?;
     let existing_path = PathBuf::from(&existing.file_path);
+    // BE-041: 旧路径必须在知识库根内才允许删除（与 delete 同口径）
+    let existing_inside = path_inside_base(base_path, &existing_path);
     let new_path = item_path(base_path, &category, &title)?;
     if new_path != existing_path && new_path.exists() {
         return Err(DatabaseError::Invalid(
@@ -173,37 +175,59 @@ pub async fn update_knowledge_item(
             DatabaseError::Invalid(format!("failed to create directory: {error}"))
         })?;
     }
+    // 同路径覆盖前备份旧内容供 DB 失败回滚
+    let old_content = if new_path == existing_path {
+        std::fs::read(&existing_path).ok()
+    } else {
+        None
+    };
     crate::atomic_fs::write_atomic(&new_path, content.as_bytes(), false).map_err(|error| {
         DatabaseError::Invalid(format!("failed to write knowledge file: {error}"))
     })?;
-    if new_path != existing_path {
-        let _ = std::fs::remove_file(&existing.file_path);
-        if let Some(old_parent) = Path::new(&existing.file_path).parent()
+    let now = sqlite_time_now();
+    let db_result = async {
+        let mut transaction = db.pool().begin().await?;
+        sqlx::query(
+            r#"
+            UPDATE knowledge_base_items
+            SET category = ?, title = ?, file_path = ?, content = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&category)
+        .bind(&title)
+        .bind(new_path.to_string_lossy().as_ref())
+        .bind(content)
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("DELETE FROM knowledge_embeddings WHERE item_id = ?")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok::<(), DatabaseError>(())
+    }
+    .await;
+    if let Err(error) = db_result {
+        // DB 失败回滚文件侧
+        if new_path != existing_path {
+            let _ = std::fs::remove_file(&new_path);
+        } else if let Some(old) = old_content {
+            let _ = crate::atomic_fs::write_atomic(&existing_path, &old, false);
+        }
+        return Err(error);
+    }
+    if new_path != existing_path && existing_inside {
+        let _ = std::fs::remove_file(&existing_path);
+        if let Some(old_parent) = existing_path.parent()
             && old_parent != base_path
+            && path_inside_base(base_path, old_parent)
         {
             let _ = std::fs::remove_dir(old_parent);
         }
     }
-    let now = sqlite_time_now();
-    sqlx::query(
-        r#"
-        UPDATE knowledge_base_items
-        SET category = ?, title = ?, file_path = ?, content = ?, updated_at = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(&category)
-    .bind(&title)
-    .bind(new_path.to_string_lossy().as_ref())
-    .bind(content)
-    .bind(&now)
-    .bind(id)
-    .execute(db.pool())
-    .await?;
-    sqlx::query("DELETE FROM knowledge_embeddings WHERE item_id = ?")
-        .bind(id)
-        .execute(db.pool())
-        .await?;
     Ok(KnowledgeItem {
         id: id.to_owned(),
         category,
@@ -279,30 +303,11 @@ pub async fn list_knowledge_categories(
     .bind(offset)
     .fetch_all(db.pool())
     .await?;
-    if rows.is_empty() {
-        return Ok((Vec::new(), total));
-    }
-    let mut items_by_category = BTreeMap::<String, Vec<KnowledgeItem>>::new();
-    let mut item_query = QueryBuilder::<Sqlite>::new(
-        "SELECT id, category, title, file_path, '' AS content, created_at, updated_at FROM knowledge_base_items WHERE category IN (",
-    );
-    let mut separated = item_query.separated(", ");
-    for row in &rows {
-        separated.push_bind(row.get::<String, _>("category"));
-    }
-    item_query.push(") ORDER BY category, title");
-    for item_row in item_query.build().fetch_all(db.pool()).await? {
-        let item = item_from_row(item_row);
-        items_by_category
-            .entry(item.category.clone())
-            .or_default()
-            .push(item);
-    }
     let mut categories = Vec::with_capacity(rows.len());
     for row in rows {
         let category: String = row.get("category");
         let item_count: i64 = row.get("item_count");
-        let items = items_by_category.remove(&category).unwrap_or_default();
+        let items = list_knowledge_items(db, &category, 0, 0, false).await?;
         categories.push(json!({
             "category": category,
             "itemCount": item_count,

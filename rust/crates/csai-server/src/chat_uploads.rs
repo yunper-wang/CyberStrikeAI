@@ -20,6 +20,23 @@ const WORKSPACE_PREFIX: &str = "__workspace__/";
 const ARTIFACT_PREFIX: &str = "__conversation_artifact__/";
 const MAX_EDIT_BYTES: usize = 2 * 1024 * 1024;
 
+/// BUG-R7: pageSize 接受数字或 "all"（文件夹浏览），不再反序列化失败。
+fn deserialize_page_size<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(match raw.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(value) if value.eq_ignore_ascii_case("all") => Some(usize::MAX),
+        Some(value) => Some(
+            value
+                .parse::<usize>()
+                .map_err(|_| serde::de::Error::custom("pageSize must be a number or 'all'"))?,
+        ),
+    })
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatUploadsQuery {
@@ -28,6 +45,7 @@ pub struct ChatUploadsQuery {
     source: Option<String>,
     search: Option<String>,
     page: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_page_size")]
     page_size: Option<usize>,
     path: Option<String>,
     kind: Option<String>,
@@ -116,6 +134,24 @@ fn normalize_relative(path: &str) -> Result<String, ApiError> {
     Ok(components.join("/"))
 }
 
+/// BE-008: 拒绝根目录以下任一 symlink 组件，防借链接读写删根外文件。
+fn reject_symlink_components(root: &Path, relative: &str) -> Result<(), ApiError> {
+    let mut current = root.to_path_buf();
+    for component in relative.split('/').filter(|part| !part.is_empty()) {
+        current.push(component);
+        if let Ok(metadata) = std::fs::symlink_metadata(&current) {
+            if metadata.file_type().is_symlink() {
+                return Err(ApiError::Forbidden(
+                    "路径包含符号链接，已拒绝访问".into(),
+                ));
+            }
+        } else {
+            break; // 后续组件尚不存在，写入时逐级创建普通目录
+        }
+    }
+    Ok(())
+}
+
 fn resolve_path(state: &AppState, path: &str) -> Result<ResolvedPath, ApiError> {
     let roots = roots(state);
     let trimmed = path.trim();
@@ -130,6 +166,7 @@ fn resolve_path(state: &AppState, path: &str) -> Result<ResolvedPath, ApiError> 
         (roots.upload, "upload", trimmed)
     };
     let relative = normalize_relative(relative_input)?;
+    reject_symlink_components(&root, &relative)?;
     let absolute = if relative.is_empty() {
         root.clone()
     } else {
@@ -325,6 +362,14 @@ fn walk_files(current: &Path, files: &mut Vec<(PathBuf, bool)>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        // BE-008: 列表遍历不跟随 symlink。
+        if path
+            .symlink_metadata()
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let is_dir = path.is_dir();
         if path
             .file_name()
@@ -485,10 +530,11 @@ pub async fn list_chat_uploads(
     });
     let total = files.len();
     let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 200);
+    // BUG-R7: "all" 上限 10000，其余上限 200。
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 10_000);
     let paged = files
         .into_iter()
-        .skip((page - 1) * page_size)
+        .skip((page - 1).saturating_mul(page_size))
         .take(page_size)
         .collect::<Vec<_>>();
     Ok(Json(json!({
@@ -587,15 +633,37 @@ pub async fn delete_chat_upload(
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .ok_or_else(|| ApiError::BadRequest("invalid body".into()))?;
+    // 文件夹删除口径：空文件夹直接删；非空必须显式 recursive=true，
+    // 否则 409 明示项数，前端据此二次确认后带 recursive 重试。
+    let recursive = payload
+        .get("recursive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if !can_access_path(&state, &authenticated, path).await? {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
     }
     let resolved = resolve_path(&state, path)?;
+    if resolved.relative.is_empty() {
+        return Err(ApiError::BadRequest("不能删除根目录".into()));
+    }
     let metadata = std::fs::metadata(&resolved.absolute)
         .map_err(|_| ApiError::NotFound("file not found".into()))?;
     if metadata.is_dir() {
-        std::fs::remove_dir_all(&resolved.absolute)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
+        let entry_count = std::fs::read_dir(&resolved.absolute)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        if entry_count > 0 && !recursive {
+            return Err(ApiError::Conflict(format!(
+                "文件夹非空（包含 {entry_count} 项），确认后将连同全部内容一起删除"
+            )));
+        }
+        if recursive {
+            std::fs::remove_dir_all(&resolved.absolute)
+                .map_err(|error| ApiError::Internal(error.to_string()))?;
+        } else {
+            std::fs::remove_dir(&resolved.absolute)
+                .map_err(|error| ApiError::Internal(error.to_string()))?;
+        }
     } else {
         std::fs::remove_file(&resolved.absolute)
             .map_err(|error| ApiError::Internal(error.to_string()))?;
@@ -606,6 +674,12 @@ pub async fn delete_chat_upload(
             resolved.relative.replace('%', "\\%").replace('_', "\\_")
         );
         sqlx::query("DELETE FROM chat_upload_artifacts WHERE relative_path = ? OR relative_path LIKE ? ESCAPE '\\'")
+            .bind(&resolved.relative)
+            .bind(&prefix)
+            .execute(state.db.pool())
+            .await
+            .map_err(crate::db::DatabaseError::from)?;
+        sqlx::query("DELETE FROM chat_upload_owners WHERE relative_path = ? OR relative_path LIKE ? ESCAPE '\\'")
             .bind(&resolved.relative)
             .bind(prefix)
             .execute(state.db.pool())
@@ -652,6 +726,9 @@ pub async fn mkdir_chat_upload(
     if resolved.source != "upload" {
         return Err(ApiError::BadRequest("invalid name".into()));
     }
+    // 新装未列表时 upload 根目录可能尚不存在，根下建文件夹不应报 parent not found
+    std::fs::create_dir_all(&resolved.root)
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
     if let Some(parent) = resolved.absolute.parent()
         && !parent.is_dir()
     {
@@ -662,6 +739,15 @@ pub async fn mkdir_chat_upload(
     }
     std::fs::create_dir_all(&resolved.absolute)
         .map_err(|error| ApiError::Internal(error.to_string()))?;
+    // BE-040: 目录登记 owner，避免孤儿目录无人可访问/清理
+    let _ = sqlx::query(
+        "INSERT INTO chat_upload_owners (relative_path, owner_user_id, created_at) VALUES (?, ?, ?) ON CONFLICT(relative_path) DO UPDATE SET owner_user_id = excluded.owner_user_id",
+    )
+    .bind(&resolved.relative)
+    .bind(&authenticated.0.user.id)
+    .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    .execute(state.db.pool())
+    .await;
     Ok(Json(
         json!({ "ok": true, "relativePath": resolved.relative }),
     ))
@@ -754,6 +840,25 @@ pub async fn rename_chat_upload(
     .execute(state.db.pool())
     .await
     .map_err(crate::db::DatabaseError::from)?;
+    sqlx::query(
+        r#"
+        UPDATE chat_upload_owners
+        SET relative_path = CASE
+            WHEN relative_path = ? THEN ?
+            ELSE ? || SUBSTR(relative_path, LENGTH(?) + 1)
+        END
+        WHERE relative_path = ? OR relative_path LIKE ? ESCAPE '\'
+        "#,
+    )
+    .bind(&resolved.relative)
+    .bind(&target_relative)
+    .bind(&new_prefix)
+    .bind(&old_prefix)
+    .bind(&resolved.relative)
+    .bind(format!("{old_prefix}%"))
+    .execute(state.db.pool())
+    .await
+    .map_err(crate::db::DatabaseError::from)?;
     Ok(Json(json!({ "ok": true, "relativePath": target_relative })))
 }
 
@@ -819,7 +924,13 @@ pub async fn put_chat_upload_content(
         .get("revision")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !revision.is_empty() {
+    if resolved.absolute.exists() {
+        // BE-040: 已存在文件必须带 revision，防无条件覆盖他人修改
+        if revision.is_empty() {
+            return Err(ApiError::Conflict(
+                "缺少 revision，请重新打开文件后编辑".into(),
+            ));
+        }
         let bytes = std::fs::read(&resolved.absolute)
             .map_err(|_| ApiError::Conflict("附件已被移动或删除".into()))?;
         if hex::encode(Sha256::digest(bytes)) != revision {
@@ -950,45 +1061,52 @@ pub async fn upload_chat_upload(
     } else {
         conversation_id.trim().to_owned()
     };
-    let conversation_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?)")
+    let database_result = async {
+        let mut transaction = state.db.pool().begin().await?;
+        let conversation_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?)")
+                .bind(&artifact_conversation)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if conversation_exists {
+            sqlx::query(
+                r#"
+                INSERT INTO chat_upload_artifacts
+                    (relative_path, conversation_id, owner_user_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(relative_path) DO UPDATE SET
+                    conversation_id = excluded.conversation_id,
+                    owner_user_id = excluded.owner_user_id
+                "#,
+            )
+            .bind(&resolved.relative)
             .bind(&artifact_conversation)
-            .fetch_one(state.db.pool())
-            .await
-            .map_err(crate::db::DatabaseError::from)?;
-    if conversation_exists {
+            .bind(&authenticated.0.user.id)
+            .bind(crate::db::sqlite_time_now())
+            .execute(&mut *transaction)
+            .await?;
+        }
         sqlx::query(
             r#"
-            INSERT INTO chat_upload_artifacts
-                (relative_path, conversation_id, owner_user_id, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO chat_upload_owners (relative_path, owner_user_id, created_at)
+            VALUES (?, ?, ?)
             ON CONFLICT(relative_path) DO UPDATE SET
-                conversation_id = excluded.conversation_id,
                 owner_user_id = excluded.owner_user_id
             "#,
         )
         .bind(&resolved.relative)
-        .bind(&artifact_conversation)
         .bind(&authenticated.0.user.id)
         .bind(crate::db::sqlite_time_now())
-        .execute(state.db.pool())
-        .await
-        .map_err(crate::db::DatabaseError::from)?;
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok::<(), sqlx::Error>(())
     }
-    sqlx::query(
-        r#"
-        INSERT INTO chat_upload_owners (relative_path, owner_user_id, created_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(relative_path) DO UPDATE SET
-            owner_user_id = excluded.owner_user_id
-        "#,
-    )
-    .bind(&resolved.relative)
-    .bind(&authenticated.0.user.id)
-    .bind(crate::db::sqlite_time_now())
-    .execute(state.db.pool())
-    .await
-    .map_err(crate::db::DatabaseError::from)?;
+    .await;
+    if let Err(error) = database_result {
+        let _ = std::fs::remove_file(&resolved.absolute);
+        return Err(crate::db::DatabaseError::from(error).into());
+    }
     Ok(Json(json!({
         "ok": true,
         "relativePath": resolved.relative,
@@ -1099,28 +1217,22 @@ pub async fn export_chat_uploads(
     if files.is_empty() {
         return Err(ApiError::NotFound("no files to export".into()));
     }
-    let manifest = json!({
-        "exportedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "conversationId": query.conversation.as_deref().unwrap_or_default(),
-        "projectId": query.project.as_deref().unwrap_or_default(),
-        "source": source,
-        "search": search,
-        "fileCount": files.len(),
-        "files": files,
-        "layout": "chat uploads are stored under conversations/<conversationId>/; internal outputs are stored under internal/<source>/",
-    });
-    let mut entries = vec![(
-        "manifest.json".to_owned(),
-        serde_json::to_vec_pretty(&manifest).unwrap_or_else(|_| b"{}".to_vec()),
-    )];
-    for file in files {
-        let Some(absolute) = file["absolutePath"].as_str() else {
-            continue;
-        };
-        let Ok(data) = std::fs::read(absolute) else {
-            continue;
-        };
+    // BE-040: 读取失败文件记入 manifest skipped，不静默跳过
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut file_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for file in &files {
         let relative = file["relativePath"].as_str().unwrap_or("file");
+        let Some(absolute) = file["absolutePath"].as_str() else {
+            skipped.push(json!({"relativePath": relative, "reason": "missing absolutePath"}));
+            continue;
+        };
+        let data = match std::fs::read(absolute) {
+            Ok(data) => data,
+            Err(error) => {
+                skipped.push(json!({"relativePath": relative, "reason": error.to_string()}));
+                continue;
+            }
+        };
         let source = file["source"].as_str().unwrap_or("upload");
         let zip_name = if source == "upload" {
             relative.to_owned()
@@ -1133,8 +1245,25 @@ pub async fn export_chat_uploads(
                     .unwrap_or(relative)
             )
         };
-        entries.push((zip_name, data));
+        file_entries.push((zip_name, data));
     }
+    let manifest = json!({
+        "exportedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "conversationId": query.conversation.as_deref().unwrap_or_default(),
+        "projectId": query.project.as_deref().unwrap_or_default(),
+        "source": source,
+        "search": search,
+        "fileCount": file_entries.len(),
+        "requestedFileCount": files.len(),
+        "skipped": skipped,
+        "files": files,
+        "layout": "chat uploads are stored under conversations/<conversationId>/; internal outputs are stored under internal/<source>/",
+    });
+    let mut entries = vec![(
+        "manifest.json".to_owned(),
+        serde_json::to_vec_pretty(&manifest).unwrap_or_else(|_| b"{}".to_vec()),
+    )];
+    entries.extend(file_entries);
     let archive = zip_stored(&entries);
     let filename = format!(
         "chat-files-{}.zip",

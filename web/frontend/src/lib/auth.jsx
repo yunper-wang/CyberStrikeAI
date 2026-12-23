@@ -1,7 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, readStoredAuth, setAuthToken, UNAUTHORIZED_EVENT, writeStoredAuth
+  api, isValidExpiry, readStoredAuth, setAuthToken, UNAUTHORIZED_EVENT, writeStoredAuth
 } from './http.js';
+
+const SESSION_SYNC_KEY = 'cyberstrike-auth-sync';
 
 /**
  * 会话结构（本地存储键 cyberstrike-auth）：
@@ -12,9 +14,12 @@ function normalizeSession(payload, fallbackToken) {
   if (!payload || typeof payload !== 'object') return null;
   const token = payload.token || fallbackToken;
   if (!token) return null;
+  const expiresAt = payload.expiresAt || payload.expires_at || null;
+  // BUG-03: 过期时间缺失/非法/已过期一律视为无效会话，不写入口径矛盾状态。
+  if (!isValidExpiry(expiresAt)) return null;
   return {
     token,
-    expiresAt: payload.expiresAt || payload.expires_at || null,
+    expiresAt,
     appVersion: payload.appVersion || payload.app_version || null,
     user: payload.user || null,
     roles: Array.isArray(payload.roles) ? payload.roles : [],
@@ -35,6 +40,11 @@ export function AuthProvider({ children }) {
     setSession(next);
     setAuthToken(next?.token || null);
     writeStoredAuth(next);
+    // BUG-05: 跨标签页同步信号（不含令牌）：登出/换号通知其他标签页清会话。
+    try {
+      localStorage.setItem(SESSION_SYNC_KEY,
+        JSON.stringify({ at: Date.now(), userId: next?.user?.id || null }));
+    } catch { /* ignore */ }
   }, []);
 
   const clearSession = useCallback(() => applySession(null), [applySession]);
@@ -63,6 +73,20 @@ export function AuthProvider({ children }) {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, [clearSession]);
 
+  // BUG-05: 其他标签页登出/换号时，本页立即清会话（不等待 401）。
+  useEffect(() => {
+    const onStorage = event => {
+      if (event.key !== SESSION_SYNC_KEY || !event.newValue) return;
+      try {
+        const signal = JSON.parse(event.newValue);
+        const mine = sessionRef.current?.user?.id || null;
+        if (signal.userId !== mine) clearSession();
+      } catch { clearSession(); }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [clearSession]);
+
   const login = useCallback(async (username, password) => {
     const payload = await api.post('/auth/login', { username: String(username || '').trim(), password });
     const next = normalizeSession(payload);
@@ -72,8 +96,14 @@ export function AuthProvider({ children }) {
   }, [applySession]);
 
   const logout = useCallback(async () => {
-    try { await api.post('/auth/logout', {}); } catch { /* 失败也清本地会话 */ }
+    // BUG-04: 先清本地会话再通知后端（短超时），界面立即回到未登录态。
+    const token = sessionRef.current?.token;
     clearSession();
+    if (token) {
+      setAuthToken(token);
+      try { await api.post('/auth/logout', {}, { timeout: 5000 }); } catch { /* 后端撤销失败不阻塞本地登出 */ }
+      setAuthToken(null);
+    }
   }, [clearSession]);
 
   const refresh = useCallback(async () => {
@@ -81,9 +111,10 @@ export function AuthProvider({ children }) {
     if (!current) return null;
     const payload = await api.get('/auth/validate');
     const next = normalizeSession(payload, current.token);
-    if (next) applySession(next);
+    // BUG-06: 校验无有效会话时清除旧权限，与启动路径一致。
+    if (next) applySession(next); else clearSession();
     return next;
-  }, [applySession]);
+  }, [applySession, clearSession]);
 
   /** 改密：字段为驼峰 oldPassword/newPassword（契约特例），前端校验 ≥8 位。 */
   const changePassword = useCallback(async (oldPassword, newPassword) => {

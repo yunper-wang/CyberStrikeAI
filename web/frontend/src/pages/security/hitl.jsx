@@ -89,7 +89,7 @@ function PendingPanel({ canWrite }) {
   const total = data?.total ?? rows.length;
 
   useEffect(() => {
-    const timer = setInterval(() => reload(true), 15000);
+    const timer = setInterval(() => { if (!document.hidden) reload(true); }, 15000); // BUG-44
     return () => clearInterval(timer);
   }, [reload]);
   const clearSearch = () => { setSearch(''); setAppliedSearch(''); setPage(1); };

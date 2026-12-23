@@ -136,7 +136,7 @@ function AssetOverview({ patch }) {
           <Card title="协议分布" pad>
             {protocols.length ? protocols.slice(0, 12).map(item => (
               <BarRow key={item.name || item.label || item.value}
-                label={item.name || item.label || item.value || '未知'}
+                label={(() => { const n = item.name || item.label || item.value; return !n || /^unknown$/i.test(String(n).trim()) ? '未知协议' : n; })()}
                 count={item.count} total={total || protocolTotal} />
             )) : <Empty title="暂无协议分布数据" />}
           </Card>
@@ -338,15 +338,31 @@ function rowToAsset(row, provider, queryText, projectId) {
   };
 }
 
+function sanitizeInfoForm(saved) {
+  // BUG-33 字段级校验/归一，旧值不整表恢复
+  if (!saved || typeof saved !== 'object' || !INFO_PROVIDERS[saved.provider]) return null;
+  const cfg = INFO_PROVIDERS[saved.provider];
+  const size = Number(saved.size);
+  return {
+    provider: saved.provider,
+    query: typeof saved.query === 'string' ? saved.query.slice(0, 2000) : '',
+    size: Number.isFinite(size) ? Math.min(Math.max(Math.round(size), 1), cfg.maxSize) : 100,
+    fields: typeof saved.fields === 'string' && /^[\w.,\s-]+$/.test(saved.fields)
+      ? saved.fields : cfg.defaultFields,
+    full: cfg.supportsFull ? saved.full === true : false
+  };
+}
+
 function InfoCollect() {
   const toast = useToast();
-  const { hasPermission } = useAuth();
+  const { hasPermission, user } = useAuth();
+  const formKey = `${FORM_KEY}:${user?.id || user?.username || 'anon'}`; // BUG-33 按用户隔离
   const canWrite = hasPermission('asset:write');
   const projects = useProjects();
   const [form, setForm] = useState(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(FORM_KEY) || 'null');
-      if (saved && INFO_PROVIDERS[saved.provider]) return saved;
+      const saved = sanitizeInfoForm(JSON.parse(localStorage.getItem(formKey) || 'null'));
+      if (saved) return saved;
     } catch { /* 忽略损坏的本地表单 */ }
     return {
       provider: 'fofa', query: '', size: 100,
@@ -364,8 +380,8 @@ function InfoCollect() {
   const [parseOpen, setParseOpen] = useState(false);
 
   useEffect(() => {
-    try { localStorage.setItem(FORM_KEY, JSON.stringify(form)); } catch { /* 忽略 */ }
-  }, [form]);
+    try { localStorage.setItem(formKey, JSON.stringify(form)); } catch { /* 忽略 */ }
+  }, [form, formKey]);
 
   const config = INFO_PROVIDERS[form.provider] || INFO_PROVIDERS.fofa;
   const update = patch => setForm(prev => ({ ...prev, ...patch }));

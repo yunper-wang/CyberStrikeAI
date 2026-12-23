@@ -74,7 +74,7 @@ export default function WorkflowForm({ workflow, draft, onClose, onSaved }) {
   const setGraphObject = graph => update({ graph: JSON.stringify(graph, null, 2) });
 
   const validate = async () => {
-    if (!form.graph.trim()) { setCheck({ tone: 'warning', text: 'graph 为空，无可校验内容' }); return; }
+    if (!form.graph.trim()) { setCheck({ tone: 'warning', text: '流程图为空，无可校验内容' }); return; }
     let parsed;
     try {
       parsed = JSON.parse(form.graph);
@@ -92,7 +92,7 @@ export default function WorkflowForm({ workflow, draft, onClose, onSaved }) {
           text: `校验发现 ${formatNumber(issues.length)} 个问题：${issues.map(i => i.message || i).join('；')}`
         });
       } else {
-        setCheck({ tone: 'success', text: 'graph 校验通过' });
+        setCheck({ tone: 'success', text: '流程图校验通过' });
       }
     } catch (err) {
       setCheck({ tone: 'error', text: `校验失败：${errorMessage(err)}` });
@@ -100,7 +100,7 @@ export default function WorkflowForm({ workflow, draft, onClose, onSaved }) {
   };
 
   const dryRun = async () => {
-    if (!form.graph.trim()) { setCheck({ tone: 'warning', text: 'graph 为空，无法试运行' }); return; }
+    if (!form.graph.trim()) { setCheck({ tone: 'warning', text: '流程图为空，无法试运行' }); return; }
     let parsed;
     try {
       parsed = JSON.parse(form.graph);
@@ -134,7 +134,7 @@ export default function WorkflowForm({ workflow, draft, onClose, onSaved }) {
     if (!name) nextErrors.name = '请填写工作流名称';
     if (form.graph.trim()) {
       try { JSON.parse(form.graph); } catch {
-        nextErrors.graph = 'graph 必须是合法 JSON';
+        nextErrors.graph = '流程图必须是合法 JSON';
       }
     }
     setErrors(nextErrors);
@@ -207,7 +207,7 @@ export default function WorkflowForm({ workflow, draft, onClose, onSaved }) {
         <Button size="sm" onClick={() => {
           try {
             update({ graph: JSON.stringify(JSON.parse(form.graph), null, 2) });
-          } catch { toast.error('graph 不是合法 JSON，无法格式化'); }
+          } catch { toast.error('流程图不是合法 JSON，无法格式化'); }
         }}>格式化</Button>
         <Button size="sm" onClick={() => setGraphObject(graphTemplate())}>恢复模板</Button>
         <Button size="sm" disabled={!canValidate}
@@ -225,7 +225,7 @@ export default function WorkflowForm({ workflow, draft, onClose, onSaved }) {
 
       <GraphStructuredEditor graphText={form.graph} onChange={setGraphObject} />
 
-      <Field label="graph JSON" error={errors.graph} htmlFor="wf-graph"
+      <Field label="流程图 JSON（graph）" error={errors.graph} htmlFor="wf-graph"
         hint="与上方结构化编辑双向同步">
         <Textarea id="wf-graph" code rows={14} value={form.graph}
           invalid={Boolean(errors.graph)}
@@ -440,9 +440,9 @@ const AI_EXAMPLES = [
   '持续监控一个域名的子域名、证书和暴露页面，发现新增资产后生成报告',
   '对登录接口做弱口令与验证码绕过检查，命中后走人工审批再输出结论'
 ];
+// BUG-41: 步骤只对应真实阶段（拉工具清单→后端生成→本地校验结果），不演假进度。
 const AI_STEPS = [
-  ['understand', '理解需求'], ['match', '匹配工具'],
-  ['draft', '生成草稿'], ['audit', '校验审计']
+  ['match', '匹配工具'], ['draft', '生成草稿'], ['audit', '校验审计']
 ];
 
 export function AiDraftDrawer({ onClose, onApply }) {
@@ -457,8 +457,14 @@ export function AiDraftDrawer({ onClose, onApply }) {
   const [activeStep, setActiveStep] = useState('');
   const [result, setResult] = useState(null);
 
+  const [toolsWarning, setToolsWarning] = useState('');
   const fetchAvailableTools = async () => {
-    if (!hasPermission('config:read') && !hasPermission('mcp:read')) return [];
+    if (!hasPermission('config:read') && !hasPermission('mcp:read')) {
+      // BUG-41: 无权限拉不到工具清单时明示，草稿可能缺工具引用。
+      setToolsWarning('当前账号无工具清单读取权限，草稿将不带可用工具列表生成，工具引用可能不完整。');
+      return [];
+    }
+    setToolsWarning('');
     const tools = [];
     let page = 1;
     for (;;) {
@@ -484,10 +490,9 @@ export function AiDraftDrawer({ onClose, onApply }) {
     setPromptError('');
     setGenerating(true);
     setResult(null);
-    setActiveStep('understand');
+    setActiveStep('match');
     try {
-      setActiveStep('match');
-      const availableTools = await fetchAvailableTools().catch(() => []);
+      const availableTools = await fetchAvailableTools(); // BUG-11: 工具清单失败直接报错，不以空集生成
       setActiveStep('draft');
       const response = await api.post('/workflows/generate-draft', {
         prompt: text,
@@ -553,6 +558,7 @@ export function AiDraftDrawer({ onClose, onApply }) {
         <Checkbox checked={allowFallback} disabled={generating}
           onChange={setAllowFallback} label="AI 失败时允许确定性兜底" />
       </div>
+      {toolsWarning ? <Alert tone="warning">{toolsWarning}</Alert> : null}
       {activeStep ? (
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
           {AI_STEPS.map(([key, label], index) => {

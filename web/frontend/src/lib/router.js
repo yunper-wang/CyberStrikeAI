@@ -14,31 +14,31 @@ export const NAV_GROUPS = [
 
 /**
  * 21 页注册表：id 即路由段。anyPermission 为页面级守卫（与旧契约一致，
- * 仅 security/assets/plugin-hub 有守卫，无权限显示 403 且导航过滤）。
+ * 21 页均有守卫，无权限显示 403 且导航过滤（BUG-09））。
  * icon 为 components/icons.jsx 中的图标名。
  */
 export const PAGES = [
-  { id: 'dashboard', label: '仪表盘', icon: 'home' },
-  { id: 'chat', label: '对话', icon: 'chat' },
-  { id: 'deep-assessments', label: '深度测评', icon: 'target' },
+  { id: 'dashboard', label: '仪表盘', icon: 'home', anyPermission: ['dashboard:read'], anyPermission: ['dashboard:read'] },
+  { id: 'chat', label: '对话', icon: 'chat', anyPermission: ['chat:read'], anyPermission: ['chat:read'] },
+  { id: 'deep-assessments', label: '深度测评', icon: 'target', anyPermission: ['assessments:read'], anyPermission: ['assessments:read'] },
   { id: 'security', label: '安全防护', icon: 'shield', anyPermission: ['hitl:read', 'config:read'] },
-  { id: 'projects', label: '项目管理', icon: 'briefcase' },
+  { id: 'projects', label: '项目管理', icon: 'briefcase', anyPermission: ['project:read'], anyPermission: ['project:read'] },
   { id: 'assets', label: '资产管理', icon: 'flag', anyPermission: ['asset:read', 'fofa:execute', 'mcp:read'] },
-  { id: 'vulnerabilities', label: '漏洞管理', icon: 'bug' },
-  { id: 'tasks', label: '任务管理', icon: 'checklist' },
-  { id: 'workflows', label: '工作流', icon: 'branch' },
-  { id: 'webshell', label: 'WebShell 管理', icon: 'terminal' },
-  { id: 'c2', label: 'C2', icon: 'bolt' },
-  { id: 'chat-files', label: '文件管理', icon: 'folder' },
+  { id: 'vulnerabilities', label: '漏洞管理', icon: 'bug', anyPermission: ['vulnerability:read'], anyPermission: ['vulnerability:read'] },
+  { id: 'tasks', label: '任务管理', icon: 'checklist', anyPermission: ['tasks:read'], anyPermission: ['tasks:read'] },
+  { id: 'workflows', label: '工作流', icon: 'branch', anyPermission: ['workflow:read'], anyPermission: ['workflow:read'] },
+  { id: 'webshell', label: 'WebShell 管理', icon: 'terminal', anyPermission: ['webshell:read'], anyPermission: ['webshell:read'] },
+  { id: 'c2', label: 'C2', icon: 'bolt', anyPermission: ['c2:read'], anyPermission: ['c2:read'] },
+  { id: 'chat-files', label: '文件管理', icon: 'folder', anyPermission: ['files:read'], anyPermission: ['files:read'] },
   { id: 'plugin-hub', label: '能力平台', icon: 'grid', anyPermission: ['plugins:read'] },
-  { id: 'mcp', label: 'MCP', icon: 'server' },
-  { id: 'knowledge', label: '知识', icon: 'book' },
-  { id: 'skills', label: '技能', icon: 'puzzle' },
-  { id: 'agents', label: '智能体', icon: 'users' },
-  { id: 'roles-management', label: '角色管理', icon: 'user' },
-  { id: 'platform-rbac', label: '平台权限', icon: 'lock' },
-  { id: 'settings', label: '系统设置', icon: 'settings' },
-  { id: 'api-docs', label: 'API 文档', icon: 'doc' }
+  { id: 'mcp', label: 'MCP', icon: 'server', anyPermission: ['mcp:read'], anyPermission: ['mcp:read'] },
+  { id: 'knowledge', label: '知识', icon: 'book', anyPermission: ['knowledge:read'], anyPermission: ['knowledge:read'] },
+  { id: 'skills', label: '技能', icon: 'puzzle', anyPermission: ['skills:read'], anyPermission: ['skills:read'] },
+  { id: 'agents', label: '智能体', icon: 'users', anyPermission: ['agents:read'], anyPermission: ['agents:read'] },
+  { id: 'roles-management', label: '角色管理', icon: 'user', anyPermission: ['roles:read'], anyPermission: ['roles:read'] },
+  { id: 'platform-rbac', label: '平台权限', icon: 'lock', anyPermission: ['rbac:read'], anyPermission: ['rbac:read'] },
+  { id: 'settings', label: '系统设置', icon: 'settings', anyPermission: ['config:read'], anyPermission: ['config:read'] },
+  { id: 'api-docs', label: 'API 文档', icon: 'doc', anyPermission: ['openapi:read'] }
 ];
 
 const PAGE_MAP = new Map(PAGES.map(p => [p.id, p]));

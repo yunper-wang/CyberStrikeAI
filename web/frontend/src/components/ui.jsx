@@ -6,6 +6,7 @@ import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { Icon } from './icons.jsx';
 import { severityMeta, statusMeta } from '../lib/format.js';
+import { errorMessage } from '../lib/http.js';
 
 /**
  * 通用组件库 v2。所有 v1 导出名与 props 保持兼容，新增 props 全部可选：
@@ -100,21 +101,25 @@ function ensureUiStyle() {
 
 /** 复制到剪贴板；失败返回 false（调用方必须给用户可见反馈，见 copyToClipboard）。 */
 export async function copyText(text) {
+  // R9: http://127.0.0.1 等非安全上下文/后台失焦时 clipboard API 常拒绝；
+  // 先试 Clipboard API，失败走可见但移出视口的 textarea + execCommand。
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* 落 fallback */ }
+  }
+  const prevFocus = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:-9999px;width:2em;height:2em;';
+  document.body.appendChild(ta);
   try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      ta.remove();
-      return ok;
-    } catch { return false; }
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    return document.execCommand('copy');
+  } catch { return false; } finally {
+    ta.remove();
+    prevFocus?.focus?.({ preventScroll: true });
   }
 }
 
@@ -181,7 +186,15 @@ export function Menu({ label, icon, items = [], align = 'right', trigger, size, 
   const btnRef = useRef(null);
   const itemRefs = useRef([]);
   const pendingFocus = useRef(null); // 方向键打开后待聚焦的项下标
-  const enabled = items.map((it, i) => (it.separator || it.disabled ? -1 : i)).filter(i => i >= 0);
+  // BUG-37: 无 onClick 的菜单项视为未接线——禁用并告警，不再静默关闭冒充已执行。
+  const enabled = items.map((it, i) => (it.separator || it.disabled || typeof it.onClick !== 'function' ? -1 : i)).filter(i => i >= 0);
+  useEffect(() => {
+    items.forEach(it => {
+      if (!it.separator && !it.disabled && typeof it.onClick !== 'function') {
+        console.warn(`[Menu] 菜单项「${it.label}」未绑定 onClick，已禁用`);
+      }
+    });
+  }, [items]);
 
   const close = useCallback((refocus = true) => {
     setOpen(false);
@@ -282,7 +295,8 @@ export function Menu({ label, icon, items = [], align = 'right', trigger, size, 
                 role={item.checked !== undefined ? 'menuitemcheckbox' : 'menuitem'}
                 aria-checked={item.checked !== undefined ? Boolean(item.checked) : undefined}
                 ref={node => { itemRefs.current[i] = node; }}
-                disabled={item.disabled} title={item.label}
+                disabled={item.disabled || typeof item.onClick !== 'function'}
+                title={typeof item.onClick !== 'function' && !item.disabled ? `${item.label}（未接线）` : item.label}
                 className={`ui-menu-item${item.danger ? ' danger' : ''}${active === i ? ' ui-active' : ''}`}
                 onMouseEnter={() => setActive(i)}
                 onClick={() => { close(false); item.onClick?.(); }}>
@@ -488,7 +502,20 @@ export function Textarea({ invalid, code, className = '', ...rest }) {
 }
 
 /** options: [{value,label,disabled}] / [{label,options:[...]}] 分组 / 字符串数组。 */
-export function Select({ options = [], placeholder, invalid, className = '', children, ...rest }) {
+export function Select({ options = [], placeholder, invalid, className = '', children, value, defaultValue, ...rest }) {
+  // BUG-32 state 值不在选项内时显式展示该旧值，避免显示与提交不一致
+  const flatValues = [];
+  const collect = list => {
+    for (const o of list || []) {
+      const opt = typeof o === 'object' ? o : { value: o };
+      if (Array.isArray(opt.options)) collect(opt.options);
+      else flatValues.push(String(opt.value));
+    }
+  };
+  collect(options);
+  const current = value ?? defaultValue;
+  const staleValue = current !== undefined && current !== null && current !== ''
+    && !flatValues.includes(String(current)) && !children ? String(current) : null;
   const renderOption = o => {
     const opt = typeof o === 'object' ? o : { value: o, label: o };
     if (Array.isArray(opt.options)) {
@@ -505,8 +532,11 @@ export function Select({ options = [], placeholder, invalid, className = '', chi
     );
   };
   return (
-    <select className={`select${invalid ? ' invalid' : ''} ${className}`}
-      aria-invalid={invalid || undefined} {...rest}>
+    <select className={`select${invalid || staleValue ? ' invalid' : ''} ${className}`}
+      aria-invalid={invalid || staleValue ? true : undefined}
+      title={staleValue ? `当前值「${staleValue}」不在可选范围内，请重新选择` : rest.title}
+      value={value} defaultValue={defaultValue} {...rest}>
+      {staleValue ? <option value={staleValue}>{staleValue}（已失效，请重选）</option> : null}
       {placeholder !== undefined ? <option value="">{placeholder}</option> : null}
       {options.map(renderOption)}
       {children}
@@ -603,7 +633,7 @@ export function ErrorState({ error, onRetry, title = '加载失败' }) {
         <Icon name="alert" size={22} strokeWidth={1.6} />
       </span>
       <h3>{title}</h3>
-      <p>{typeof error === 'string' ? error : error?.message || '未知错误'}</p>
+      <p>{errorMessage(error, '未知错误')}</p>
       {onRetry ? <Button icon="refresh" onClick={onRetry}>重试</Button> : null}
     </div>
   );
@@ -686,19 +716,24 @@ function useFocusTrap(open, containerRef, onClose, initialFocus) {
   }, [open, containerRef, trapId]);
 }
 
-export function Drawer({ open, title, onClose, footer, wide, initialFocus, children }) {
+export function Drawer({ open, title, onClose, footer, wide, initialFocus, dirty, children }) {
   ensureUiStyle();
   const ref = useRef(null);
   const titleId = useId();
-  useFocusTrap(open, ref, onClose, initialFocus);
+  // BUG-27 脏表单关闭需确认（遮罩/Esc/× 同口径）
+  const guardedClose = () => {
+    if (dirty && !window.confirm('有未保存的修改，确定关闭并放弃吗？')) return;
+    onClose?.();
+  };
+  useFocusTrap(open, ref, guardedClose, initialFocus);
   if (!open) return null;
   return (
-    <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose?.(); }}>
+    <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) guardedClose(); }}>
       <aside ref={ref} className={`drawer${wide ? ' wide' : ''}`}
         role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <header className="sheet-head">
-          <h3 className="ellipsis" id={titleId}>{title}</h3>
-          <IconBtn icon="x" label="关闭" plain onClick={onClose} />
+          <h3 className="ellipsis" id={titleId} title={typeof title === 'string' ? title : undefined}>{title}</h3>
+          <IconBtn icon="x" label="关闭" plain onClick={guardedClose} />
         </header>
         <div className="sheet-body">{children}</div>
         {footer ? <footer className="sheet-foot">{footer}</footer> : null}
@@ -707,20 +742,22 @@ export function Drawer({ open, title, onClose, footer, wide, initialFocus, child
   );
 }
 
-export function Modal({ open, title, onClose, footer, wide, initialFocus, children }) {
+export function Modal({ open, title, onClose, footer, wide, initialFocus, closeDisabled, children }) {
   ensureUiStyle();
   const ref = useRef(null);
   const titleId = useId();
-  useFocusTrap(open, ref, onClose, initialFocus);
+  // BUG-14: loading 中 Esc/遮罩/× 均不可关闭。
+  const guardedClose = closeDisabled ? undefined : onClose;
+  useFocusTrap(open, ref, guardedClose, initialFocus);
   if (!open) return null;
   return (
     <div className="overlay modal-wrap"
-      onMouseDown={e => { if (e.target === e.currentTarget) onClose?.(); }}>
+      onMouseDown={e => { if (e.target === e.currentTarget) guardedClose?.(); }}>
       <div ref={ref} className={`modal${wide ? ' wide' : ''}`}
         role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <header className="sheet-head">
-          <h3 className="ellipsis" id={titleId}>{title}</h3>
-          <IconBtn icon="x" label="关闭" plain onClick={onClose} />
+          <h3 className="ellipsis" id={titleId} title={typeof title === 'string' ? title : undefined}>{title}</h3>
+          <IconBtn icon="x" label="关闭" plain disabled={closeDisabled} onClick={guardedClose} />
         </header>
         <div className="sheet-body">{children}</div>
         {footer ? <footer className="sheet-foot">{footer}</footer> : null}
@@ -737,7 +774,7 @@ export function Confirm({
   const [typed, setTyped] = useState('');
   useEffect(() => { if (open) setTyped(''); }, [open ]);
   return (
-    <Modal open={open} title={title} onClose={onCancel}
+    <Modal open={open} title={title} onClose={onCancel} closeDisabled={loading}
       footer={(
         <>
           <Button onClick={onCancel} disabled={loading}
@@ -753,7 +790,7 @@ export function Confirm({
           <Field label={`输入「${requireText}」以确认`}>
             <Input value={typed} onChange={e => setTyped(e.target.value)} autoFocus
               onKeyDown={e => {
-                if (e.key === 'Enter' && typed === requireText) onConfirm?.();
+                if (e.key === 'Enter' && typed === requireText && !loading) onConfirm?.(); // BUG-14 防重复提交
               }} />
           </Field>
         </div>
@@ -783,6 +820,8 @@ export function ToastProvider({ children }) {
   }, []);
   const armTimer = useCallback((id, duration) => {
     if (!duration) return;
+    const old = timers.current.get(id); // BUG-36 重 arm 前清旧计时器
+    if (old) clearTimeout(old);
     const timer = setTimeout(() => dismiss(id), duration);
     timers.current.set(id, timer);
   }, [dismiss]);
@@ -790,10 +829,20 @@ export function ToastProvider({ children }) {
     const id = ++seq.current;
     const duration = options.duration
       ?? (options.onAction || tone === 'error' ? 8000 : tone === 'warning' ? 6000 : 4200);
-    setToasts(list => [...list.slice(-4), {
-      id, message, tone, duration,
-      actionLabel: options.actionLabel, onAction: options.onAction
-    }]);
+    setToasts(list => {
+      // BUG-36 上限 5：优先挤掉普通 info/success，保留 error/undo
+      const next = [...list, {
+        id, message, tone, duration,
+        actionLabel: options.actionLabel, onAction: options.onAction
+      }];
+      while (next.length > 5) {
+        const idx = next.findIndex(t => t.tone !== 'error' && !t.onAction);
+        const [removed] = next.splice(idx >= 0 ? idx : 0, 1);
+        const timer = timers.current.get(removed.id);
+        if (timer) { clearTimeout(timer); timers.current.delete(removed.id); }
+      }
+      return next;
+    });
     armTimer(id, duration);
     return id;
   }, [armTimer]);
@@ -833,7 +882,7 @@ export function ToastProvider({ children }) {
                   : t.tone === 'error' ? 'var(--danger)'
                     : t.tone === 'warning' ? 'var(--warning)' : 'var(--info)'
               }} />
-            <span style={{ flex: 1 }}>{t.message}</span>
+            <span className="toast-message">{t.message}</span>
             {t.onAction ? (
               <button type="button" className="toast-action"
                 onClick={() => { dismiss(t.id); t.onAction(); }}>
@@ -989,11 +1038,25 @@ export function MarkdownView({ source, className = '' }) {
   const toast = useContext(ToastContext);
   const toastRef = useRef(toast);
   toastRef.current = toast;
-  const html = useMemo(() => {
-    if (!source) return '';
-    const raw = marked.parse(String(source));
-    return DOMPurify.sanitize(raw, { ADD_ATTR: ['target', 'rel'] });
+  // BUG-39: 长文流式更新节流渲染（>8000 字时最多每 250ms 全量解析一次，
+  // 停止更新后 300ms 内刷到最新），避免每帧 marked+DOMPurify 的 O(n^2) 卡顿。
+  const [displaySource, setDisplaySource] = useState(source);
+  const lastRenderRef = useRef(0);
+  useEffect(() => {
+    const text = source ? String(source) : '';
+    if (text.length <= 8000) { setDisplaySource(source); return undefined; }
+    const wait = Math.max(0, 250 - (Date.now() - lastRenderRef.current));
+    const timer = setTimeout(() => {
+      lastRenderRef.current = Date.now();
+      setDisplaySource(source);
+    }, wait === 0 ? 0 : Math.min(wait, 300));
+    return () => clearTimeout(timer);
   }, [source]);
+  const html = useMemo(() => {
+    if (!displaySource) return '';
+    const raw = marked.parse(String(displaySource));
+    return DOMPurify.sanitize(raw, { ADD_ATTR: ['target', 'rel'] });
+  }, [displaySource]);
 
   useEffect(() => {
     const root = ref.current;
@@ -1013,7 +1076,13 @@ export function MarkdownView({ source, className = '' }) {
       btn.textContent = '复制';
       btn.setAttribute('aria-label', '复制代码');
       btn.addEventListener('click', async () => {
-        const code = pre.querySelector('code')?.innerText ?? pre.innerText;
+        // BUG-39: 无 code 子元素时克隆并剔除复制按钮，避免把「复制」文案一并复制。
+        let code = pre.querySelector('code')?.innerText;
+        if (code === undefined) {
+          const clone = pre.cloneNode(true);
+          clone.querySelectorAll('.md-copy-btn').forEach(node => node.remove());
+          code = clone.innerText;
+        }
         const ok = await copyToClipboard(code.replace(/\n$/, ''), toastRef.current, '代码已复制');
         btn.textContent = ok ? '已复制' : '复制失败';
         setTimeout(() => { btn.textContent = '复制'; }, 1600);

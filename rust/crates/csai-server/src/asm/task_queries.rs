@@ -241,19 +241,6 @@ pub async fn list_tasks(
     } else {
         query.page_size.clamp(1, 200)
     };
-    if !query.project_id.trim().is_empty()
-        && authenticated.0.scope != "all"
-        && !state
-            .db
-            .user_can_access_project(
-                &authenticated.0.user.id,
-                &authenticated.0.scope,
-                query.project_id.trim(),
-            )
-            .await?
-    {
-        return Err(ApiError::Forbidden("无权访问该资源".into()));
-    }
     if !query.resource_id.trim().is_empty() {
         let resource = sqlx::query(&format!("{RESOURCE_SELECT} WHERE id = ?"))
             .bind(query.resource_id.trim())
@@ -282,47 +269,8 @@ pub async fn list_tasks(
         )
         .await?;
     }
-    let pattern = format!("%{}%", query.query);
-    const FILTER: &str = r#"
-        WHERE (? = '' OR status = ?)
-          AND (? = '' OR resource_id = ?)
-          AND (? = '' OR provider = ?)
-          AND (? = '' OR project_id = ?)
-          AND (? = '' OR name LIKE ? OR target LIKE ?)
-          AND (
-              ? = 'all'
-              OR COALESCE(owner_user_id, '') = ?
-              OR (
-                  COALESCE(project_id, '') != ''
-                  AND (
-                      EXISTS (SELECT 1 FROM projects p
-                              WHERE p.id = asm_tasks.project_id
-                                AND COALESCE(p.owner_user_id, '') = ?)
-                      OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa
-                                 WHERE pa.user_id = ? AND pa.resource_type = 'project'
-                                   AND pa.resource_id = asm_tasks.project_id)
-                  )
-              )
-              OR (
-                  COALESCE(conversation_id, '') != ''
-                  AND EXISTS (
-                      SELECT 1 FROM conversations c
-                      LEFT JOIN projects cp ON cp.id = c.project_id
-                      WHERE c.id = asm_tasks.conversation_id
-                        AND (
-                            COALESCE(c.owner_user_id, '') = ?
-                            OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca
-                                       WHERE ca.user_id = ? AND ca.resource_type = 'conversation'
-                                         AND ca.resource_id = c.id)
-                            OR COALESCE(cp.owner_user_id, '') = ?
-                            OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpa
-                                       WHERE cpa.user_id = ? AND cpa.resource_type = 'project'
-                                         AND cpa.resource_id = cp.id)
-                        )
-                  )
-              )
-          )
-    "#;
+    let pattern = format!("%{}%", crate::db::escape_like(&query.query)); // BE-046
+    const FILTER: &str = "WHERE (? = '' OR status = ?) AND (? = '' OR resource_id = ?) AND (? = '' OR provider = ?) AND (? = '' OR project_id = ?) AND (? = '' OR name LIKE ? ESCAPE '\\' OR target LIKE ? ESCAPE '\\') AND (owner_user_id = ? OR ? = 'all')";
     let total = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM asm_tasks {FILTER}"))
         .bind(&query.status)
         .bind(&query.status)
@@ -335,19 +283,13 @@ pub async fn list_tasks(
         .bind(&query.query)
         .bind(&pattern)
         .bind(&pattern)
+        .bind(&authenticated.0.user.id)
         .bind(&authenticated.0.scope)
-        .bind(&authenticated.0.user.id)
-        .bind(&authenticated.0.user.id)
-        .bind(&authenticated.0.user.id)
-        .bind(&authenticated.0.user.id)
-        .bind(&authenticated.0.user.id)
-        .bind(&authenticated.0.user.id)
-        .bind(&authenticated.0.user.id)
         .fetch_one(state.db.pool())
         .await
         .map_err(DatabaseError::from)?;
     let rows = sqlx::query(&format!(
-        "{TASK_SELECT} {FILTER} ORDER BY asm_tasks.created_at DESC LIMIT ? OFFSET ?"
+        "{TASK_SELECT} {FILTER} ORDER BY created_at DESC LIMIT ? OFFSET ?"
     ))
     .bind(&query.status)
     .bind(&query.status)
@@ -360,14 +302,8 @@ pub async fn list_tasks(
     .bind(&query.query)
     .bind(&pattern)
     .bind(&pattern)
+    .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.scope)
-    .bind(&authenticated.0.user.id)
-    .bind(&authenticated.0.user.id)
-    .bind(&authenticated.0.user.id)
-    .bind(&authenticated.0.user.id)
-    .bind(&authenticated.0.user.id)
-    .bind(&authenticated.0.user.id)
-    .bind(&authenticated.0.user.id)
     .bind(page_size)
     .bind((page - 1) * page_size)
     .fetch_all(state.db.pool())
@@ -408,56 +344,12 @@ pub(super) async fn task_row(
         .await
         .map_err(DatabaseError::from)?
         .ok_or_else(|| ApiError::NotFound("ASM task not found".into()))?;
-    let allowed = task_access_allowed(
-        state,
-        authenticated,
-        &row.get::<String, _>("owner_user_id"),
-        &row.try_get::<String, _>("conversation_id").unwrap_or_default(),
-        &row.try_get::<String, _>("project_id").unwrap_or_default(),
-    )
-    .await?;
-    if !allowed {
+    if authenticated.0.scope != "all"
+        && row.get::<String, _>("owner_user_id") != authenticated.0.user.id
+    {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
     }
     Ok(row)
-}
-
-async fn task_access_allowed(
-    state: &AppState,
-    authenticated: &Authenticated,
-    owner_user_id: &str,
-    conversation_id: &str,
-    project_id: &str,
-) -> Result<bool, ApiError> {
-    if authenticated.0.scope == "all" || owner_user_id == authenticated.0.user.id {
-        return Ok(true);
-    }
-    if !conversation_id.trim().is_empty()
-        && state
-            .db
-            .user_can_access(
-                &authenticated.0.user.id,
-                &authenticated.0.scope,
-                "conversation",
-                conversation_id,
-            )
-            .await?
-    {
-        return Ok(true);
-    }
-    if !project_id.trim().is_empty()
-        && state
-            .db
-            .user_can_access_project(
-                &authenticated.0.user.id,
-                &authenticated.0.scope,
-                project_id,
-            )
-            .await?
-    {
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 pub async fn sync_task(

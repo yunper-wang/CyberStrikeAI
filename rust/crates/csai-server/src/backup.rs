@@ -45,6 +45,8 @@ const MAX_ARGON_THREADS: u8 = 16;
 const MIN_CHUNK_BYTES: u32 = 4 * 1024;
 const MAX_CHUNK_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+/// BE-020: inspect 暂存区总配额，超限删最旧，防反复上传填盘。
+const MAX_STAGING_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_FILE_ENTRIES: usize = 1_000_000;
 pub const MIN_PASSPHRASE_LENGTH: usize = 8;
@@ -179,6 +181,7 @@ pub(crate) async fn inspect_backup(
     require(&authenticated.0, "config:write")?;
     let staging_root = staging_root(&state)?;
     cleanup_staging(&staging_root);
+    enforce_staging_quota(&staging_root, MAX_STAGING_BYTES);
     let mut passphrase = String::new();
     let mut uploaded: Option<NamedTempFile> = None;
     while let Some(mut field) = multipart
@@ -230,6 +233,13 @@ pub(crate) async fn inspect_backup(
             return Err(error);
         }
     };
+    enforce_staging_quota(&staging_root, MAX_STAGING_BYTES);
+    // BE-020: 响应中只回指纹前缀，不外露完整 SHA256 供离线猜测。
+    let mut manifest = manifest;
+    if manifest.secret_key_fingerprint.len() > 8 {
+        manifest.secret_key_fingerprint =
+            format!("{}…", &manifest.secret_key_fingerprint[..8]);
+    }
     Ok(Json(json!({
         "manifest": manifest,
         "staged_path": staged_path.display().to_string(),
@@ -1370,6 +1380,37 @@ fn staging_root(state: &AppState) -> Result<PathBuf, ApiError> {
             .map_err(|error| ApiError::Internal(error.to_string()))?;
     }
     Ok(root)
+}
+
+fn enforce_staging_quota(root: &Path, quota: u64) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some((
+                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                metadata.len(),
+                entry.path(),
+            ))
+        })
+        .collect();
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let mut total: u64 = files.iter().map(|(_, size, _)| *size).sum();
+    let keep_newest = files.last().map(|(_, _, path)| path.clone());
+    for (_, size, path) in files {
+        if total <= quota || Some(&path) == keep_newest.as_ref() {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
 }
 
 fn cleanup_staging(root: &Path) {

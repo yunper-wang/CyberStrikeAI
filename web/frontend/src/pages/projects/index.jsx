@@ -4,24 +4,34 @@ import { useAuth } from '../../lib/auth.jsx';
 import { navigate, useQuery } from '../../lib/router.js';
 import { formatNumber, formatRelative, formatTime } from '../../lib/format.js';
 import {
-  Button, Card, Confirm, Drawer, ErrorState, Field, Input, PageHeader,
+  Alert, Button, Card, Confirm, Drawer, ErrorState, Field, Input, PageHeader,
   SearchInput, Select, SkeletonRows, Stat, Table, Tabs, Tag, Textarea,
   Toolbar, useToast
 } from '../../components/ui.jsx';
 import { listOf, useResource } from './shared.jsx';
 import { ConversationsPanel, FactsPanel, SettingsPanel } from './panels.jsx';
 import FactGraph from './graph.jsx';
+import BusinessLogicPanel from './business-logic.jsx';
+import EvidenceGraphPanel from './evidence-graph.jsx';
+import EngagementLabPanel from './engagement-lab.jsx';
+import WorkOrdersPanel from './work-orders.jsx';
+import AttackTreePanel from './attack-tree.jsx';
 
 /**
  * 项目管理：列表（新建/编辑/归档/删除 + 摘要指标）与详情
- * （概览指标 + 事实黑板/攻击路径/关联对话/设置页签，含范围与凭据）。
- * 深链接：?id=<项目>&tab=facts|graph|conversations|settings
+ * （概览指标 + 事实黑板/攻击路径/业务逻辑/证据图/评审与对照/关联对话/设置页签，含范围与凭据）。
+ * 深链接：?id=<项目>&tab=facts|graph|business-logic|evidence-graph|engagement-lab|work-orders|attack-tree|conversations|settings
  */
 
 const enc = encodeURIComponent;
 const DETAIL_TABS = [
   { key: 'facts', label: '事实黑板' },
   { key: 'graph', label: '攻击路径' },
+  { key: 'business-logic', label: '业务逻辑' },
+  { key: 'evidence-graph', label: '证据图' },
+  { key: 'engagement-lab', label: '评审与对照' },
+  { key: 'work-orders', label: '挖洞工单' },
+  { key: 'attack-tree', label: '攻击任务树' },
   { key: 'conversations', label: '关联对话' },
   { key: 'settings', label: '设置' }
 ];
@@ -153,9 +163,10 @@ function ProjectList({ patch }) {
 
   const list = useResource(() => api.get('/projects', { limit: 500 }), []);
   const summary = useResource(
-    () => api.get('/projects/dashboard-summary', { fact_limit: 6 }).catch(() => null), []);
+    () => api.get('/projects/dashboard-summary', { fact_limit: 6 }), []);
   const projects = listOf(list.data, 'projects');
-  const deletion = useProjectDeletion(() => list.reload(true));
+  // 删除后摘要（最近事实/统计）必须同步刷新，否则已删项目事实残留显示
+  const deletion = useProjectDeletion(() => { list.reload(true); summary.reload(true); });
 
   const filtered = useMemo(() => {
     const q = keyword.trim().toLowerCase();
@@ -184,6 +195,7 @@ function ProjectList({ patch }) {
         await api.put(`/projects/${enc(record.id)}`, { status: archived ? 'active' : 'archived' });
         toast.success(archived ? '项目已恢复' : '项目已归档');
         list.reload(true);
+        summary.reload(true);
       }
     });
   };
@@ -196,6 +208,10 @@ function ProjectList({ patch }) {
           <Button variant="primary" icon="plus" onClick={() => setFormTarget(null)}>新建项目</Button>
         ) : null} />
 
+      {summary.error ? (
+        <Alert tone="error">项目摘要加载失败：{errorMessage(summary.error)}（下方统计可能不完整）
+          <Button size="sm" onClick={() => summary.reload()}>重试</Button></Alert>
+      ) : null}
       <div className="grid grid-stats" style={{ marginBottom: 16 }}>
         <Stat label="进行中项目" icon="briefcase" value={formatNumber(activeCount)} />
         <Stat label="已归档项目" icon="inbox" value={formatNumber(archivedCount)} />
@@ -224,7 +240,8 @@ function ProjectList({ patch }) {
             ) : null}
             <Toolbar.Spacer />
             <span className="muted small">共 {formatNumber(filtered.length)} 个项目</span>
-            <Button icon="refresh" loading={list.loading} onClick={() => list.reload()}>刷新</Button>
+            <Button icon="refresh" loading={list.loading || summary.loading}
+              onClick={() => { list.reload(); summary.reload(); }}>刷新</Button>
           </Toolbar>
         </div>
         {list.error && !list.loading ? (
@@ -357,7 +374,7 @@ function ProjectDetail({ projectId, query, patch }) {
   const project = useResource(
     () => api.get(`/projects/${enc(projectId)}`), [projectId]);
   const stats = useResource(
-    () => api.get(`/projects/${enc(projectId)}/stats`).catch(() => null), [projectId]);
+    () => api.get(`/projects/${enc(projectId)}/stats`), [projectId]);
   const current = project.data?.project || project.data;
   const deletion = useProjectDeletion(() => patch({ id: null, tab: null }));
   const refreshAll = () => { project.reload(true); stats.reload(true); };
@@ -400,6 +417,10 @@ function ProjectDetail({ projectId, query, patch }) {
         </div>
       </PageHeader>
 
+      {stats.error ? (
+        <Alert tone="error">项目统计加载失败：{errorMessage(stats.error)}（下方数字可能不完整）
+          <Button size="sm" onClick={() => stats.reload()}>重试</Button></Alert>
+      ) : null}
       <div className="grid grid-stats" style={{ marginBottom: 16 }}>
         <Stat label="事实" icon="database"
           value={stats.data?.fact_count !== undefined ? formatNumber(stats.data.fact_count) : '—'} />
@@ -420,6 +441,16 @@ function ProjectDetail({ projectId, query, patch }) {
             onChanged={refreshAll} />
         ) : tab === 'graph' ? (
           <FactGraph projectId={projectId} />
+        ) : tab === 'business-logic' ? (
+          <BusinessLogicPanel projectId={projectId} canWrite={canWrite} />
+        ) : tab === 'evidence-graph' ? (
+          <EvidenceGraphPanel projectId={projectId} canWrite={canWrite} />
+        ) : tab === 'engagement-lab' ? (
+          <EngagementLabPanel projectId={projectId} canWrite={canWrite} />
+        ) : tab === 'work-orders' ? (
+          <WorkOrdersPanel projectId={projectId} canWrite={canWrite} />
+        ) : tab === 'attack-tree' ? (
+          <AttackTreePanel projectId={projectId} canWrite={canWrite} />
         ) : tab === 'conversations' ? (
           <ConversationsPanel projectId={projectId} canWrite={canWrite} onChanged={refreshAll} />
         ) : current ? (

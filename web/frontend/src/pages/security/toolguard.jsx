@@ -107,7 +107,7 @@ export default function ToolGuardPanel() {
       const [response, scope] = await Promise.all([
         api.raw('/tool-guard'),
         canWrite
-          ? api.get(accessPath).then(writeScopeOf).catch(() => null)
+          ? api.get(accessPath).then(writeScopeOf) // BUG-11: scope 拉取失败显式报错，不伪装无权限
           : Promise.resolve('none')
       ]);
       if (seq !== seqRef.current) return;

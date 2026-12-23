@@ -41,6 +41,7 @@ export function AssessmentStatusTag({ status }) {
           ? 'warning' : 'neutral';
   return <Tag tone={tone} dot>{label}</Tag>;
 }
+
 const ENUM_LABELS = {
   target: '目标', service: '服务', credential: '凭据', vulnerability: '漏洞',
   note: '备注', other: '其他', host: '主机', domain: '域名', ip: 'IP',
@@ -54,9 +55,10 @@ export const enumLabel = value => {
 };
 
 export function isRevisionConflict(err) {
-  return err?.status === 409
-    || /revision|conflict|版本冲突|已被修改/i.test(
-      `${err?.payload?.error?.code || err?.payload?.code || ''} ${err?.message || ''}`);
+  // BUG-R3: 409 也用于验收未达成等业务拦截，只有明确 revision 文案才算版本冲突，
+  // 其余 409 展示后端原文（如「目标验收未达成，不能标记完成（缺 N 条：…）」）。
+  return /revision|版本冲突|已被其他操作修改|已被修改/i.test(
+    `${err?.payload?.error?.code || err?.payload?.code || ''} ${err?.message || ''}`);
 }
 
 export function useLoad(fetcher, deps) {
@@ -87,10 +89,7 @@ export function listOf(payload, ...keys) {
   if (Array.isArray(payload)) return payload;
   if (!payload || typeof payload !== 'object') return [];
   for (const key of keys) if (Array.isArray(payload[key])) return payload[key];
-  for (const [key, value] of Object.entries(payload)) {
-    if (Array.isArray(value) && key !== 'permissions' && key !== 'roles') return value;
-  }
-  return [];
+  return []; // BUG-25 不猜首个数组字段
 }
 
 export function titleOf(row, fallback = '未命名') {
@@ -124,12 +123,14 @@ export function PanelState({
     </>
   );
 }
-
 export function DetailDrawer({ title, data, onClose, children }) {
   return (
     <Drawer open={Boolean(data)} wide title={title} onClose={onClose}>
       {data ? (
         <div style={{ minWidth: 0 }}>
+          {data._detailDegraded ? (
+            <Alert tone="warning">详情加载失败，以下为列表行数据（可能不完整），请重试打开。</Alert>
+          ) : null}
           {children}
           <h4 style={{ margin: '16px 0 8px' }}>原始数据</h4>
           <JsonView value={data} maxHeight={420} />
@@ -205,7 +206,7 @@ export function IntentsTab({ id, task, canWrite, onChanged, initialStepId }) {
         reconciled: true, cleanup_confirmed: true
       });
       toast.success('已核对该方向');
-      reload();
+      await reload(); // BUG-35
       onChanged?.();
     } catch (err) {
       toast.error(errorMessage(err, '核对失败'));
@@ -214,12 +215,16 @@ export function IntentsTab({ id, task, canWrite, onChanged, initialStepId }) {
     }
   };
 
+  const stepSeqRef = useRef(0);
   const openStep = async row => {
+    const seq = ++stepSeqRef.current; // BUG-23
     setDetail(row);
     try {
       const payload = await api.get(`/deep-assessments/${id}/steps/${encodeURIComponent(row.id)}`);
-      setDetail({ ...row, ...(payload?.step || payload) });
-    } catch { /* 详情端点失败时保留行数据 */ }
+      if (seq === stepSeqRef.current) setDetail({ ...row, ...(payload?.step || payload) });
+    } catch {
+      if (seq === stepSeqRef.current) setDetail({ ...row, _detailDegraded: true }); // BUG-35
+    }
   };
 
   return (
@@ -696,13 +701,17 @@ export function FindingsTab({ id, canWrite }) {
     [id, offset]);
   const rows = listOf(data, 'vulnerabilities', 'items', 'findings');
 
+  const detailSeqRef = useRef(0);
   const openDetail = async row => {
+    const seq = ++detailSeqRef.current; // BUG-23
     setDetail(row);
     try {
       const payload = await api.get(
         `/deep-assessments/${id}/vulnerabilities/${encodeURIComponent(row.id)}`);
-      setDetail({ ...row, ...(payload?.vulnerability || payload) });
-    } catch { /* 保留行数据 */ }
+      if (seq === detailSeqRef.current) setDetail({ ...row, ...(payload?.vulnerability || payload) });
+    } catch {
+      if (seq === detailSeqRef.current) setDetail({ ...row, _detailDegraded: true });
+    }
   };
   const consolidate = async () => {
     setConsolidating(true);
@@ -710,7 +719,7 @@ export function FindingsTab({ id, canWrite }) {
       const payload = await api.post(`/deep-assessments/${id}/vulnerabilities/consolidate`, {});
       toast.success(`已合并去重${payload?.distinct_total !== undefined
         ? `，去重后 ${formatNumber(payload.distinct_total)} 条` : ''}`);
-      reload();
+      await reload(); // BUG-35
     } catch (err) {
       toast.error(errorMessage(err, '合并去重失败'));
     } finally {

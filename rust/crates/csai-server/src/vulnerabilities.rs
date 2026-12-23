@@ -426,16 +426,17 @@ impl Database {
         } else {
             vuln.status.trim().to_ascii_lowercase()
         };
-        let verification_status =
-            normalize_verification_status(&vuln.verification_status).ok_or_else(|| {
-                DatabaseError::Invalid(
-                    "verification_status must be pending, confirmed, excluded or manual_review"
-                        .into(),
-                )
-            })?;
-        let evidence_level = normalize_evidence_level(&vuln.evidence_level).ok_or_else(|| {
-            DatabaseError::Invalid("evidence_level must be L1, L2, L3 or L4".into())
-        })?;
+        if !matches!(
+            status.as_str(),
+            "open" | "confirmed" | "in_progress" | "fixed" | "resolved" | "retesting" | "closed"
+                | "false_positive" | "ignored"
+        ) {
+            return Err(DatabaseError::Invalid("invalid vulnerability status".into()));
+        }
+        // BE-003: 创建时服务端强制 pending/L1 并清空 verified_*，
+        // 确认结论只能经 verification 接口流转，杜绝伪造 confirmed/L4 进报告。
+        let verification_status = "pending".to_owned();
+        let evidence_level = "L1".to_owned();
         let mut project_id = vuln.project_id.trim().to_owned();
         if project_id.is_empty() && !vuln.conversation_id.trim().is_empty() {
             project_id = sqlx::query_scalar::<_, Option<String>>(
@@ -506,9 +507,9 @@ impl Database {
         .bind(&vuln.poc_script)
         .bind(&vuln.request_evidence)
         .bind(&vuln.response_evidence)
-        .bind(vuln.verified_by.trim())
-        .bind(vuln.verified_at.trim())
-        .bind(&vuln.verification_note)
+        .bind("")
+        .bind("")
+        .bind("")
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
@@ -555,43 +556,38 @@ impl Database {
             JOIN robot_user_bindings b ON b.rbac_user_id = s.user_id AND b.enabled = 1
             WHERE s.enabled = 1
               AND b.platform IN ('telegram', 'slack', 'discord', 'wecom', 'lark')
-              AND EXISTS (
-                    SELECT 1 FROM vulnerabilities v
-                    WHERE v.id = ?
-                      AND (
-                          COALESCE(v.owner_user_id, '') = s.user_id
-                          OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra
-                                     WHERE ra.user_id = s.user_id
-                                       AND ra.resource_type = 'vulnerability'
-                                       AND ra.resource_id = v.id)
-                          OR (COALESCE(v.project_id, '') != '' AND (
-                              EXISTS (SELECT 1 FROM projects p
-                                      WHERE p.id = v.project_id
-                                        AND COALESCE(p.owner_user_id, '') = s.user_id)
-                              OR EXISTS (SELECT 1 FROM rbac_resource_assignments pra
-                                         WHERE pra.user_id = s.user_id
-                                           AND pra.resource_type = 'project'
-                                           AND pra.resource_id = v.project_id)))
-                          OR (COALESCE(v.conversation_id, '') != '' AND (
-                              EXISTS (SELECT 1 FROM conversations c
-                                      LEFT JOIN projects cp ON cp.id = c.project_id
-                                      WHERE c.id = v.conversation_id
-                                        AND (
-                                            COALESCE(c.owner_user_id, '') = s.user_id
-                                            OR EXISTS (SELECT 1 FROM rbac_resource_assignments cra
-                                                       WHERE cra.user_id = s.user_id
-                                                         AND cra.resource_type = 'conversation'
-                                                         AND cra.resource_id = c.id)
-                                            OR COALESCE(cp.owner_user_id, '') = s.user_id
-                                            OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpra
-                                                       WHERE cpra.user_id = s.user_id
-                                                         AND cpra.resource_type = 'project'
-                                                         AND cpra.resource_id = cp.id))))
-                      )
+              AND (
+                    EXISTS (SELECT 1 FROM vulnerabilities v
+                            WHERE v.id = ? AND COALESCE(v.owner_user_id, '') = s.user_id)
+                 OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra
+                            WHERE ra.user_id = s.user_id
+                              AND ra.resource_type = 'vulnerability'
+                              AND ra.resource_id = ?)
+                 OR (? <> '' AND (
+                        EXISTS (SELECT 1 FROM projects p
+                                WHERE p.id = ? AND p.owner_user_id = s.user_id)
+                     OR EXISTS (SELECT 1 FROM rbac_resource_assignments pra
+                                WHERE pra.user_id = s.user_id
+                                  AND pra.resource_type = 'project'
+                                  AND pra.resource_id = ?)))
+                 OR (? <> '' AND (
+                        EXISTS (SELECT 1 FROM conversations c
+                                WHERE c.id = ? AND c.owner_user_id = s.user_id)
+                     OR EXISTS (SELECT 1 FROM rbac_resource_assignments cra
+                                WHERE cra.user_id = s.user_id
+                                  AND cra.resource_type = 'conversation'
+                                  AND cra.resource_id = ?)))
               )
             "#,
         )
         .bind(&vulnerability.id)
+        .bind(&vulnerability.id)
+        .bind(&vulnerability.project_id)
+        .bind(&vulnerability.project_id)
+        .bind(&vulnerability.project_id)
+        .bind(&vulnerability.conversation_id)
+        .bind(&vulnerability.conversation_id)
+        .bind(&vulnerability.conversation_id)
         .fetch_all(self.pool())
         .await?;
         let now = sqlite_time_now();
@@ -671,25 +667,15 @@ impl Database {
                                            WHERE pa.user_id = ? AND pa.resource_type = 'project'
                                              AND pa.resource_id = v.project_id)))
                        OR (COALESCE(v.conversation_id, '') != ''
-                           AND EXISTS (SELECT 1 FROM conversations c
-                                       LEFT JOIN projects cp ON cp.id = c.project_id
-                                       WHERE c.id = v.conversation_id
-                                         AND (COALESCE(c.owner_user_id, '') = ?
-                                              OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca
-                                                         WHERE ca.user_id = ?
-                                                           AND ca.resource_type = 'conversation'
-                                                           AND ca.resource_id = c.id)
-                                              OR COALESCE(cp.owner_user_id, '') = ?
-                                              OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpa
-                                                         WHERE cpa.user_id = ?
-                                                           AND cpa.resource_type = 'project'
-                                                           AND cpa.resource_id = cp.id)))))
+                           AND (EXISTS (SELECT 1 FROM conversations c
+                                        WHERE c.id = v.conversation_id AND c.owner_user_id = ?)
+                                OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca
+                                           WHERE ca.user_id = ? AND ca.resource_type = 'conversation'
+                                             AND ca.resource_id = v.conversation_id))))
             )
             "#,
         )
         .bind(id)
-        .bind(user_id)
-        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(user_id)
@@ -1121,7 +1107,7 @@ impl Database {
         if !project_id.is_empty() && self.get_project(&project_id).await?.is_none() {
             return Err(DatabaseError::Invalid("project not found".into()));
         }
-        let title = update.title.unwrap_or(existing.title).trim().to_owned();
+        let title = update.title.unwrap_or_else(|| existing.title.clone()).trim().to_owned();
         if title.is_empty() {
             return Err(DatabaseError::Invalid(
                 "vulnerability title must not be empty".into(),
@@ -1129,7 +1115,7 @@ impl Database {
         }
         let severity = update
             .severity
-            .unwrap_or(existing.severity)
+            .unwrap_or_else(|| existing.severity.clone())
             .trim()
             .to_ascii_lowercase();
         if !matches!(
@@ -1140,9 +1126,18 @@ impl Database {
         }
         let status = update
             .status
-            .unwrap_or(existing.status)
+            .unwrap_or_else(|| existing.status.clone())
             .trim()
             .to_ascii_lowercase();
+        if status != existing.status.trim().to_ascii_lowercase()
+            && !matches!(
+                status.as_str(),
+                "open" | "confirmed" | "in_progress" | "fixed" | "resolved" | "retesting" | "closed"
+                    | "false_positive" | "ignored"
+            )
+        {
+            return Err(DatabaseError::Invalid("invalid vulnerability status".into()));
+        }
         let target_changed = update
             .target
             .as_deref()
@@ -1160,6 +1155,20 @@ impl Database {
             None => normalize_evidence_level(&existing.evidence_level)
                 .unwrap_or_else(|| "L1".into()),
         };
+        // BE-015: 已 confirmed 的关键字段（标题/目标/严重度/类型/证据）变更，
+        // 确认结论自动失效回退 pending 并清 verified_*。
+        let confirmed_invalidated = existing.verification_status == "confirmed"
+            && (title != existing.title.trim()
+                || severity != existing.severity.trim().to_ascii_lowercase()
+                || target.trim() != existing.target.trim()
+                || update.r#type.as_deref().is_some_and(|v| v.trim() != existing.r#type.trim())
+                || update.evidence.as_deref().is_some_and(|v| v != existing.evidence)
+                || update.poc_script.as_deref().is_some_and(|v| v != existing.poc_script)
+                || update.request_evidence.as_deref()
+                    .is_some_and(|v| v != existing.request_evidence)
+                || update.response_evidence.as_deref()
+                    .is_some_and(|v| v != existing.response_evidence)
+                || evidence_level == "L1");
         let fingerprint = fingerprint(&title, &target, &severity);
         let now = sqlite_time_now();
         sqlx::query(
@@ -1171,7 +1180,10 @@ impl Database {
                 reproduction_steps = ?, evidence = ?, impact = ?, recommendation = ?,
                 retest_notes = ?, fingerprint = ?, targets_json = ?, targets_version = 2,
                 evidence_level = ?, poc_script = ?, request_evidence = ?,
-                response_evidence = ?, updated_at = ?
+                response_evidence = ?, updated_at = ?,
+                verification_status = CASE WHEN ? THEN 'pending' ELSE verification_status END,
+                verified_by = CASE WHEN ? THEN '' ELSE verified_by END,
+                verified_at = CASE WHEN ? THEN '' ELSE verified_at END
             WHERE id = ?
             "#,
         )
@@ -1182,7 +1194,7 @@ impl Database {
         .bind(update.description.unwrap_or(existing.description))
         .bind(severity)
         .bind(status)
-        .bind(update.r#type.unwrap_or(existing.r#type))
+        .bind(update.r#type.clone().unwrap_or_else(|| existing.r#type.clone()))
         .bind(target)
         .bind(update.preconditions.unwrap_or(existing.preconditions))
         .bind(
@@ -1190,17 +1202,20 @@ impl Database {
                 .reproduction_steps
                 .unwrap_or(existing.reproduction_steps),
         )
-        .bind(update.evidence.unwrap_or(existing.evidence))
+        .bind(update.evidence.clone().unwrap_or_else(|| existing.evidence.clone()))
         .bind(update.impact.unwrap_or(existing.impact))
         .bind(update.recommendation.unwrap_or(existing.recommendation))
         .bind(update.retest_notes.unwrap_or(existing.retest_notes))
         .bind(fingerprint)
         .bind(json!(targets).to_string())
         .bind(evidence_level)
-        .bind(update.poc_script.unwrap_or(existing.poc_script))
-        .bind(update.request_evidence.unwrap_or(existing.request_evidence))
-        .bind(update.response_evidence.unwrap_or(existing.response_evidence))
+        .bind(update.poc_script.clone().unwrap_or_else(|| existing.poc_script.clone()))
+        .bind(update.request_evidence.clone().unwrap_or_else(|| existing.request_evidence.clone()))
+        .bind(update.response_evidence.clone().unwrap_or_else(|| existing.response_evidence.clone()))
         .bind(now)
+        .bind(i64::from(confirmed_invalidated))
+        .bind(i64::from(confirmed_invalidated))
+        .bind(i64::from(confirmed_invalidated))
         .bind(id)
         .execute(self.pool())
         .await?;
@@ -1237,10 +1252,50 @@ impl Database {
             _ => normalize_evidence_level(&existing.evidence_level)
                 .unwrap_or_else(|| "L1".into()),
         };
+        // BE-015: 状态机——excluded 不能直达 confirmed，confirmed 不能直达 excluded，
+        // 均须先回 pending/manual_review 重新核验。
+        let current = normalize_verification_status(&existing.verification_status)
+            .unwrap_or_else(|| "pending".into());
+        let allowed = matches!(
+            (current.as_str(), verification_status.as_str()),
+            ("pending", "pending" | "confirmed" | "excluded" | "manual_review")
+                | ("manual_review", "pending" | "confirmed" | "excluded" | "manual_review")
+                | ("confirmed", "pending" | "manual_review" | "confirmed")
+                | ("excluded", "pending" | "manual_review" | "excluded")
+        );
+        if !allowed {
+            return Err(DatabaseError::Invalid(format!(
+                "verification transition {current} -> {verification_status} is not allowed; return to pending first"
+            )));
+        }
+        if verification_status == "confirmed" {
+            // BE-015: confirmed 须有可核验证据且等级高于 L1。
+            let has_evidence = !existing.poc_script.trim().is_empty()
+                || (!existing.request_evidence.trim().is_empty()
+                    && !existing.response_evidence.trim().is_empty())
+                || !existing.evidence.trim().is_empty();
+            if !has_evidence || evidence_level == "L1" {
+                return Err(DatabaseError::Invalid(
+                    "confirmed requires PoC or request/response evidence and evidence level above L1"
+                        .into(),
+                ));
+            }
+        }
         let note = verification_note
             .map(str::to_owned)
             .unwrap_or_else(|| existing.verification_note.clone());
+        if verification_status == "excluded" && note.trim().is_empty() {
+            return Err(DatabaseError::Invalid(
+                "excluded requires a verification note".into(),
+            ));
+        }
         let now = sqlite_time_now();
+        // BE-015: 回退 pending 清空 verified_by/at，不保留旧确认痕迹冒充。
+        let (verified_by_value, verified_at_value) = if verification_status == "pending" {
+            (String::new(), String::new())
+        } else {
+            (verified_by.trim().to_owned(), now.clone())
+        };
         sqlx::query(
             r#"
             UPDATE vulnerabilities
@@ -1252,8 +1307,8 @@ impl Database {
         .bind(&verification_status)
         .bind(&evidence_level)
         .bind(&note)
-        .bind(verified_by.trim())
-        .bind(&now)
+        .bind(&verified_by_value)
+        .bind(&verified_at_value)
         .bind(&now)
         .bind(id)
         .execute(self.pool())
@@ -1325,9 +1380,10 @@ impl Database {
             .build_query_scalar::<i64>()
             .fetch_one(self.pool())
             .await?;
-        // 存量行迁移后已有默认值；COALESCE 兜底空字符串旧数据。
+        // BE-048: 存量未知 verification/evidence 值与读路径同口径归一
+        // （未知→pending/L1，大小写/空白归一），统计不再冒出未知分组。
         let mut verification_query = QueryBuilder::<Sqlite>::new(
-            "SELECT COALESCE(NULLIF(v.verification_status, ''), 'pending') AS verification_status, COUNT(*) AS count FROM vulnerabilities v",
+            "SELECT CASE WHEN LOWER(TRIM(COALESCE(v.verification_status, ''))) IN ('pending','confirmed','excluded','manual_review') THEN LOWER(TRIM(v.verification_status)) ELSE 'pending' END AS verification_status, COUNT(*) AS count FROM vulnerabilities v",
         );
         push_vulnerability_where(&mut verification_query, user_id, scope, filter);
         verification_query.push(" GROUP BY verification_status");
@@ -1343,7 +1399,7 @@ impl Database {
             );
         }
         let mut evidence_query = QueryBuilder::<Sqlite>::new(
-            "SELECT COALESCE(NULLIF(v.evidence_level, ''), 'L1') AS evidence_level, COUNT(*) AS count FROM vulnerabilities v",
+            "SELECT CASE WHEN UPPER(TRIM(COALESCE(v.evidence_level, ''))) IN ('L1','L2','L3','L4') THEN UPPER(TRIM(v.evidence_level)) ELSE 'L1' END AS evidence_level, COUNT(*) AS count FROM vulnerabilities v",
         );
         push_vulnerability_where(&mut evidence_query, user_id, scope, filter);
         evidence_query.push(" GROUP BY evidence_level");
@@ -1361,7 +1417,7 @@ impl Database {
         );
         push_vulnerability_where(&mut insufficient_query, user_id, scope, filter);
         insufficient_query.push(
-            " AND v.severity IN ('critical', 'high')              AND COALESCE(NULLIF(v.evidence_level, ''), 'L1') NOT IN ('L3', 'L4')",
+            " AND v.severity IN ('critical', 'high') AND CASE WHEN UPPER(TRIM(COALESCE(v.evidence_level, ''))) IN ('L1','L2','L3','L4') THEN UPPER(TRIM(v.evidence_level)) ELSE 'L1' END NOT IN ('L3', 'L4')",
         );
         let evidence_insufficient_count = insufficient_query
             .build_query_scalar::<i64>()
@@ -1899,91 +1955,75 @@ fn push_vulnerability_where(
     }
     if !filter.verification_status.trim().is_empty() {
         query
-            .push(" AND COALESCE(NULLIF(v.verification_status, ''), 'pending') = ")
+            .push(" AND CASE WHEN LOWER(TRIM(COALESCE(v.verification_status, ''))) IN ('pending','confirmed','excluded','manual_review') THEN LOWER(TRIM(v.verification_status)) ELSE 'pending' END = ")
             .push_bind(filter.verification_status.trim().to_ascii_lowercase());
     }
     if !filter.evidence_level.trim().is_empty() {
         query
-            .push(" AND COALESCE(NULLIF(v.evidence_level, ''), 'L1') = ")
+            .push(" AND CASE WHEN UPPER(TRIM(COALESCE(v.evidence_level, ''))) IN ('L1','L2','L3','L4') THEN UPPER(TRIM(v.evidence_level)) ELSE 'L1' END = ")
             .push_bind(filter.evidence_level.trim().to_ascii_uppercase());
     }
     if !filter.host_q.trim().is_empty() {
-        let pattern = format!("%{}%", filter.host_q.trim().to_ascii_lowercase());
+        let pattern = escape_vulnerability_like(&filter.host_q.trim().to_ascii_lowercase()); // BE-046
         query
             .push(
                 " AND (EXISTS (SELECT 1 FROM json_each(v.targets_json) jt \
-                               WHERE LOWER(COALESCE(json_extract(jt.value, '$.host'), '')) LIKE ",
-            )
-            .push_bind(pattern.clone())
-            .push(
-                " \
+                               WHERE LOWER(COALESCE(json_extract(jt.value, '$.host'), '')) LIKE ? ESCAPE '\\' \
                                  AND (COALESCE(json_extract(jt.value, '$.group_host'), 1) = 1 \
                                       OR COALESCE(v.target, '') = '')) \
-                       OR LOWER(COALESCE(v.target, '')) LIKE ",
-            )
-            .push_bind(pattern)
-            .push(")");
-    }
-    if !filter.task_q.trim().is_empty() {
-        let pattern = format!("%{}%", filter.task_q.trim().to_ascii_lowercase());
-        query
-            .push(
-                " AND (LOWER(COALESCE(v.task_tag, '')) LIKE ",
+                       OR LOWER(COALESCE(v.target, '')) LIKE ? ESCAPE '\\')",
             )
             .push_bind(pattern.clone())
+            .push_bind(pattern);
+    }
+    if !filter.task_q.trim().is_empty() {
+        let pattern = escape_vulnerability_like(&filter.task_q.trim().to_ascii_lowercase()); // BE-046
+        query
             .push(
-                " \
+                " AND (LOWER(COALESCE(v.task_tag, '')) LIKE ? ESCAPE '\\' \
                        OR EXISTS (SELECT 1 FROM batch_tasks bt \
                                   LEFT JOIN batch_task_queues bq ON bq.id = bt.queue_id \
                                   WHERE bt.conversation_id = v.conversation_id \
-                                    AND (LOWER(bt.id) LIKE ",
-            )
-            .push_bind(pattern.clone())
-            .push(" OR LOWER(bt.queue_id) LIKE ")
-            .push_bind(pattern.clone())
-            .push(" OR LOWER(COALESCE(bq.title, '')) LIKE ")
-            .push_bind(pattern.clone())
-            .push(
-                ")) \
+                                    AND (LOWER(bt.id) LIKE ? ESCAPE '\\' OR LOWER(bt.queue_id) LIKE ? ESCAPE '\\' \
+                                         OR LOWER(COALESCE(bq.title, '')) LIKE ? ESCAPE '\\')) \
                        OR EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
                                   LEFT JOIN deep_assessments d ON d.id = src.assessment_id \
                                   WHERE src.vulnerability_id = v.id \
-                                    AND (LOWER(COALESCE(d.name, src.assessment_name, '')) LIKE ",
+                                    AND (LOWER(COALESCE(d.name, src.assessment_name, '')) LIKE ? ESCAPE '\\' \
+                                         OR LOWER(src.assessment_id) LIKE ? ESCAPE '\\')))",
             )
             .push_bind(pattern.clone())
-            .push(" OR LOWER(src.assessment_id) LIKE ")
-            .push_bind(pattern)
-            .push(")))");
+            .push_bind(pattern.clone())
+            .push_bind(pattern.clone())
+            .push_bind(pattern.clone())
+            .push_bind(pattern.clone())
+            .push_bind(pattern);
     }
     if !filter.task_id.trim().is_empty() {
         query
             .push(
                 " AND EXISTS (SELECT 1 FROM batch_tasks bt \
                                WHERE bt.conversation_id = v.conversation_id \
-                                 AND (bt.id = ",
+                                 AND (bt.id = ? OR bt.queue_id = ?))",
             )
             .push_bind(filter.task_id.trim().to_owned())
-            .push(" OR bt.queue_id = ")
-            .push_bind(filter.task_id.trim().to_owned())
-            .push("))");
+            .push_bind(filter.task_id.trim().to_owned());
     }
     if !filter.assessment_id.trim().is_empty() {
         query
             .push(
                 " AND EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
-                               WHERE src.vulnerability_id = v.id AND src.assessment_id = ",
+                               WHERE src.vulnerability_id = v.id AND src.assessment_id = ?)",
             )
-            .push_bind(filter.assessment_id.trim().to_owned())
-            .push(")");
+            .push_bind(filter.assessment_id.trim().to_owned());
     }
     if !filter.assessment_step_id.trim().is_empty() {
         query
             .push(
                 " AND EXISTS (SELECT 1 FROM vulnerability_assessment_sources src \
-                               WHERE src.vulnerability_id = v.id AND src.step_id = ",
+                               WHERE src.vulnerability_id = v.id AND src.step_id = ?)",
             )
-            .push_bind(filter.assessment_step_id.trim().to_owned())
-            .push(")");
+            .push_bind(filter.assessment_step_id.trim().to_owned());
     }
     if !filter.case_id.trim().is_empty() {
         query
@@ -2001,55 +2041,38 @@ fn push_vulnerability_where(
             .push_bind(filter.task_tag.trim().to_owned());
     }
     if !filter.q.trim().is_empty() {
-        let pattern = format!("%{}%", filter.q.trim());
+        let pattern = escape_vulnerability_like(filter.q.trim()); // BE-046
         query
             .push(" AND (LOWER(v.id) LIKE LOWER(")
             .push_bind(pattern.clone())
-            .push(") OR LOWER(v.title) LIKE LOWER(")
+            .push(") ESCAPE '\\' OR LOWER(v.title) LIKE LOWER(")
             .push_bind(pattern.clone())
-            .push(") OR LOWER(COALESCE(v.description, '')) LIKE LOWER(")
+            .push(") ESCAPE '\\' OR LOWER(COALESCE(v.description, '')) LIKE LOWER(")
             .push_bind(pattern.clone())
-            .push(") OR LOWER(COALESCE(v.target, '')) LIKE LOWER(")
+            .push(") ESCAPE '\\' OR LOWER(COALESCE(v.target, '')) LIKE LOWER(")
             .push_bind(pattern.clone())
-            .push(") OR LOWER(COALESCE(v.vulnerability_type, '')) LIKE LOWER(")
+            .push(") ESCAPE '\\' OR LOWER(COALESCE(v.vulnerability_type, '')) LIKE LOWER(")
             .push_bind(pattern)
-            .push("))");
+            .push(") ESCAPE '\\')");
     }
     if scope != "all" {
-        query.push(" AND ");
-        push_vulnerability_access(query, user_id, scope);
+        query
+            .push(" AND (COALESCE(v.owner_user_id, '') = ")
+            .push_bind(user_id.to_owned())
+            .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra WHERE ra.user_id = ")
+            .push_bind(user_id.to_owned())
+            .push(" AND ra.resource_type = 'vulnerability' AND ra.resource_id = v.id)")
+            .push(" OR (COALESCE(v.project_id, '') != '' AND (EXISTS (SELECT 1 FROM projects p3 WHERE p3.id = v.project_id AND p3.owner_user_id = ")
+            .push_bind(user_id.to_owned())
+            .push(") OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa WHERE pa.user_id = ")
+            .push_bind(user_id.to_owned())
+            .push(" AND pa.resource_type = 'project' AND pa.resource_id = v.project_id)))")
+            .push(" OR (COALESCE(v.conversation_id, '') != '' AND (EXISTS (SELECT 1 FROM conversations c WHERE c.id = v.conversation_id AND c.owner_user_id = ")
+            .push_bind(user_id.to_owned())
+            .push(") OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca WHERE ca.user_id = ")
+            .push_bind(user_id.to_owned())
+            .push(" AND ca.resource_type = 'conversation' AND ca.resource_id = v.conversation_id))))");
     }
-}
-
-pub(crate) fn push_vulnerability_access(
-    query: &mut QueryBuilder<'_, Sqlite>,
-    user_id: &str,
-    scope: &str,
-) {
-    if scope == "all" {
-        query.push("1 = 1");
-        return;
-    }
-    query
-        .push("(COALESCE(v.owner_user_id, '') = ")
-        .push_bind(user_id.to_owned())
-        .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments ra WHERE ra.user_id = ")
-        .push_bind(user_id.to_owned())
-        .push(" AND ra.resource_type = 'vulnerability' AND ra.resource_id = v.id)")
-        .push(" OR (COALESCE(v.project_id, '') != '' AND (EXISTS (SELECT 1 FROM projects p3 WHERE p3.id = v.project_id AND p3.owner_user_id = ")
-        .push_bind(user_id.to_owned())
-        .push(") OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa WHERE pa.user_id = ")
-        .push_bind(user_id.to_owned())
-        .push(" AND pa.resource_type = 'project' AND pa.resource_id = v.project_id)))")
-        .push(" OR (COALESCE(v.conversation_id, '') != '' AND EXISTS (SELECT 1 FROM conversations c LEFT JOIN projects cp ON cp.id = c.project_id WHERE c.id = v.conversation_id AND (COALESCE(c.owner_user_id, '') = ")
-        .push_bind(user_id.to_owned())
-        .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments ca WHERE ca.user_id = ")
-        .push_bind(user_id.to_owned())
-        .push(" AND ca.resource_type = 'conversation' AND ca.resource_id = c.id) OR COALESCE(cp.owner_user_id, '') = ")
-        .push_bind(user_id.to_owned())
-        .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpa WHERE cpa.user_id = ")
-        .push_bind(user_id.to_owned())
-        .push(" AND cpa.resource_type = 'project' AND cpa.resource_id = cp.id)))))");
 }
 
 fn vulnerability_from_row(row: sqlx::sqlite::SqliteRow) -> Vulnerability {

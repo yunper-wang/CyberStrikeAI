@@ -318,6 +318,7 @@ function TryPanel({ operation }) {
   const [sending, setSending] = useState(false);
   const [touched, setTouched] = useState(false);
   const [confirmSend, setConfirmSend] = useState(false);
+  const sendSeqRef = useRef(0); // BUG-16
 
   useEffect(() => {
     const next = {};
@@ -330,6 +331,7 @@ function TryPanel({ operation }) {
         next[`${p.in}:${p.name}`] = String(p.schema.default);
       }
     }
+    sendSeqRef.current += 1; // BUG-16: 切接口作废在途响应
     setValues(next);
     setBody(op.requestBody ? '{\n  \n}' : '');
     setResult(null);
@@ -338,6 +340,7 @@ function TryPanel({ operation }) {
   }, [operation.id]);
 
   const setValue = (key, value) => {
+    sendSeqRef.current += 1; // BUG-16: 改参作废在途响应
     setResult(null); // 改参数后旧结果失效
     setValues(v => ({ ...v, [key]: value }));
   };
@@ -402,16 +405,20 @@ function TryPanel({ operation }) {
     return qs ? `${path}?${qs}` : path;
   };
   const requestUrl = buildPath();
+  // R8 spec 路径已含 /api 前缀时预览不再拼，避免 /api/api 双前缀
+  const displayUrl = requestUrl.startsWith('/api/') || requestUrl === '/api'
+    ? requestUrl : `/api${requestUrl}`;
 
+  const shellQuote = s => `'${String(s).replace(/'/g, "'\\''")}'`; // BUG-16
   const copyCurl = async () => {
-    const lines = [`curl -X ${operation.method} '${window.location.origin}/api${requestUrl}'`];
+    const lines = [`curl -X ${operation.method} ${shellQuote(`${window.location.origin}${displayUrl}`)}`];
     for (const p of headerParams) {
       const value = values[`header:${p.name}`];
-      if (value !== undefined && value !== '') lines.push(`  -H '${p.name}: ${value}'`);
+      if (value !== undefined && value !== '') lines.push(`  -H ${shellQuote(`${p.name}: ${value}`)}`);
     }
     if (op.requestBody && body.trim()) {
       lines.push("  -H 'Content-Type: application/json'");
-      lines.push(`  -d '${body.replace(/'/g, "'\\''")}'`);
+      lines.push(`  -d ${shellQuote(body)}`);
     }
     lines.push('  # 需自行补充登录凭据（如 Cookie / Authorization）');
     try {
@@ -452,12 +459,20 @@ function TryPanel({ operation }) {
     const headers = {};
     for (const p of headerParams) {
       const value = values[`header:${p.name}`];
-      if (value !== undefined && value !== '') headers[p.name] = value;
+      if (value !== undefined && value !== '') {
+        // BUG-16: 禁止覆盖登录凭据头。
+        if (/^(authorization|cookie)$/i.test(p.name)) {
+          toast.error(`不允许通过 Try-it 覆盖 ${p.name} 头`);
+          return;
+        }
+        headers[p.name] = value;
+      }
     }
     const options = {
       method: operation.method, query, headers, raw: true, timeout: 120000
     };
     if (op.requestBody && body.trim()) options.body = JSON.parse(body);
+    const seq = ++sendSeqRef.current;
     setSending(true);
     setResult(null);
     const started = Date.now();
@@ -468,19 +483,20 @@ function TryPanel({ operation }) {
       const payload = contentType.includes('application/json')
         ? await response.json().catch(() => null)
         : await response.text();
+      if (seq !== sendSeqRef.current) return; // BUG-16 旧响应不落到新参数
       setResult({
         ok: response.ok, status: response.status,
         ms: Date.now() - started, payload
       });
     } catch (err) {
-      setResult({
+      if (seq === sendSeqRef.current) setResult({
         ok: false,
         status: err?.status || 0,
         ms: Date.now() - started,
         payload: err?.payload ?? errorMessage(err, '请求失败')
       });
     } finally {
-      setSending(false);
+      if (seq === sendSeqRef.current) setSending(false);
     }
   };
 
@@ -574,7 +590,7 @@ function TryPanel({ operation }) {
           padding: '8px 10px', borderRadius: 'var(--radius-sm)',
           background: 'var(--surface-2)', overflowWrap: 'anywhere'
         }}>
-          {operation.method} /api{requestUrl}
+          {operation.method} {displayUrl}
         </div>
       </Field>
       <Toolbar>
@@ -585,7 +601,7 @@ function TryPanel({ operation }) {
         <Button icon="copy" onClick={copyCurl}>复制 curl</Button>
         <Button icon="copy" onClick={async () => {
           try {
-            await navigator.clipboard.writeText(`/api${requestUrl}`);
+            await navigator.clipboard.writeText(displayUrl);
             toast.success('请求 URL 已复制');
           } catch { toast.error('复制失败，请手动复制'); }
         }}>复制 URL</Button>
@@ -606,7 +622,7 @@ function TryPanel({ operation }) {
 
       <Confirm open={confirmSend} danger={isDelete}
         title={`确认发送 ${operation.method} 请求`}
-        message={`将以当前登录凭据向 /api${requestUrl} 发送真实 ${operation.method} 请求，写操作会真实生效${isDelete ? '，删除不可恢复' : ''}。确定发送吗？`}
+        message={`将以当前登录凭据向 ${displayUrl} 发送真实 ${operation.method} 请求，写操作会真实生效${isDelete ? '，删除不可恢复' : ''}。确定发送吗？`}
         confirmLabel={isDelete ? '确认删除请求' : '确认发送'}
         loading={sending}
         onCancel={() => setConfirmSend(false)}

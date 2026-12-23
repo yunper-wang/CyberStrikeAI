@@ -7,9 +7,9 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::Row;
 
-use crate::db::DatabaseError;
+use crate::db::{DatabaseError, escape_like};
 use crate::server::{ApiError, AppState, Authenticated};
 
 #[derive(Debug, Deserialize, Default)]
@@ -311,9 +311,36 @@ pub(crate) fn ensure_assessment_can_run(task: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+pub(crate) fn assessment_budget_remaining_seconds(task: &Value) -> Option<i64> {
+    let discipline = discipline_from_task(task);
+    if discipline.time_budget_minutes <= 0 {
+        return None;
+    }
+    let active_seconds = task["active_seconds"].as_i64().unwrap_or(0).max(0);
+    let run_elapsed = task["run_started_at"]
+        .as_str()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|started| (chrono::Utc::now() - started.with_timezone(&chrono::Utc)).num_seconds())
+        .unwrap_or(0)
+        .max(0);
+    Some(discipline.time_budget_minutes * 60 - active_seconds - run_elapsed)
+}
+
 pub(crate) fn assessment_budget_exceeded(task: &Value) -> Option<String> {
     let discipline = discipline_from_task(task);
+    if discipline.time_budget_minutes < 0 {
+        return Some("时间预算配置异常（负数），已拦截运行".into()); // BE-031
+    }
     if discipline.time_budget_minutes > 0 {
+        if task["active_seconds"].as_i64().is_some_and(|v| v < 0)
+            || (task.get("run_started_at").is_some_and(|v| !v.is_null())
+                && task["run_started_at"]
+                    .as_str()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .is_none())
+        {
+            return Some("时间预算无法核验（运行时间数据损坏），已拦截运行".into());
+        }
         let active_seconds = task["active_seconds"].as_i64().unwrap_or(0);
         let run_elapsed = task["run_started_at"]
             .as_str()
@@ -333,6 +360,9 @@ pub(crate) fn assessment_budget_exceeded(task: &Value) -> Option<String> {
     }
     let token_budget = task["token_budget"].as_i64().unwrap_or(0);
     let tokens_used = task["tokens_used"].as_i64().unwrap_or(0);
+    if token_budget < 0 || tokens_used < 0 {
+        return Some("Token 预算数据异常（负数），已拦截运行".into()); // BE-031
+    }
     if token_budget > 0 && tokens_used >= token_budget {
         return Some(format!(
             "Token 预算已超限：上限 {token_budget}，已用 {tokens_used}；花费无真实计费源，金额仅记录上限"
@@ -365,13 +395,19 @@ async fn assessment_row(
     .await
     .map_err(DatabaseError::from)?
     .ok_or_else(|| ApiError::NotFound("deep assessment not found".into()))?;
-    if !state
-        .db
-        .user_can_access_deep_assessment(&authenticated.0.user.id, &authenticated.0.scope, id)
+    if authenticated.0.scope != "all" {
+        let allowed: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM deep_assessments t WHERE t.id = ? AND (t.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'deep_assessment' AND r.resource_id = t.id)))",
+        )
+        .bind(id)
+        .bind(&authenticated.0.user.id)
+        .bind(&authenticated.0.user.id)
+        .fetch_one(state.db.pool())
         .await
-        ?
-    {
-        return Err(ApiError::Forbidden("无权访问该资源".into()));
+        .map_err(DatabaseError::from)?;
+        if allowed == 0 {
+            return Err(ApiError::Forbidden("无权访问该资源".into()));
+        }
     }
     let mut payload: Value =
         serde_json::from_str(&row.get::<String, _>("payload")).unwrap_or_else(|_| json!({}));
@@ -432,25 +468,17 @@ pub async fn list(
         query.limit.clamp(1, 100)
     };
     let offset = query.offset.max(0);
-    let pattern = format!("%{}%", query.q);
+    let pattern = format!("%{}%", escape_like(&query.q)); // BE-046
     let rows = sqlx::query(
         r#"
         SELECT id, owner_user_id, project_id, name, status, payload, updated_at
         FROM deep_assessments t
         WHERE (? = '' OR t.status = ?)
-          AND (? = '' OR t.name LIKE ? OR t.payload LIKE ?)
+          AND (? = '' OR t.name LIKE ? ESCAPE '\' OR t.payload LIKE ? ESCAPE '\')
           AND (? = 'true') = COALESCE(json_extract(t.payload, '$.archived'), 0)
-          AND (COALESCE(t.owner_user_id, '') = ? OR ? = 'all' OR EXISTS (
+          AND (t.owner_user_id = ? OR ? = 'all' OR EXISTS (
               SELECT 1 FROM rbac_resource_assignments r
               WHERE r.user_id = ? AND r.resource_type = 'deep_assessment' AND r.resource_id = t.id
-          ) OR (
-              COALESCE(t.project_id, '') != '' AND (
-                  EXISTS (SELECT 1 FROM projects p
-                          WHERE p.id = t.project_id AND COALESCE(p.owner_user_id, '') = ?)
-                  OR EXISTS (SELECT 1 FROM rbac_resource_assignments pa
-                             WHERE pa.user_id = ? AND pa.resource_type = 'project'
-                               AND pa.resource_id = t.project_id)
-              )
           ))
         ORDER BY t.updated_at DESC LIMIT ? OFFSET ?
         "#,
@@ -463,8 +491,6 @@ pub async fn list(
     .bind(&query.archived)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.scope)
-    .bind(&authenticated.0.user.id)
-    .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(limit + 1)
     .bind(offset)
@@ -1451,6 +1477,11 @@ pub async fn control(
     match action.as_str() {
         "start" => {
             ensure_assessment_can_run(&task)?;
+            crate::engagement_lab::ensure_project_cost_budget(
+                state.db.pool(),
+                task["project_id"].as_str().unwrap_or_default(),
+            )
+            .await?;
             if is_active_assessment_status(&current_status)
                 || is_closed_assessment_status(&current_status)
                 || is_stopped_assessment_status(&current_status)
@@ -1483,6 +1514,11 @@ pub async fn control(
         }
         "continue_stopped" => {
             ensure_assessment_can_run(&task)?;
+            crate::engagement_lab::ensure_project_cost_budget(
+                state.db.pool(),
+                task["project_id"].as_str().unwrap_or_default(),
+            )
+            .await?;
             if !is_stopped_assessment_status(&current_status) {
                 return Err(ApiError::Conflict(
                     "only stopped assessments can be continued".into(),
@@ -2267,7 +2303,8 @@ pub async fn control(
                 incoming,
                 &discipline_actor(&authenticated),
                 &now(),
-            );
+            )
+            .map_err(ApiError::BadRequest)?;
             store_discipline(&mut task, &discipline);
             if current_status == "completed" && !discipline.missing_acceptance().is_empty() {
                 task["status"] = json!("paused");
@@ -2287,13 +2324,37 @@ pub async fn control(
             if current_status == "cancelled" {
                 return Err(ApiError::Conflict("已取消的测评不能标记完成".into()));
             }
-            let missing = discipline_from_task(&task).missing_acceptance();
-            if !missing.is_empty() {
-                return Err(ApiError::Conflict(format!(
-                    "目标验收未达成，不能标记完成（缺 {} 条：{}）",
-                    missing.len(),
-                    missing.join("；")
+            // BE-016/R3: 手动完成与 worker 同闸门（授权、证据映射、风险覆盖），
+            // 验收拦截用 422 而非 409，避免前端误判版本冲突。
+            if !discipline_from_task(&task).authorization_valid() {
+                return Err(ApiError::UnprocessableEntity(
+                    "授权未确认或范围已变更，不能标记完成，请重新确认授权".into(),
+                ));
+            }
+            let open_steps = task["steps"]
+                .as_array()
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .filter(|step| {
+                            matches!(
+                                step["status"].as_str().unwrap_or_default(),
+                                "pending" | "running" | "failed" | "blocked" | "uncertain"
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if open_steps > 0 {
+                return Err(ApiError::UnprocessableEntity(format!(
+                    "仍有 {open_steps} 个步骤未完成/失败/阻塞，不能标记完成"
                 )));
+            }
+            if let Some(reason) =
+                crate::deep_assessment_runtime::acceptance_blocking_reason(&state, &id, &task)
+                    .await?
+            {
+                return Err(ApiError::UnprocessableEntity(reason));
             }
             task["status"] = json!("completed");
             task["summary"] = json!("验收条目已全部达成，测评标记完成。");
@@ -2539,45 +2600,59 @@ pub async fn assets(
     let discipline = discipline_from_task(&task);
     if let Some(asset_ids) = payload.get("asset_ids").and_then(Value::as_array) {
         for asset_id in asset_ids.iter().filter_map(Value::as_str) {
-            let Some(asset) = state
-                .db
-                .get_asset(
-                    asset_id,
-                    &authenticated.0.user.id,
-                    &authenticated.0.scope,
-                )
-                .await?
-            else {
+            let exists = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM assets WHERE id = ? AND (? = 'all' OR owner_user_id = ? OR ? = '')",
+            )
+            .bind(asset_id)
+            .bind(&authenticated.0.scope)
+            .bind(&authenticated.0.user.id)
+            .bind(&authenticated.0.scope)
+            .fetch_one(state.db.pool())
+            .await
+            .map_err(DatabaseError::from)?;
+            if exists == 0 {
                 return Err(ApiError::Forbidden(
                     "asset is outside the caller scope".into(),
                 ));
-            };
+            }
             if !discipline.authorized_targets.is_empty() {
-                let base = [asset.host.as_str(), asset.domain.as_str(), asset.ip.as_str()]
-                    .into_iter()
-                    .find(|value| !value.trim().is_empty())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                if !base.is_empty() {
-                    let candidate = if base.contains("://") {
-                        base.clone()
-                    } else if (asset.protocol == "http" || asset.protocol == "https")
-                        && asset.port > 0
-                    {
-                        format!("{}://{base}:{}", asset.protocol, asset.port)
-                    } else if asset.port > 0 {
-                        format!("{base}:{}", asset.port)
-                    } else {
-                        base.clone()
-                    };
-                    if !crate::scope_guard::target_in_scope(
-                        &candidate,
-                        &discipline.authorized_targets,
-                    ) {
-                        return Err(ApiError::BadRequest(format!(
-                            "资产目标不在授权范围内：{candidate}，已拦截加入"
-                        )));
+                let row = sqlx::query(
+                    "SELECT host, ip, port, domain, protocol FROM assets WHERE id = ?",
+                )
+                .bind(asset_id)
+                .fetch_optional(state.db.pool())
+                .await
+                .map_err(DatabaseError::from)?;
+                if let Some(row) = row {
+                    let host: String = row.get("host");
+                    let ip: String = row.get("ip");
+                    let domain: String = row.get("domain");
+                    let port: i64 = row.get("port");
+                    let protocol: String = row.get("protocol");
+                    let base = [host.as_str(), domain.as_str(), ip.as_str()]
+                        .into_iter()
+                        .find(|value| !value.trim().is_empty())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    if !base.is_empty() {
+                        let candidate = if base.contains("://") {
+                            base.clone()
+                        } else if (protocol == "http" || protocol == "https") && port > 0 {
+                            format!("{protocol}://{base}:{port}")
+                        } else if port > 0 {
+                            format!("{base}:{port}")
+                        } else {
+                            base.clone()
+                        };
+                        if !crate::scope_guard::target_in_scope(
+                            &candidate,
+                            &discipline.authorized_targets,
+                        ) {
+                            return Err(ApiError::BadRequest(format!(
+                                "资产目标不在授权范围内：{candidate}，已拦截加入"
+                            )));
+                        }
                     }
                 }
             }
@@ -3929,6 +4004,13 @@ pub async fn acceptance(
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let mut needs_review = mapping["needs_review"].as_bool().unwrap_or(false);
+        // BE-043: mapping 绑定的条文与当前条文不一致（重排/改写）时证据失效待复核
+        if let Some(saved_text) = mapping["criterion_text"].as_str()
+            && !saved_text.is_empty()
+            && saved_text != text.as_str()
+        {
+            needs_review = true;
+        }
         let mut valid_fact_ids = Vec::new();
         for fact_id in fact_ids {
             let valid: i64 = sqlx::query_scalar(
@@ -4061,6 +4143,7 @@ pub async fn auto_link_acceptance(
             "needs_review": fact_ids.is_empty() && receipt_ids.is_empty(),
             "review_note": "auto-linked by Rust assessment runtime",
             "source": "agent",
+            "criterion_text": criteria.get(criterion - 1).cloned().unwrap_or_default(),
         });
         sqlx::query(
             "INSERT INTO deep_assessment_acceptance (task_id, criterion, revision, mapping) VALUES (?, ?, 1, ?) ON CONFLICT(task_id, criterion) DO UPDATE SET revision = revision + 1, mapping = excluded.mapping WHERE COALESCE(json_extract(deep_assessment_acceptance.mapping, '$.source'), 'manual') <> 'manual'",
@@ -4106,7 +4189,8 @@ pub async fn save_acceptance(
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let (task, _) = assessment_row(&state, &authenticated, &id).await?;
-    let count = task_criteria(&task).len();
+    let criteria = task_criteria(&task);
+    let count = criteria.len();
     if criterion < 1 || criterion > count as i64 {
         return Err(ApiError::NotFound("acceptance criterion not found".into()));
     }
@@ -4188,6 +4272,7 @@ pub async fn save_acceptance(
         "needs_review": payload.get("needs_review").and_then(Value::as_bool).unwrap_or(false),
         "review_note": payload.get("review_note").and_then(Value::as_str).unwrap_or_default(),
         "source": "manual",
+        "criterion_text": criteria.get((criterion - 1) as usize).cloned().unwrap_or_default(),
     });
     sqlx::query(
         "INSERT INTO deep_assessment_acceptance (task_id, criterion, revision, mapping) VALUES (?, ?, 1, ?) ON CONFLICT(task_id, criterion) DO UPDATE SET revision = deep_assessment_acceptance.revision + 1, mapping = excluded.mapping",
@@ -4395,6 +4480,12 @@ async fn evidence_acceptance_matrix(
             })
         });
         let mut needs_review = mapping["needs_review"].as_bool().unwrap_or(false);
+        if let Some(saved_text) = mapping["criterion_text"].as_str()
+            && !saved_text.is_empty()
+            && saved_text != text.as_str()
+        {
+            needs_review = true;
+        }
         let mut facts = Vec::new();
         for fact_id in assessment_string_list(&mapping["fact_ids"]) {
             let valid: i64 = sqlx::query_scalar(
@@ -5058,36 +5149,16 @@ pub async fn vulnerability_cases(
     .fetch_all(state.db.pool())
     .await
     .map_err(DatabaseError::from)?;
-    let case_ids = case_rows
-        .iter()
-        .map(|row| row.get::<String, _>("id"))
-        .collect::<Vec<_>>();
-    let mut members_by_case = HashMap::<String, Vec<String>>::new();
-    if !case_ids.is_empty() {
-        let mut member_query = QueryBuilder::<Sqlite>::new(
-            "SELECT case_id, id FROM vulnerabilities WHERE case_id IN (",
-        );
-        let mut separated = member_query.separated(", ");
-        for case_id in &case_ids {
-            separated.push_bind(case_id);
-        }
-        member_query.push(") ORDER BY case_id, id");
-        for member in member_query
-            .build()
-            .fetch_all(state.db.pool())
-            .await
-            .map_err(DatabaseError::from)?
-        {
-            members_by_case
-                .entry(member.get::<String, _>("case_id"))
-                .or_default()
-                .push(member.get::<String, _>("id"));
-        }
-    }
     let mut cases = Vec::new();
     for row in case_rows {
         let case_id: String = row.get("id");
-        let members = members_by_case.remove(&case_id).unwrap_or_default();
+        let members = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM vulnerabilities WHERE case_id = ? ORDER BY id",
+        )
+        .bind(&case_id)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?;
         cases.push(json!({
             "id": case_id,
             "project_id": row.get::<String, _>("project_id"),

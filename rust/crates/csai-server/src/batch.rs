@@ -1,10 +1,8 @@
-use std::collections::HashMap;
-
 use serde::Serialize;
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::Row;
 use uuid::Uuid;
 
-use crate::db::{Database, DatabaseError, sqlite_time_now};
+use crate::db::{Database, DatabaseError, escape_like, sqlite_time_now};
 use crate::scope_guard::{AcceptanceItem, ScopeDiscipline};
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,7 +117,7 @@ impl Database {
         let id = format!(
             "{}-{}",
             chrono::Utc::now().format("%Y%m%d%H%M%S"),
-            &Uuid::new_v4().simple().to_string()[..8]
+            &Uuid::new_v4().simple().to_string()[..16]
         );
         let now = sqlite_time_now();
         let mut transaction = self.pool().begin().await?;
@@ -165,7 +163,7 @@ impl Database {
             if message.trim().is_empty() {
                 continue;
             }
-            let task_id = Uuid::new_v4().simple().to_string()[..8].to_owned();
+            let task_id = Uuid::new_v4().to_string(); // BE-032 完整 UUID
             sqlx::query(
                 "INSERT INTO batch_tasks (id, queue_id, message, status) VALUES (?, ?, ?, 'pending')",
             )
@@ -234,35 +232,19 @@ impl Database {
                  SELECT 1 FROM rbac_resource_assignments ra
                  WHERE ra.user_id = ? AND ra.resource_type = 'batch_task'
                    AND ra.resource_id = q.id
-             )
-             OR (
-                 COALESCE(q.project_id, '') != ''
-                 AND (
-                     EXISTS (
-                         SELECT 1 FROM projects p
-                         WHERE p.id = q.project_id AND COALESCE(p.owner_user_id, '') = ?
-                     )
-                     OR EXISTS (
-                         SELECT 1 FROM rbac_resource_assignments pa
-                         WHERE pa.user_id = ? AND pa.resource_type = 'project'
-                           AND pa.resource_id = q.project_id
-                     )
-                 )
              ))
         "#;
-        let keyword = format!("%{}%", filter.keyword);
+        let keyword = format!("%{}%", escape_like(&filter.keyword)); // BE-046
         let rows = sqlx::query(&format!(
             r#"
             SELECT q.* FROM batch_task_queues q
             WHERE {access}
               AND (? = '' OR ? = 'all' OR q.status = ?)
-              AND (? = '' OR q.title LIKE ? OR COALESCE(q.role, '') LIKE ?)
+              AND (? = '' OR q.title LIKE ? ESCAPE '\' OR COALESCE(q.role, '') LIKE ? ESCAPE '\')
             ORDER BY q.created_at DESC, q.rowid DESC LIMIT ? OFFSET ?
             "#
         ))
         .bind(scope)
-        .bind(user_id)
-        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(&filter.status)
@@ -280,12 +262,10 @@ impl Database {
             SELECT COUNT(*) FROM batch_task_queues q
             WHERE {access}
               AND (? = '' OR ? = 'all' OR q.status = ?)
-              AND (? = '' OR q.title LIKE ? OR COALESCE(q.role, '') LIKE ?)
+              AND (? = '' OR q.title LIKE ? ESCAPE '\' OR COALESCE(q.role, '') LIKE ? ESCAPE '\')
             "#
         ))
         .bind(scope)
-        .bind(user_id)
-        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(&filter.status)
@@ -296,36 +276,21 @@ impl Database {
         .bind(&keyword)
         .fetch_one(self.pool())
         .await?;
-        let queue_ids = rows
-            .iter()
-            .map(|row| row.get::<String, _>("id"))
-            .collect::<Vec<_>>();
-        let mut tasks_by_queue = HashMap::<String, Vec<BatchTask>>::new();
-        if !queue_ids.is_empty() {
-            let mut task_query = QueryBuilder::<Sqlite>::new(
-                "SELECT queue_id, id, message, COALESCE(conversation_id, '') AS conversation_id, status, started_at, completed_at, COALESCE(error, '') AS error, COALESCE(result, '') AS result FROM batch_tasks WHERE queue_id IN (",
-            );
-            let mut separated = task_query.separated(", ");
-            for queue_id in &queue_ids {
-                separated.push_bind(queue_id);
-            }
-            task_query.push(") ORDER BY queue_id, rowid ASC");
-            let task_rows = task_query.build().fetch_all(self.pool()).await?;
-            for task_row in task_rows {
-                let queue_id: String = task_row.get("queue_id");
-                tasks_by_queue
-                    .entry(queue_id)
-                    .or_default()
-                    .push(task_from_row(task_row));
-            }
-        }
         let mut queues = Vec::with_capacity(rows.len());
         for row in rows {
             let id: String = row.get("id");
-            let tasks = tasks_by_queue.remove(&id).unwrap_or_default();
+            let tasks = self.batch_tasks(&id).await?;
             queues.push(queue_from_row(row, tasks));
         }
         Ok((queues, total))
+    }
+
+    async fn batch_tasks(&self, queue_id: &str) -> Result<Vec<BatchTask>, DatabaseError> {
+        Ok(self
+            .get_batch_queue(queue_id)
+            .await?
+            .map(|queue| queue.tasks)
+            .unwrap_or_default())
     }
 
     pub async fn batch_queue_access(
@@ -346,26 +311,10 @@ impl Database {
                        SELECT 1 FROM rbac_resource_assignments ra
                        WHERE ra.user_id = ? AND ra.resource_type = 'batch_task'
                          AND ra.resource_id = q.id
-                   )
-                   OR (
-                       COALESCE(q.project_id, '') != ''
-                       AND (
-                           EXISTS (
-                               SELECT 1 FROM projects p
-                               WHERE p.id = q.project_id AND COALESCE(p.owner_user_id, '') = ?
-                           )
-                           OR EXISTS (
-                               SELECT 1 FROM rbac_resource_assignments pa
-                               WHERE pa.user_id = ? AND pa.resource_type = 'project'
-                                 AND pa.resource_id = q.project_id
-                           )
-                       )
                    ))
             "#,
         )
         .bind(id)
-        .bind(user_id)
-        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .fetch_one(self.pool())
@@ -555,7 +504,7 @@ impl Database {
             UPDATE batch_task_queues
             SET status = 'running', started_at = COALESCE(started_at, ?),
                 completed_at = NULL, last_run_error = ''
-            WHERE id = ? AND status != 'running'
+            WHERE id = ? AND status IN ('pending', 'paused', 'failed')
             "#,
         )
         .bind(&now)
@@ -566,35 +515,28 @@ impl Database {
         Ok(result > 0)
     }
 
-    pub async fn recover_interrupted_batch_queue(
-        &self,
-        queue_id: &str,
-        reason: &str,
-    ) -> Result<u64, DatabaseError> {
-        let now = sqlite_time_now();
-        let mut transaction = self.pool().begin().await?;
-        let recovered = sqlx::query(
-            r#"
-            UPDATE batch_tasks
-            SET status = 'failed', completed_at = ?, error = ?
-            WHERE queue_id = ? AND status = 'running'
-            "#,
+    /// BE-050: 单条执行先 CAS 占用队列（置 running），与整队启动/cron
+    /// claim 互斥；完成时只暂停自己占用的 running 队列，不误停他人启动的队列。
+    pub async fn begin_single_batch_task(&self, id: &str) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query(
+            "UPDATE batch_task_queues SET status = 'running', completed_at = NULL, last_run_error = '' WHERE id = ? AND status != 'running'",
         )
-        .bind(&now)
-        .bind(reason)
-        .bind(queue_id)
-        .execute(&mut *transaction)
+        .bind(id)
+        .execute(self.pool())
         .await?
-        .rows_affected();
-        sqlx::query(
-            "UPDATE batch_task_queues SET last_run_error = ? WHERE id = ? AND status = 'running'",
+        .rows_affected()
+            > 0)
+    }
+
+    pub async fn pause_running_batch_queue(&self, id: &str) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query(
+            "UPDATE batch_task_queues SET status = 'paused' WHERE id = ? AND status = 'running'",
         )
-        .bind(reason)
-        .bind(queue_id)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(recovered)
+        .bind(id)
+        .execute(self.pool())
+        .await?
+        .rows_affected()
+            > 0)
     }
 
     pub async fn pause_batch_queue(&self, id: &str) -> Result<bool, DatabaseError> {
@@ -613,9 +555,9 @@ impl Database {
         id: &str,
         status: &str,
         error: &str,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<bool, DatabaseError> {
         let now = sqlite_time_now();
-        sqlx::query(
+        Ok(sqlx::query(
             r#"
             UPDATE batch_task_queues
             SET status = ?, completed_at = ?, last_run_error = ?
@@ -627,8 +569,9 @@ impl Database {
         .bind(error)
         .bind(id)
         .execute(self.pool())
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected()
+            > 0)
     }
 
     pub async fn reset_batch_queue(&self, id: &str) -> Result<bool, DatabaseError> {
@@ -672,7 +615,7 @@ impl Database {
                 "task message must not be empty".into(),
             ));
         }
-        let id = Uuid::new_v4().simple().to_string()[..8].to_owned();
+        let id = Uuid::new_v4().to_string(); // BE-032
         sqlx::query(
             "INSERT INTO batch_tasks (id, queue_id, message, status) VALUES (?, ?, ?, 'pending')",
         )
@@ -738,12 +681,27 @@ impl Database {
                 "batch queue is still running".into(),
             ));
         }
-        Ok(sqlx::query("DELETE FROM batch_task_queues WHERE id = ?")
+        // 同事务删队列并回退引用它的业务逻辑用例：状态回待执行、
+        // 清 converted_ref，避免用例仍显示「已转任务」指向已删队列。
+        let mut tx = self.pool().begin().await?;
+        let deleted = sqlx::query("DELETE FROM batch_task_queues WHERE id = ?")
             .bind(id)
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await?
             .rows_affected()
-            > 0)
+            > 0;
+        if deleted {
+            sqlx::query(
+                "UPDATE logic_test_cases SET status = 'ready', converted_ref = '', \
+                 updated_at = ? WHERE status = 'converted_task' AND converted_ref = ?",
+            )
+            .bind(sqlite_time_now())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     pub async fn pending_batch_tasks(
@@ -770,16 +728,17 @@ impl Database {
         .collect())
     }
 
-    pub async fn mark_batch_task_running(&self, task_id: &str) -> Result<bool, DatabaseError> {
+    pub async fn mark_batch_task_running(&self, queue_id: &str, task_id: &str) -> Result<bool, DatabaseError> {
         Ok(sqlx::query(
             r#"
             UPDATE batch_tasks
             SET status = 'running', started_at = ?, completed_at = NULL,
                 error = '', result = ''
-            WHERE id = ? AND status != 'running'
+            WHERE queue_id = ? AND id = ? AND status IN ('pending', 'cancelled')
             "#,
         )
         .bind(sqlite_time_now())
+        .bind(queue_id)
         .bind(task_id)
         .execute(self.pool())
         .await?
@@ -819,7 +778,7 @@ impl Database {
             UPDATE batch_tasks
             SET status = 'pending', started_at = NULL, completed_at = NULL,
                 error = '', result = '', conversation_id = NULL
-            WHERE queue_id = ? AND id = ?
+            WHERE queue_id = ? AND id = ? AND status != 'running'
             "#,
         )
         .bind(queue_id)
@@ -833,18 +792,19 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_batch_task(
         &self,
+        queue_id: &str,
         task_id: &str,
         status: &str,
         conversation_id: &str,
         result: &str,
         error: &str,
-    ) -> Result<(), DatabaseError> {
-        sqlx::query(
+    ) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query(
             r#"
             UPDATE batch_tasks
             SET status = ?, conversation_id = NULLIF(?, ''), result = ?,
                 error = ?, completed_at = ?
-            WHERE id = ?
+            WHERE queue_id = ? AND id = ? AND status = 'running'
             "#,
         )
         .bind(status)
@@ -852,10 +812,12 @@ impl Database {
         .bind(result)
         .bind(error)
         .bind(sqlite_time_now())
+        .bind(queue_id)
         .bind(task_id)
         .execute(self.pool())
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected()
+            > 0)
     }
 }
 

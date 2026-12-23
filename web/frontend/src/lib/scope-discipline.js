@@ -42,11 +42,9 @@ if (!entry) return { error: '为空'};
 if (/\s/.test(entry)) return { error: '包含空白字符'};
 if (entry === '*' || entry === '*.*') return { error: '不接受全通配范围'};
 if (!entry.includes('://') && entry.includes('/')) {
-const parts = entry.split('/');
-const [addr, prefix] = parts;
+const [addr, prefix] = entry.split('/');
 const ip = parseIpv4(addr);
 if (ip!== null) {
-if (parts.length!== 2) return { error: 'CIDR 前缀长度不合法'};
 const bits = Number(prefix);
 if (!Number.isInteger(bits) || bits < 0 || bits > 32) {
 return { error: 'CIDR 前缀长度不合法'};
@@ -161,7 +159,7 @@ const push = candidate => {
 const normalized = normalizeEntry(candidate);
 if (!parseTarget(normalized).error &&!out.includes(normalized)) out.push(normalized);
 };
-for (const raw of String(text || '').split(/[\s"'`<>[\]{}()|，。；：、（）【】]+/)) {
+for (const raw of String(text || '').split(/[\s"'`<>[\]{}()|，。；：、（）]+/)) {
 const token = raw.replace(/^[,;:!?…·]+/, '').replace(/[.,;:!?]+$/, '');
 if (!token || token.includes('@')) continue;
 if (token.includes('://')) { push(token); continue;}
@@ -189,7 +187,7 @@ return out;
 
 export function missingAcceptance(items) {
 if (!items?.length) return ['尚未设置目标验收标准'];
-return items.filter(item =>!item.achieved).map(item => item.text);
+return items.filter(item =>!item.achieved).map(item => item.text || item.criterion || item.title || '未命名验收条目'); // R6 明细不为空
 }
 
 export function emptyDiscipline() {
@@ -207,7 +205,7 @@ typeof item === 'string'
 ? { id: `a${index + 1}`, text: item, achieved: false, evidenceNote: ''}
 : {
 id: item.id || `a${index + 1}`,
-text: item.text || '',
+text: item.text || item.criterion || item.title || item.name || '',
 achieved: Boolean(item.achieved),
 evidenceNote: item.evidenceNote?? item.evidence_note?? '',
 achievedBy: item.achievedBy?? item.achieved_by?? '',
@@ -280,8 +278,8 @@ if (!Number.isFinite(time) || time < 0 || time > 43200) {
 errors.timeBudgetMinutes = '时间预算需在 0–43200 分钟之间（0 表示未设置）';
 }
 const cost = Number(form.costBudgetYuan);
-if (!Number.isFinite(cost) || cost < 0 || cost > 100000000) {
-  errors.costBudgetYuan = '花费预算需在 0–100000000 元之间（0 表示未设置）';
+if (!Number.isFinite(cost) || cost < 0) {
+errors.costBudgetYuan = '花费预算不能为负数（0 表示未设置）';
 }
 const outside = targets.length? outOfScopeTargets(texts, targets): [];
 if (outside.length) {

@@ -561,6 +561,9 @@ export function DetailDrawer({ target, channels, canManage, onClose, onChanged }
   const [llmTouched, setLlmTouched] = useState(false);
   const [restartBanner, setRestartBanner] = useState(false);
   const logBoxRef = useRef(null);
+  const [followLog, setFollowLog] = useState(true); // BUG-40 上翻看历史不劫持滚动
+  const [logRetry, setLogRetry] = useState(0);
+  const logAttemptsRef = useRef(0);
 
   useEffect(() => {
     if (target) setTab(target.tab || 'overview');
@@ -598,23 +601,46 @@ export function DetailDrawer({ target, channels, canManage, onClose, onChanged }
     if (!installId || tab !== 'logs' || !canManage) return undefined;
     let active = true;
     let stop = null;
-    setLogs([]);
+    let retryTimer = null;
+    if (logRetry === 0) { setLogs([]); logAttemptsRef.current = 0; }
     setLogError(null);
     (async () => {
       try {
         const initial = await pluginApi.readLogs(installId, 0, 200);
         if (!active) return;
-        setLogs(Array.isArray(initial?.items) ? initial.items : []);
+        const items = Array.isArray(initial?.items) ? initial.items : [];
+        setLogs(items);
+        // BUG-40: 无 next_cursor 时 SSE 从 0 重放会与历史重复——用多重集
+        // 吞掉与历史逐条相同的重放条目（同文案多条按计数逐一抵扣）。
+        const replay = new Map();
+        if (!initial?.next_cursor) {
+          for (const item of items) {
+            const key = `${item.cursor ?? item.id ?? ''}|${item.created_at || ''}|${item.line || ''}`;
+            replay.set(key, (replay.get(key) || 0) + 1);
+          }
+        }
         setStreaming(true);
         stop = streamPluginLogs(installId, {
           after: initial?.next_cursor || 0,
           onEntry: entry => {
-            if (active) setLogs(prev => [...prev.slice(-499), entry]);
+            if (!active) return;
+            const key = `${entry.cursor ?? entry.id ?? ''}|${entry.created_at || ''}|${entry.line || ''}`;
+            const left = replay.get(key) || 0;
+            if (left > 0) { replay.set(key, left - 1); return; }
+            logAttemptsRef.current = 0;
+            setLogs(prev => [...prev.slice(-499), entry]);
           },
           onClose: () => { if (active) setStreaming(false); },
           onError: err => {
-            if (active) {
-              setStreaming(false);
+            if (!active) return;
+            setStreaming(false);
+            // BUG-40: 断线自动重连（退避 1/2/4/8/16s，最多 5 次），与 C2 策略一致。
+            logAttemptsRef.current += 1;
+            if (logAttemptsRef.current <= 5) {
+              setLogError(new Error(`日志流已断开，正在自动重连（第 ${logAttemptsRef.current} 次）…`));
+              retryTimer = setTimeout(() => { if (active) setLogRetry(v => v + 1); },
+                Math.min(16000, 1000 * 2 ** (logAttemptsRef.current - 1)));
+            } else {
               setLogError(err);
             }
           }
@@ -625,15 +651,16 @@ export function DetailDrawer({ target, channels, canManage, onClose, onChanged }
     })();
     return () => {
       active = false;
+      clearTimeout(retryTimer);
       stop?.();
       setStreaming(false);
     };
-  }, [installId, tab, canManage]);
+  }, [installId, tab, canManage, logRetry]);
 
   useEffect(() => {
     const el = logBoxRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [logs]);
+    if (el && followLog) el.scrollTop = el.scrollHeight;
+  }, [logs, followLog]);
 
   const llmNumError = (value, label) => (
     value === '' || value === null || value === undefined
@@ -791,8 +818,17 @@ export function DetailDrawer({ target, channels, canManage, onClose, onChanged }
                     {logError ? (
                       <Alert tone="error">{pluginErrorText(logError, '日志加载失败')}</Alert>
                     ) : null}
+                    {!followLog ? (
+                      <div style={{ marginBottom: 8 }}>
+                        <Button size="sm" onClick={() => setFollowLog(true)}>回到底部并跟随新日志</Button>
+                      </div>
+                    ) : null}
                     <div ref={logBoxRef} className="json-view"
-                      style={{ maxHeight: '55vh', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                      onScroll={e => {
+                        const el = e.currentTarget;
+                        setFollowLog(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
+                      }}
+                      style={{ maxHeight: '55vh', overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
                       {logs.length
                         ? logs.map(item => `[${item.created_at || ''}] ${item.line}`).join('\n')
                         : '暂无日志输出'}

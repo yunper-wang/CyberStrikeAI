@@ -6,10 +6,13 @@ import { Tag } from '../../components/ui.jsx';
 export function useResource(loader, deps = [], { pollMs = 0 } = {}) {
   const [state, setState] = useState({ data: null, loading: true, error: null });
   const seq = useRef(0);
+  const inFlight = useRef(false); // BUG-24 轮询不重叠
   const loaderRef = useRef(loader);
   loaderRef.current = loader;
   const reload = useCallback(async (silent = false) => {
+    if (silent && inFlight.current) return null; // BUG-24 慢请求不叠加
     const mine = ++seq.current;
+    inFlight.current = true;
     if (!silent) setState(s => ({ ...s, loading: true }));
     try {
       const data = await loaderRef.current();
@@ -18,13 +21,15 @@ export function useResource(loader, deps = [], { pollMs = 0 } = {}) {
     } catch (error) {
       if (mine === seq.current) setState(s => ({ ...s, loading: false, error }));
       return null;
+    } finally {
+      if (mine === seq.current) inFlight.current = false;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
   useEffect(() => { reload(); }, [reload]);
   useEffect(() => {
     if (!pollMs) return undefined;
-    const timer = setInterval(() => reload(true), pollMs);
+    const timer = setInterval(() => { if (!document.hidden) reload(true); }, pollMs); // BUG-24 后台不轮询
     return () => clearInterval(timer);
   }, [pollMs, reload]);
   return { ...state, reload };
@@ -35,9 +40,7 @@ export function listOf(payload, key) {
   if (Array.isArray(payload)) return payload;
   if (!payload || typeof payload !== 'object') return [];
   if (key && Array.isArray(payload[key])) return payload[key];
-  for (const value of Object.values(payload)) {
-    if (Array.isArray(value)) return value;
-  }
+  // BUG-25 不猜首个数组字段：契约变化显式空列表而非静默错数据
   return [];
 }
 

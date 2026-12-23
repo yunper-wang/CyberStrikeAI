@@ -599,16 +599,22 @@ const LANGUAGES = [
 ];
 
 function applyLanguage(lang) {
-  try { localStorage.setItem(LANG_KEY, lang); } catch { /* ignore */ }
-  document.documentElement.lang = lang;
-  document.dir = lang === 'ar-SA' ? 'rtl' : 'ltr';
-  window.dispatchEvent(new CustomEvent('csai:languagechange', { detail: { lang } }));
+  // BUG-31 无语言包时不翻转 RTL 镜像中文界面；只存偏好并广播
+  const valid = LANGUAGES.some(l => l.value === lang) ? lang : 'zh-CN';
+  try { localStorage.setItem(LANG_KEY, valid); } catch { /* ignore */ }
+  document.documentElement.lang = valid;
+  document.dir = 'ltr';
+  window.dispatchEvent(new CustomEvent('csai:languagechange', { detail: { lang: valid } }));
+  return valid;
 }
 
 export function AppearanceSection() {
   const { preference: theme, setPreference: setTheme } = useTheme();
   const [lang, setLang] = useState(() => {
-    try { return localStorage.getItem(LANG_KEY) || 'zh-CN'; } catch { return 'zh-CN'; }
+    try {
+      const stored = localStorage.getItem(LANG_KEY) || 'zh-CN';
+      return LANGUAGES.some(l => l.value === stored) ? stored : 'zh-CN'; // BUG-31 旧值校验
+    } catch { return 'zh-CN'; }
   });
 
   return (
@@ -619,12 +625,9 @@ export function AppearanceSection() {
             options={THEME_OPTIONS}
             onChange={e => setTheme(e.target.value)} />
         </Field>
-        <Field label="界面语言" hint="阿拉伯语将切换为从右到左布局，偏好保存在本机浏览器。">
+        <Field label="界面语言" hint="语言包未接入前界面仍为简体中文，偏好保存在本机浏览器。">
           <Select value={lang} options={LANGUAGES}
-            onChange={e => {
-              setLang(e.target.value);
-              applyLanguage(e.target.value);
-            }} />
+            onChange={e => setLang(applyLanguage(e.target.value))} />
         </Field>
       </div>
       <Alert tone="info">

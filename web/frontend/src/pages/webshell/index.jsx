@@ -58,7 +58,7 @@ export default function WebshellPage() {
   const toast = useToast();
   const { hasPermission } = useAuth();
   const canWrite = hasPermission('webshell:write');
-  const canDelete = hasPermission('webshell:delete') || canWrite;
+  const canDelete = hasPermission('webshell:delete');
   const [query, patchQuery] = useQuery();
   const selectedId = query.id || '';
   const activeTab = TABS.some(t => t.key === query.tab) ? query.tab : 'terminal';
@@ -81,6 +81,9 @@ export default function WebshellPage() {
   const [history, setHistory] = useState([]);
   const rawStateRef = useRef({});
   const persistTimerRef = useRef(null);
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  useEffect(() => () => { if (persistTimerRef.current) clearTimeout(persistTimerRef.current); }, []);
   const [queuedRun, setQueuedRun] = useState(null);
 
   const load = useCallback(async () => {
@@ -119,12 +122,17 @@ export default function WebshellPage() {
   const persist = useCallback((nextMemo, nextHistory) => {
     if (!canWrite || !selectedId) return;
     if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+    // BUG-08: 快照绑定发起时的连接与 rawState，切连接后不写错连接。
+    const targetId = selectedId;
+    const baseState = rawStateRef.current;
     persistTimerRef.current = setTimeout(() => {
-      const state = { ...rawStateRef.current, memo: nextMemo, commands: nextHistory };
-      rawStateRef.current = state;
-      saveConnectionState(selectedId, state).catch(() => { /* 持久化失败不打断操作 */ });
+      const state = { ...baseState, memo: nextMemo, commands: nextHistory };
+      if (String(selectedIdRef.current) === String(targetId)) rawStateRef.current = state;
+      saveConnectionState(targetId, state).catch(err => {
+        toast.error(errorMessage(err, '备忘/历史保存失败，刷新后可能丢失'));
+      });
     }, 700);
-  }, [canWrite, selectedId]);
+  }, [canWrite, selectedId, toast]);
 
   useEffect(() => {
     let cancelled = false;

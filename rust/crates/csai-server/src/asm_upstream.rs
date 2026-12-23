@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -460,9 +460,46 @@ fn arl_response_error(payload: &Value) -> Result<(), UpstreamError> {
     Err(UpstreamError::api(code, message))
 }
 
-fn arl_token_cache() -> &'static Mutex<HashMap<String, String>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// BE-047: token 缓存带 TTL 与容量上限，旧条目不无限累积。
+const ARL_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
+const ARL_TOKEN_CACHE_MAX: usize = 64;
+
+fn arl_token_cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn arl_cache_get(key: &str) -> Option<String> {
+    let mut cache = arl_token_cache().lock().ok()?;
+    let now = Instant::now();
+    cache.retain(|_, (_, at)| now.duration_since(*at) < ARL_TOKEN_TTL);
+    cache.get(key).map(|(token, _)| token.clone())
+}
+
+fn arl_cache_put(key: String, token: String) {
+    if let Ok(mut cache) = arl_token_cache().lock() {
+        let now = Instant::now();
+        cache.retain(|_, (_, at)| now.duration_since(*at) < ARL_TOKEN_TTL);
+        if cache.len() >= ARL_TOKEN_CACHE_MAX
+            && !cache.contains_key(&key)
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(key, (token, now));
+    }
+}
+
+/// BE-047: 仅幂等方法可在 401 刷新 token 后重试；非幂等 POST 等
+/// 响应歧义时不重发，避免重复创建任务。
+fn method_is_idempotent(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS
+    )
 }
 
 fn arl_token_key(connection: &ResourceConnection) -> String {
@@ -515,10 +552,8 @@ async fn arl_token(
         return Err(UpstreamError::new("ARL username or password is empty"));
     }
     let key = arl_token_key(connection);
-    if let Ok(cache) = arl_token_cache().lock()
-        && let Some(token) = cache.get(&key)
-    {
-        return Ok(token.clone());
+    if let Some(token) = arl_cache_get(&key) {
+        return Ok(token);
     }
     let payload = arl_request(
         client,
@@ -539,9 +574,7 @@ async fn arl_token(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| UpstreamError::new("ARL login response did not contain data.token"))?;
-    if let Ok(mut cache) = arl_token_cache().lock() {
-        cache.insert(key, token.to_owned());
-    }
+    arl_cache_put(key, token.to_owned());
     Ok(token.to_owned())
 }
 
@@ -566,7 +599,11 @@ async fn arl_authenticated_request(
     .await
     {
         Ok(payload) => Ok(payload),
-        Err(error) if error.unauthorized() && connection.auth_type != "api_key" => {
+        Err(error)
+            if error.unauthorized()
+                && connection.auth_type != "api_key"
+                && method_is_idempotent(&method) =>
+        {
             if let Ok(mut cache) = arl_token_cache().lock() {
                 cache.remove(&arl_token_key(connection));
             }
@@ -5425,4 +5462,27 @@ async fn scopesentry_manage_task(
         "action": action,
         "response": payload,
     }))
+}
+
+#[cfg(test)]
+mod be047_tests {
+    use super::*;
+
+    #[test]
+    fn only_idempotent_methods_retry_after_401() {
+        assert!(method_is_idempotent(&Method::GET));
+        assert!(method_is_idempotent(&Method::PUT));
+        assert!(method_is_idempotent(&Method::DELETE));
+        assert!(!method_is_idempotent(&Method::POST));
+        assert!(!method_is_idempotent(&Method::PATCH));
+    }
+
+    #[test]
+    fn token_cache_is_capped() {
+        for i in 0..(ARL_TOKEN_CACHE_MAX + 20) {
+            arl_cache_put(format!("be047-{i}"), "tok".into());
+        }
+        let len = arl_token_cache().lock().unwrap().len();
+        assert!(len <= ARL_TOKEN_CACHE_MAX, "cache len {len}");
+    }
 }

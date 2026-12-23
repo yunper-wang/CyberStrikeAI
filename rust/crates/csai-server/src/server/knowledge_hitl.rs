@@ -505,6 +505,15 @@ pub(super) async fn decide_hitl_interrupt(
         payload.decision.trim().to_ascii_lowercase().as_str(),
         "approve" | "approved" | "allow"
     );
+    // BE-035: 非全局范围用户不能批准自己会话的敏感工具（自审批）；拒绝不受限
+    if approved && authenticated.0.scope != "all" {
+        let owner = state.db.conversation_owner(&item.conversation_id).await?;
+        if !owner.is_empty() && owner == authenticated.0.user.id {
+            return Err(ApiError::Forbidden(
+                "不能批准自己发起的敏感工具调用，请由其他审批人处理".into(),
+            ));
+        }
+    }
     let mut effective_arguments = payload.edited_arguments.clone();
     if approved
         && let Some(snapshot) = item.payload.get("scriptSnapshot").and_then(|value| {
@@ -544,6 +553,7 @@ pub(super) async fn decide_hitl_interrupt(
             payload.comment.trim(),
             payload.edited_arguments.as_ref(),
             approved.then_some(effective_arguments.as_ref()).flatten(),
+            &format!("human:{}", authenticated.0.user.id),
         )
         .await?
     {
@@ -582,7 +592,7 @@ pub(super) async fn dismiss_hitl_interrupt(
         .await?
         .ok_or_else(|| ApiError::NotFound("hitl interrupt not found".into()))?;
     ensure_conversation_access(&state, &authenticated.0, &item.conversation_id).await?;
-    if !state.db.dismiss_hitl_interrupt(interrupt_id).await? {
+    if !state.db.dismiss_hitl_interrupt(interrupt_id, &format!("human:{}", authenticated.0.user.id)).await? {
         return Err(ApiError::NotFound(
             "interrupt not found or already resolved".into(),
         ));

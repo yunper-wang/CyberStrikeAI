@@ -14,13 +14,23 @@ export function setAuthToken(token) { currentToken = token || null; }
 export function getAuthToken() { return currentToken; }
 
 /** 读本地会话；token 缺失或已过期视为未登录。 */
+export function isValidExpiry(expiresAt) {
+  if (!expiresAt) return false;
+  const t = new Date(expiresAt).getTime();
+  return Number.isFinite(t) && t > Date.now();
+}
+
 export function readStoredAuth() {
   try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+    // BUG-02: 令牌只存 sessionStorage（标签页级），并清除旧版 localStorage 残留。
+    try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch { /* ignore */ }
+    const raw = sessionStorage.getItem(AUTH_STORAGE_KEY);
     if (!raw) return null;
     const session = JSON.parse(raw);
-    if (!session?.token || !session?.expiresAt) return null;
-    if (new Date(session.expiresAt).getTime() <= Date.now()) return null;
+    if (!session?.token || !isValidExpiry(session.expiresAt)) {
+      sessionStorage.removeItem(AUTH_STORAGE_KEY);
+      return null;
+    }
     return session;
   } catch {
     return null;
@@ -29,9 +39,22 @@ export function readStoredAuth() {
 
 export function writeStoredAuth(session) {
   try {
-    if (session) localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
-    else localStorage.removeItem(AUTH_STORAGE_KEY);
+    try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch { /* ignore */ }
+    if (session) sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
+    else sessionStorage.removeItem(AUTH_STORAGE_KEY);
   } catch { /* 存储不可用时静默，内存态仍可用 */ }
+}
+
+// BUG-22 统一上传上限与按大小放宽超时（默认 60s 对大文件不够）
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+export function assertUploadSize(file, maxBytes = MAX_UPLOAD_BYTES) {
+  if (file && file.size > maxBytes) {
+    throw new Error(`文件「${file.name || '未命名'}」超过上传上限 ${Math.round(maxBytes / 1024 / 1024)} MB，请拆分后重试`);
+  }
+}
+export function uploadTimeoutMs(file) {
+  const mb = (file?.size || 0) / 1024 / 1024;
+  return Math.min(600000, Math.max(60000, Math.round(60000 + mb * 5000)));
 }
 
 export class ApiError extends Error {
@@ -70,7 +93,22 @@ export function errorMessage(error, fallback = '操作失败，请稍后重试',
     const mapped = code ? formatCode(code) : null;
     if (mapped) return mapped;
   }
-  return error.message || fallback;
+  const message = error.message || fallback;
+  // BUG-R11: 框架层英文报错中文化，不把原始英文直接抛给用户。
+  if (/failed to deserialize query string/i.test(message)) {
+    return '请求参数格式不正确，请刷新页面后重试';
+  }
+  if (/api route not found/i.test(message)) return '接口不存在或后端版本较旧，请更新后重试';
+  // 已删队列/子任务（如用例转任务后队列被删）不裸露英文。
+  if (/batch queue not found/i.test(message)) {
+    return '该任务队列已删除或不存在，请刷新页面后重试';
+  }
+  if (/batch task not found/i.test(message)) {
+    return '该子任务已删除或不存在（或正在运行），请刷新页面后重试';
+  }
+  if (/batch queue is still running/i.test(message)) return '队列运行中，不能删除';
+  if (/^failed to fetch$/i.test(message.trim())) return '网络请求失败，请检查连接后重试';
+  return message;
 }
 
 export function errorProp(error, fallback) {
@@ -226,7 +264,8 @@ export async function downloadFile(path, { query, filename, method = 'GET', body
  * 消费 SSE 响应体：逐行 `data: <JSON>`，`data: [DONE]` 结束；
  * 空行/非 data 行/坏 JSON 静默忽略（与旧协议一致）。
  */
-export async function consumeEventStream(response, onEvent) {
+export const SSE_IDLE_TIMEOUT_MS = 90000;
+export async function consumeEventStream(response, onEvent, idleTimeoutMs = SSE_IDLE_TIMEOUT_MS) {
   if (!response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -241,7 +280,19 @@ export async function consumeEventStream(response, onEvent) {
     return false;
   };
   for (;;) {
-    const { done, value } = await reader.read();
+    let idleTimer = null;
+    const readPromise = reader.read();
+    const { done, value } = idleTimeoutMs > 0
+      ? await Promise.race([
+        readPromise,
+        new Promise((_, reject) => {
+          idleTimer = setTimeout(() => {
+            reject(new ApiError('流式连接长时间无数据，已断开，请重试', { status: 0 }));
+            reader.cancel().catch(() => {});
+          }, idleTimeoutMs);
+        })
+      ]).finally(() => clearTimeout(idleTimer))
+      : await readPromise;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let idx;

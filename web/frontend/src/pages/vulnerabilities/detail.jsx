@@ -3,7 +3,7 @@ import { api, downloadFile, errorMessage } from '../../lib/http.js';
 import { navigate } from '../../lib/router.js';
 import { formatNumber, formatTime } from '../../lib/format.js';
 import {
-  Button, Drawer, ErrorState, Field, JsonView, MarkdownView, Select, SeverityTag,
+  Button, Drawer, ErrorState, Field, JsonView, MarkdownView, Modal, Select, SeverityTag,
   SkeletonRows, Tag, Textarea, copyToClipboard, useToast
 } from '../../components/ui.jsx';
 import {
@@ -258,7 +258,9 @@ export default function VulnDetail({ vulnId, canWrite, onClose, onEdit, onOpenVu
   const toast = useToast();
   const [format, setFormat] = useState('docx');
   const [downloading, setDownloading] = useState(false);
+  const [copyState, setCopyState] = useState(''); // BUG-R9 按钮原地反馈
   const [retestOpen, setRetestOpen] = useState(false);
+  const [manualCopy, setManualCopy] = useState(''); // R9 自动复制失败时手动复制弹窗
   const context = useResource(
     () => api.get(`/vulnerabilities/${enc(vulnId)}/context`), [vulnId]);
   const payload = context.data?.vulnerability?.id === vulnId ? context.data : null;
@@ -299,9 +301,14 @@ export default function VulnDetail({ vulnId, canWrite, onClose, onEdit, onOpenVu
             <Button icon="download" loading={downloading} onClick={download}>下载报告</Button>
           </span>
           <Button icon="copy"
-            onClick={() => copyToClipboard(buildFixTaskText(vuln), toast,
-              '修复任务已复制，可粘贴给 Agent')}>
-            Copy for agent
+            onClick={async () => {
+              const ok = await copyToClipboard(buildFixTaskText(vuln), toast,
+                '修复任务已复制，可粘贴给 Agent');
+              setCopyState(ok ? '已复制 ✓' : '复制失败');
+              if (!ok) setManualCopy(buildFixTaskText(vuln));
+              setTimeout(() => setCopyState(''), 2000);
+            }}>
+            {copyState || '复制给 Agent'}
           </Button>
           {canWrite ? <Button onClick={() => setRetestOpen(true)}>发起复测</Button> : null}
           {canWrite ? (
@@ -478,13 +485,20 @@ export default function VulnDetail({ vulnId, canWrite, onClose, onEdit, onOpenVu
               </div>
             ) : null}
 
-            <LineagePanel vulnId={vuln.id} canWrite={canWrite} />
+            <LineagePanel vulnId={vuln.id} canWrite={canWrite}
+              onChanged={async () => { await context.reload(true); onChanged?.(); }} />
             <RelatedFacts vulnerability={vuln} />
           </>
         )}
       {retestOpen && vuln ? (
         <RetestDrawer vuln={vuln} onClose={() => setRetestOpen(false)} />
       ) : null}
+      <Modal open={Boolean(manualCopy)} title="手动复制修复任务" onClose={() => setManualCopy('')}
+        footer={<Button variant="primary" onClick={() => setManualCopy('')}>关闭</Button>}>
+        <p className="muted small">浏览器拒绝了自动复制（常见于非安全上下文或页面失焦）。文本已全选，按 Ctrl/Cmd+C 复制。</p>
+        <Textarea rows={12} value={manualCopy} readOnly
+          ref={el => { el?.focus(); el?.select(); }} />
+      </Modal>
     </Drawer>
   );
 }

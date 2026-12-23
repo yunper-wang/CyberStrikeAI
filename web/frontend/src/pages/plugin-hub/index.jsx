@@ -93,34 +93,61 @@ export default function PluginHubPage() {
   };
   const closeApp = () => patchQuery({ app: null }, { replace: true });
 
-  /* operation 轮询至终态 */
+  /* operation 轮询至终态（BUG-29 seq 防回退、终态只报一次、连续失败上限） */
+  const opPollRef = useRef({ id: null, seq: 0, failures: 0, notified: false });
   useEffect(() => {
     if (!activeOp?.id || !canManage) return undefined;
     if (activeOp.status !== 'queued' && activeOp.status !== 'running') return undefined;
+    const opId = activeOp.id;
+    if (opPollRef.current.id !== opId) {
+      opPollRef.current = { id: opId, seq: 0, failures: 0, notified: false };
+    }
     const timer = setInterval(async () => {
+      if (document.hidden) return;
+      const seq = ++opPollRef.current.seq;
       try {
-        const latest = await pluginApi.getOperation(activeOp.id);
-        setActiveOp(latest);
-        if (latest.status !== 'queued' && latest.status !== 'running') {
+        const latest = await pluginApi.getOperation(opId);
+        if (seq !== opPollRef.current.seq || opPollRef.current.id !== opId) return;
+        opPollRef.current.failures = 0;
+        setActiveOp(prev => {
+          // 已终态不被慢响应盖回 running
+          if (prev && prev.id === opId
+            && prev.status !== 'queued' && prev.status !== 'running') return prev;
+          return latest;
+        });
+        if (latest.status !== 'queued' && latest.status !== 'running'
+          && !opPollRef.current.notified) {
+          opPollRef.current.notified = true;
+          clearInterval(timer);
           loadAll(true);
           if (latest.status === 'succeeded') {
             toast.success(`${operationKindLabel(latest.kind)}操作已完成`);
           } else if (latest.status === 'failed') {
             if (autoOpenRef.current?.id === String(latest.install_id)) autoOpenRef.current = null;
             toast.error(`${operationKindLabel(latest.kind)}操作失败，请查看插件日志`);
+          } else {
+            toast.warning(`插件操作已结束（状态：${latest.status}）`);
           }
         }
-      } catch { /* 保留上次状态继续轮询 */ }
+      } catch (err) {
+        opPollRef.current.failures += 1;
+        if (opPollRef.current.failures >= 5) {
+          clearInterval(timer);
+          toast.error('插件操作状态查询连续失败，已停止轮询，请刷新页面确认');
+        }
+      }
     }, 1200);
     return () => clearInterval(timer);
-  }, [activeOp, canManage, loadAll, toast]);
+    // 只依赖 op id/status，避免对象每轮重建 interval
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeOp?.id, activeOp?.status, canManage, loadAll, toast]);
 
   /* 过渡态轻量刷新 + 就绪自动进入工作区 */
   const transitioning = installs.some(i =>
     ['installing', 'starting', 'stopping'].includes(i.observed_state));
   useEffect(() => {
     if (!transitioning && !autoOpenRef.current) return undefined;
-    const timer = setInterval(() => loadAll(true), 2000);
+    const timer = setInterval(() => { if (!document.hidden) loadAll(true); }, 2000); // BUG-44
     return () => clearInterval(timer);
   }, [transitioning, loadAll]);
 

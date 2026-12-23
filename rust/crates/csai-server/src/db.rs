@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS rbac_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_rbac_sessions_user ON rbac_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_rbac_sessions_expires ON rbac_sessions(expires_unix);
+-- 登录限流落库（2026-12-23）：原进程内 HashMap 时 --reset-admin-password
+-- 是独立进程，清不掉运行中服务进程的锁定，重置后新密码仍被拒。
+CREATE TABLE IF NOT EXISTS rbac_login_failures (
+    username TEXT PRIMARY KEY,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    window_start INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS chat_upload_owners (
     relative_path TEXT PRIMARY KEY,
     owner_user_id TEXT NOT NULL,
@@ -200,8 +208,6 @@ CREATE TABLE IF NOT EXISTS operation_evidence_bindings (
     note TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(evidence_id, vulnerability_id, role)
 );
-CREATE INDEX IF NOT EXISTS operation_evidence_bindings_vulnerability
-    ON operation_evidence_bindings(vulnerability_id, evidence_id);
 CREATE TRIGGER IF NOT EXISTS operation_evidence_conversation_cleanup
 AFTER DELETE ON conversations BEGIN
     DELETE FROM operation_evidence WHERE conversation_id = OLD.id;
@@ -291,6 +297,8 @@ pub struct UserAuthRow {
     pub roles: Vec<String>,
     pub permissions: Vec<String>,
     pub scope: String,
+    /// BE-012: 每权限的 scope（多角色不串权）。
+    pub permission_scopes: std::collections::BTreeMap<String, String>,
 }
 
 impl Database {
@@ -327,14 +335,117 @@ impl Database {
         sqlx::raw_sql(CORE_COMPAT_SCHEMA)
             .execute(&self.pool)
             .await?;
-        self.ensure_c2_security_columns().await?;
-        self.ensure_vulnerability_verification_columns().await?;
-        self.ensure_batch_scope_columns().await?;
-        self.ensure_methodology_marks().await?;
-        self.ensure_plugin_embed_state().await?;
-        self.migrate_legacy_pi_identifiers().await?;
-        self.recover_interrupted_agent_runs().await?;
+        // BE-033: 迁移版本表 + 并发启动 duplicate column 容忍重试
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+        )
+        .execute(&self.pool)
+        .await?;
+        for attempt in 0..2 {
+            let result = async {
+                self.ensure_c2_security_columns().await?;
+                self.ensure_vulnerability_verification_columns().await?;
+                self.ensure_batch_scope_columns().await?;
+                self.ensure_methodology_marks().await?;
+                self.ensure_business_logic_tables().await?;
+                self.ensure_evidence_graph_tables().await?;
+                self.ensure_engagement_lab_tables().await?;
+                self.ensure_work_order_tables().await?;
+                self.ensure_pentest_ops_tables().await?;
+                self.ensure_plugin_embed_state().await?;
+                self.migrate_legacy_pi_identifiers().await?;
+                Ok::<(), DatabaseError>(())
+            }
+            .await;
+            match result {
+                Ok(()) => break,
+                Err(error) if attempt == 0 && error.to_string().contains("duplicate column") => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        sqlx::query(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)",
+        )
+        .bind(sqlite_time_now())
+        .execute(&self.pool)
+        .await?;
+        // 存量孤儿事实/边启动清理（幂等，见 projects.rs 说明）
+        let (orphan_facts, orphan_edges) = self.cleanup_orphan_project_facts().await?;
+        if orphan_facts > 0 || orphan_edges > 0 {
+            eprintln!(
+                "cleaned {orphan_facts} orphan project facts and {orphan_edges} orphan fact edges"
+            );
+        }
+        // BE-033: 实例租约——已有活跃实例时不回收其 running runs
+        if self.claim_instance_lease().await? {
+            self.recover_interrupted_agent_runs().await?;
+        }
         Ok(())
+    }
+
+    async fn claim_instance_lease(&self) -> Result<bool, DatabaseError> {
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS instance_lease (id INTEGER PRIMARY KEY CHECK (id = 1), instance_id TEXT NOT NULL, heartbeat_at INTEGER NOT NULL);",
+        )
+        .execute(&self.pool)
+        .await?;
+        let instance_id = Uuid::new_v4().to_string();
+        let claimed = Self::try_claim_lease(&self.pool, &instance_id).await?;
+        // 心跳/接管循环：未接管时周期重试，旧实例心跳过期后接管并回收；
+        // 已接管时续租，失去租约即停。
+        let database = self.clone();
+        tokio::spawn(async move {
+            let mut owner = claimed;
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if owner {
+                    let updated = sqlx::query(
+                        "UPDATE instance_lease SET heartbeat_at = ? WHERE id = 1 AND instance_id = ?",
+                    )
+                    .bind(Utc::now().timestamp())
+                    .bind(&instance_id)
+                    .execute(&database.pool)
+                    .await;
+                    match updated {
+                        Ok(result) if result.rows_affected() > 0 => {}
+                        _ => break,
+                    }
+                } else {
+                    match Self::try_claim_lease(&database.pool, &instance_id).await {
+                        Ok(true) => {
+                            owner = true;
+                            let _ = database.recover_interrupted_agent_runs().await;
+                        }
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        Ok(claimed)
+    }
+
+    async fn try_claim_lease(
+        pool: &SqlitePool,
+        instance_id: &str,
+    ) -> Result<bool, DatabaseError> {
+        let now = Utc::now().timestamp();
+        Ok(sqlx::query(
+            r#"
+            INSERT INTO instance_lease(id, instance_id, heartbeat_at) VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET instance_id = excluded.instance_id,
+                                          heartbeat_at = excluded.heartbeat_at
+            WHERE instance_lease.heartbeat_at < excluded.heartbeat_at - 30
+            "#,
+        )
+        .bind(instance_id)
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected()
+            > 0)
     }
 
     async fn recover_interrupted_agent_runs(&self) -> Result<(), DatabaseError> {
@@ -762,6 +873,22 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+        // BE-042: embed ticket/session 绑用户
+        for table in ["plugin_embed_tickets", "plugin_embed_sessions"] {
+            let columns = sqlx::query(&format!("PRAGMA table_info({table})"))
+                .fetch_all(&self.pool)
+                .await?;
+            if !columns
+                .iter()
+                .any(|column| column.get::<String, _>("name") == "user_id")
+            {
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN user_id TEXT NOT NULL DEFAULT ''"
+                ))
+                .execute(&self.pool)
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -882,6 +1009,568 @@ impl Database {
                 marked_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (scope_key, stage_key)
             );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 业务逻辑挖洞（增强第二轮第一批）：链路/节点/边/用例/清单标记表，幂等建表。
+    async fn ensure_business_logic_tables(&self) -> Result<(), DatabaseError> {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE IF NOT EXISTS business_flows (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_business_flows_project
+                ON business_flows(project_id, created_at);
+            CREATE TABLE IF NOT EXISTS business_flow_nodes (
+                id TEXT PRIMARY KEY,
+                flow_id TEXT NOT NULL REFERENCES business_flows(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('endpoint','role','state','step')),
+                name TEXT NOT NULL,
+                method TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                asset_id TEXT NOT NULL DEFAULT '',
+                role_name TEXT NOT NULL DEFAULT '',
+                state_name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'manual',
+                source_ref TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_business_flow_nodes_flow
+                ON business_flow_nodes(flow_id, sort_order);
+            CREATE TABLE IF NOT EXISTS business_flow_edges (
+                id TEXT PRIMARY KEY,
+                flow_id TEXT NOT NULL REFERENCES business_flows(id) ON DELETE CASCADE,
+                source_node_id TEXT NOT NULL REFERENCES business_flow_nodes(id) ON DELETE CASCADE,
+                target_node_id TEXT NOT NULL REFERENCES business_flow_nodes(id) ON DELETE CASCADE,
+                relation TEXT NOT NULL CHECK(relation IN ('depends','allows','transitions','precedes')),
+                condition_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_business_flow_edges_flow
+                ON business_flow_edges(flow_id);
+            CREATE TABLE IF NOT EXISTS logic_test_cases (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                flow_id TEXT NOT NULL DEFAULT '',
+                scenario TEXT NOT NULL,
+                title TEXT NOT NULL,
+                hypothesis TEXT NOT NULL DEFAULT '',
+                expected TEXT NOT NULL DEFAULT '',
+                actual TEXT NOT NULL DEFAULT '',
+                conclusion TEXT NOT NULL DEFAULT 'pending',
+                status TEXT NOT NULL DEFAULT 'draft',
+                target_ref TEXT NOT NULL DEFAULT '',
+                role_context TEXT NOT NULL DEFAULT '',
+                converted_ref TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_logic_test_cases_project
+                ON logic_test_cases(project_id, scenario, conclusion);
+            CREATE TABLE IF NOT EXISTS logic_checklist_marks (
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                scenario TEXT NOT NULL,
+                item_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                marked_by TEXT NOT NULL DEFAULT '',
+                marked_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (project_id, scenario, item_key)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 证据图与独立复核（增强第二轮第二批）：事实版本、能力登记/引用、
+    /// 矛盾校准、独立复核表，幂等建表，存量兼容（不改 application.sql）。
+    async fn ensure_evidence_graph_tables(&self) -> Result<(), DatabaseError> {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE IF NOT EXISTS project_fact_versions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                fact_id TEXT NOT NULL,
+                fact_key TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                category TEXT NOT NULL DEFAULT 'note',
+                summary TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                confidence TEXT NOT NULL DEFAULT 'tentative',
+                change_reason TEXT NOT NULL DEFAULT '',
+                impact_scope TEXT NOT NULL DEFAULT '',
+                changed_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(fact_id, version)
+            );
+            CREATE INDEX IF NOT EXISTS idx_project_fact_versions_fact
+                ON project_fact_versions(fact_id, version);
+            CREATE INDEX IF NOT EXISTS idx_project_fact_versions_project
+                ON project_fact_versions(project_id, created_at);
+            CREATE TABLE IF NOT EXISTS project_capabilities (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('identity','role','endpoint','decryption_chain')),
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'verified'
+                    CHECK(status IN ('verified','stale','revoked')),
+                version INTEGER NOT NULL DEFAULT 1,
+                fact_id TEXT NOT NULL DEFAULT '',
+                fact_key TEXT NOT NULL DEFAULT '',
+                precondition TEXT NOT NULL DEFAULT '',
+                evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, kind, name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_project_capabilities_project
+                ON project_capabilities(project_id, kind, status);
+            CREATE TABLE IF NOT EXISTS project_capability_versions (
+                id TEXT PRIMARY KEY,
+                capability_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'verified',
+                fact_id TEXT NOT NULL DEFAULT '',
+                fact_key TEXT NOT NULL DEFAULT '',
+                precondition TEXT NOT NULL DEFAULT '',
+                evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+                change_reason TEXT NOT NULL DEFAULT '',
+                changed_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(capability_id, version)
+            );
+            CREATE TABLE IF NOT EXISTS capability_references (
+                id TEXT PRIMARY KEY,
+                capability_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                ref_kind TEXT NOT NULL
+                    CHECK(ref_kind IN ('task_queue','deep_assessment','logic_case')),
+                ref_id TEXT NOT NULL,
+                ref_label TEXT NOT NULL DEFAULT '',
+                capability_version INTEGER NOT NULL DEFAULT 1,
+                note TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(capability_id, ref_kind, ref_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_capability_references_ref
+                ON capability_references(ref_kind, ref_id);
+            CREATE TABLE IF NOT EXISTS fact_calibration_tasks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                fact_a_id TEXT NOT NULL,
+                fact_b_id TEXT NOT NULL,
+                context_key TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open'
+                    CHECK(status IN ('open','resolved','dismissed')),
+                resolution TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'auto',
+                created_by TEXT NOT NULL DEFAULT '',
+                resolved_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, fact_a_id, fact_b_id, context_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_fact_calibration_project
+                ON fact_calibration_tasks(project_id, status, created_at);
+            CREATE TABLE IF NOT EXISTS independent_reviews (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL DEFAULT '',
+                vulnerability_id TEXT NOT NULL,
+                verdict TEXT NOT NULL
+                    CHECK(verdict IN ('verified','not_reproduced','needs_evidence')),
+                baseline_fact_id TEXT NOT NULL,
+                negative_control_fact_id TEXT NOT NULL,
+                method TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                reviewer TEXT NOT NULL DEFAULT '',
+                verification_status_after TEXT NOT NULL DEFAULT '',
+                evidence_level_after TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_independent_reviews_vuln
+                ON independent_reviews(vulnerability_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_independent_reviews_project
+                ON independent_reviews(project_id, created_at);
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 源码评审/PoC 对照/路由图谱/流量标记/花费预算（增强第二轮
+    /// 第三批）：幂等建表，存量兼容（不改 application.sql）。
+    async fn ensure_engagement_lab_tables(&self) -> Result<(), DatabaseError> {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE IF NOT EXISTS source_candidates (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                location TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                severity_hint TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                source_kind TEXT NOT NULL DEFAULT 'manual'
+                    CHECK(source_kind IN ('manual','agent','skill','tool')),
+                source_ref TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending','reviewing','decided')),
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_source_candidates_project
+                ON source_candidates(project_id, status, created_at);
+            CREATE TABLE IF NOT EXISTS source_reviews (
+                id TEXT PRIMARY KEY,
+                candidate_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                perspective TEXT NOT NULL CHECK(perspective IN ('advocate','skeptic')),
+                author_kind TEXT NOT NULL DEFAULT 'human'
+                    CHECK(author_kind IN ('human','agent','skill')),
+                author_ref TEXT NOT NULL DEFAULT '',
+                stance TEXT NOT NULL DEFAULT 'uncertain'
+                    CHECK(stance IN ('supports','refutes','uncertain')),
+                argument TEXT NOT NULL DEFAULT '',
+                evidence_ref TEXT NOT NULL DEFAULT '',
+                run_status TEXT NOT NULL DEFAULT 'manual'
+                    CHECK(run_status IN ('manual','pending_run','completed','failed')),
+                model_name TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_source_reviews_candidate
+                ON source_reviews(candidate_id, perspective, created_at);
+            CREATE TABLE IF NOT EXISTS source_verdicts (
+                id TEXT PRIMARY KEY,
+                candidate_id TEXT NOT NULL UNIQUE,
+                project_id TEXT NOT NULL,
+                decision TEXT NOT NULL
+                    CHECK(decision IN ('confirmed','rejected','needs_more')),
+                rationale TEXT NOT NULL DEFAULT '',
+                decided_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS poc_comparisons (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                vulnerability_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'before_after'
+                    CHECK(mode IN ('before_after','with_without')),
+                control_label TEXT NOT NULL DEFAULT '',
+                experiment_label TEXT NOT NULL DEFAULT '',
+                control_result TEXT NOT NULL DEFAULT '',
+                experiment_result TEXT NOT NULL DEFAULT '',
+                control_evidence_ref TEXT NOT NULL DEFAULT '',
+                experiment_evidence_ref TEXT NOT NULL DEFAULT '',
+                verdict TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(verdict IN ('pending','reproduced','fixed','not_reproduced','inconclusive')),
+                verdict_note TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_poc_comparisons_project
+                ON poc_comparisons(project_id, verdict, created_at);
+            CREATE TABLE IF NOT EXISTS app_routes (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                method TEXT NOT NULL DEFAULT 'GET',
+                path TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'page' CHECK(kind IN ('page','api')),
+                title TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'manual'
+                    CHECK(source IN ('asset','tool','manual')),
+                source_ref TEXT NOT NULL DEFAULT '',
+                asset_id TEXT NOT NULL DEFAULT '',
+                tested_status TEXT NOT NULL DEFAULT 'untested'
+                    CHECK(tested_status IN ('untested','tested','finding','not_applicable')),
+                tested_note TEXT NOT NULL DEFAULT '',
+                tested_by TEXT NOT NULL DEFAULT '',
+                tested_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, method, path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_app_routes_project
+                ON app_routes(project_id, kind, tested_status);
+            CREATE TABLE IF NOT EXISTS route_findings (
+                id TEXT PRIMARY KEY,
+                route_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                vulnerability_id TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(route_id, vulnerability_id)
+            );
+            CREATE TABLE IF NOT EXISTS engagement_markers (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                header_name TEXT NOT NULL DEFAULT 'X-CyberStrike-Engagement',
+                marker_value TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS model_prices (
+                model TEXT PRIMARY KEY,
+                currency TEXT NOT NULL DEFAULT 'CNY',
+                input_cents_per_million INTEGER NOT NULL DEFAULT 0,
+                output_cents_per_million INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS project_cost_budgets (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                budget_cents INTEGER NOT NULL DEFAULT 0,
+                currency TEXT NOT NULL DEFAULT 'CNY',
+                warn_percent INTEGER NOT NULL DEFAULT 80,
+                enforcement TEXT NOT NULL DEFAULT 'warn'
+                    CHECK(enforcement IN ('warn','block')),
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 工单化挖洞编排：工单/事件/worker 会话/派单策略表，幂等建表，
+    /// 存量兼容（不改 application.sql）。
+    async fn ensure_work_order_tables(&self) -> Result<(), DatabaseError> {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE IF NOT EXISTS work_orders (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                intent TEXT NOT NULL DEFAULT '',
+                source_kind TEXT NOT NULL DEFAULT 'manual'
+                    CHECK(source_kind IN ('manual','intent','logic_case','fact',
+                        'vulnerability','task_queue','deep_assessment',
+                        'methodology_stage','calibration','proactive')),
+                source_ref TEXT NOT NULL DEFAULT '',
+                source_label TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending_approval'
+                    CHECK(status IN ('pending_approval','ready','running',
+                        'pending_review','completed','rejected')),
+                priority TEXT NOT NULL DEFAULT 'normal'
+                    CHECK(priority IN ('low','normal','high','urgent')),
+                worker_role TEXT NOT NULL DEFAULT 'general',
+                agent_ref TEXT NOT NULL DEFAULT '',
+                target_ref TEXT NOT NULL DEFAULT '',
+                acceptance TEXT NOT NULL DEFAULT '',
+                estimated_minutes INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_cents INTEGER NOT NULL DEFAULT 0,
+                proactive INTEGER NOT NULL DEFAULT 0,
+                dedupe_key TEXT NOT NULL DEFAULT '',
+                result_summary TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_orders_project
+                ON work_orders(project_id, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_work_orders_dedupe
+                ON work_orders(project_id, dedupe_key, status);
+            CREATE TABLE IF NOT EXISTS work_order_events (
+                id TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                from_status TEXT NOT NULL DEFAULT '',
+                to_status TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_order_events_order
+                ON work_order_events(order_id, created_at);
+            CREATE TABLE IF NOT EXISTS work_order_sessions (
+                id TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                session_id TEXT NOT NULL UNIQUE,
+                worker_role TEXT NOT NULL DEFAULT 'general',
+                agent_ref TEXT NOT NULL DEFAULT '',
+                context_summary TEXT NOT NULL DEFAULT '',
+                started_by TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_order_sessions_order
+                ON work_order_sessions(order_id, started_at);
+            CREATE TABLE IF NOT EXISTS work_order_policies (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                accept_mode TEXT NOT NULL DEFAULT 'approval_required'
+                    CHECK(accept_mode IN ('record_only','approval_required','auto_execute')),
+                dispatchers_json TEXT NOT NULL DEFAULT '[]',
+                max_minutes INTEGER NOT NULL DEFAULT 0,
+                max_cost_cents INTEGER NOT NULL DEFAULT 0,
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        // 执行纪律（开源模式借鉴第三批）：四维预算/用量/超限暂停/禁止自批
+        // 幂等补列。存量工单 created_by_username 为空 = 旧记录，禁止自批
+        // 对其不追溯（兼容说明见 work_orders::self_approval_blocked）。
+        for (table, columns) in [
+            (
+                "work_orders",
+                vec![
+                    ("created_by_username", "TEXT NOT NULL DEFAULT ''"),
+                    ("estimated_rounds", "INTEGER NOT NULL DEFAULT 0"),
+                    ("estimated_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("used_rounds", "INTEGER NOT NULL DEFAULT 0"),
+                    ("used_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("used_minutes", "INTEGER NOT NULL DEFAULT 0"),
+                    ("used_cost_cents", "INTEGER NOT NULL DEFAULT 0"),
+                    ("budget_state", "TEXT NOT NULL DEFAULT 'ok'"),
+                    ("budget_pause_reason", "TEXT NOT NULL DEFAULT ''"),
+                ],
+            ),
+            (
+                "work_order_policies",
+                vec![
+                    ("max_rounds", "INTEGER NOT NULL DEFAULT 0"),
+                    ("max_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("separate_approver", "INTEGER NOT NULL DEFAULT 0"),
+                ],
+            ),
+        ] {
+            let existing: Vec<String> =
+                sqlx::query(&format!("PRAGMA table_info({table})"))
+                    .fetch_all(&self.pool)
+                    .await?
+                    .iter()
+                    .map(|column| column.get::<String, _>("name"))
+                    .collect();
+            for (name, definition) in columns {
+                if !existing.iter().any(|column| column == name) {
+                    sqlx::query(&format!(
+                        "ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                    ))
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 攻击任务树/实证门/执行纪律（开源 AI 挖洞模式借鉴，只借模式不抄代码）：
+    /// 任务树节点、八阶段验证清单、执行回执、卡死告警表，幂等建表。
+    async fn ensure_pentest_ops_tables(&self) -> Result<(), DatabaseError> {
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE IF NOT EXISTS attack_tree_nodes (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                parent_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                objective TEXT NOT NULL DEFAULT '',
+                acceptance TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'unexplored'
+                    CHECK(status IN ('unexplored','in_progress','completed',
+                        'disproven','not_applicable')),
+                source_kind TEXT NOT NULL DEFAULT 'manual'
+                    CHECK(source_kind IN ('manual','work_order','logic_case',
+                        'vulnerability','fact')),
+                source_ref TEXT NOT NULL DEFAULT '',
+                source_label TEXT NOT NULL DEFAULT '',
+                result_note TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_attack_tree_project
+                ON attack_tree_nodes(project_id, parent_id, created_at);
+            CREATE TABLE IF NOT EXISTS verification_checks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                subject_kind TEXT NOT NULL
+                    CHECK(subject_kind IN ('vulnerability','work_order')),
+                subject_id TEXT NOT NULL,
+                stage TEXT NOT NULL
+                    CHECK(stage IN ('discovered','reachable','triggerable',
+                        'exploitable','impact','negative_control',
+                        'fix_verified','regression')),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending','passed','failed','not_applicable')),
+                note TEXT NOT NULL DEFAULT '',
+                evidence_ref TEXT NOT NULL DEFAULT '',
+                checked_by TEXT NOT NULL DEFAULT '',
+                checked_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, subject_kind, subject_id, stage)
+            );
+            CREATE INDEX IF NOT EXISTS idx_verification_checks_subject
+                ON verification_checks(project_id, subject_kind, subject_id);
+            CREATE TABLE IF NOT EXISTS execution_receipts (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                work_order_id TEXT NOT NULL DEFAULT '',
+                tool_name TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'completed'
+                    CHECK(status IN ('completed','failed','blocked')),
+                command_hash TEXT NOT NULL,
+                receipt_hash TEXT NOT NULL,
+                policy_version TEXT NOT NULL DEFAULT '',
+                operator TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_execution_receipts_project
+                ON execution_receipts(project_id, created_at);
+            CREATE TABLE IF NOT EXISTS stuck_alerts (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                fingerprint TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                repeat_count INTEGER NOT NULL,
+                threshold INTEGER NOT NULL,
+                arguments_hash TEXT NOT NULL DEFAULT '',
+                mentor_order_id TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(project_id, fingerprint, repeat_count)
+            );
+            CREATE INDEX IF NOT EXISTS idx_stuck_alerts_project
+                ON stuck_alerts(project_id, created_at);
             "#,
         )
         .execute(&self.pool)
@@ -1699,62 +2388,6 @@ impl Database {
         Ok(allowed != 0)
     }
 
-    pub async fn user_can_access_deep_assessment(
-        &self,
-        user_id: &str,
-        scope: &str,
-        assessment_id: &str,
-    ) -> Result<bool, DatabaseError> {
-        if scope == "all" {
-            let exists: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM deep_assessments WHERE id = ?)",
-            )
-            .bind(assessment_id)
-            .fetch_one(&self.pool)
-            .await?;
-            return Ok(exists != 0);
-        }
-        let allowed: i64 = sqlx::query_scalar(
-            r#"
-            SELECT EXISTS(
-                SELECT 1 FROM deep_assessments t
-                WHERE t.id = ?
-                  AND (
-                      COALESCE(t.owner_user_id, '') = ?
-                      OR EXISTS (
-                          SELECT 1 FROM rbac_resource_assignments r
-                          WHERE r.user_id = ? AND r.resource_type = 'deep_assessment'
-                            AND r.resource_id = t.id
-                      )
-                      OR (
-                          COALESCE(t.project_id, '') != ''
-                          AND (
-                              EXISTS (
-                                  SELECT 1 FROM projects p
-                                  WHERE p.id = t.project_id
-                                    AND COALESCE(p.owner_user_id, '') = ?
-                              )
-                              OR EXISTS (
-                                  SELECT 1 FROM rbac_resource_assignments pa
-                                  WHERE pa.user_id = ? AND pa.resource_type = 'project'
-                                    AND pa.resource_id = t.project_id
-                              )
-                          )
-                      )
-                  )
-            )
-            "#,
-        )
-        .bind(assessment_id)
-        .bind(user_id)
-        .bind(user_id)
-        .bind(user_id)
-        .bind(user_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(allowed != 0)
-    }
-
     async fn validate_active_project(&self, project_id: &str) -> Result<(), DatabaseError> {
         let status = sqlx::query_scalar::<_, String>("SELECT status FROM projects WHERE id = ?")
             .bind(project_id)
@@ -1867,19 +2500,23 @@ impl Database {
             .iter()
             .map(|role| role.get::<String, _>("name"))
             .collect::<Vec<_>>();
-        let scope = if role_rows
-            .iter()
-            .any(|role| role.get::<String, _>("scope") == "all")
+        // BE-012: 通用 scope 仅当全部角色均为 all 时才 all；混合角色 fail-closed 为 assigned，
+        // 各权限的真实 scope 见 permission_scopes。
+        let scope = if !role_rows.is_empty()
+            && role_rows
+                .iter()
+                .all(|role| role.get::<String, _>("scope") == "all")
         {
             "all"
         } else {
             "assigned"
         };
-        let permissions = sqlx::query_scalar::<_, String>(
+        let permission_rows = sqlx::query(
             r#"
-            SELECT DISTINCT rp.permission_key
+            SELECT rp.permission_key, COALESCE(r.scope, 'assigned') AS scope
             FROM rbac_role_permissions rp
             JOIN rbac_user_roles ur ON ur.role_id = rp.role_id
+            JOIN rbac_roles r ON r.id = rp.role_id
             WHERE ur.user_id = ?
             ORDER BY rp.permission_key
             "#,
@@ -1887,6 +2524,24 @@ impl Database {
         .bind(&user_id)
         .fetch_all(&self.pool)
         .await?;
+        let rank = |scope: &str| match scope {
+            "all" => 2,
+            "assigned" => 1,
+            _ => 0,
+        };
+        let mut permission_scopes: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for row in &permission_rows {
+            let permission = row.get::<String, _>("permission_key");
+            let scope = row.get::<String, _>("scope");
+            let entry = permission_scopes
+                .entry(permission)
+                .or_insert_with(|| scope.clone());
+            if rank(&scope) > rank(entry) {
+                *entry = scope;
+            }
+        }
+        let permissions = permission_scopes.keys().cloned().collect::<Vec<_>>();
         Ok(UserAuthRow {
             id: user_id,
             username,
@@ -1896,6 +2551,7 @@ impl Database {
             roles,
             permissions,
             scope: scope.into(),
+            permission_scopes,
         })
     }
 
@@ -2056,14 +2712,81 @@ impl Database {
         &self,
         password_hash: &str,
     ) -> Result<bool, DatabaseError> {
+        // 不限 is_builtin（admin 可能被重建为普通用户，旧口径更新不到却报
+        // 成功）；重置同时重新启用并恢复内置标记，避免禁用态下新密码仍被拒
+        // （Disabled 与密码错误同为 401，用户无从区分）。
         let result = sqlx::query(
-            "UPDATE rbac_users SET password_hash = ?, updated_at = ? WHERE username = 'admin' AND is_builtin = 1",
+            "UPDATE rbac_users SET password_hash = ?, enabled = 1, is_builtin = 1, \
+             updated_at = ? WHERE username = 'admin'",
         )
         .bind(password_hash)
         .bind(sqlite_time_now())
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// 登录锁定截止 unix（未锁定/无记录为 0）。限流落库，跨进程一致：
+    /// --reset-admin-password 清除后运行中服务立即解锁。
+    pub async fn login_locked_until(&self, username: &str) -> Result<i64, DatabaseError> {
+        let locked: Option<i64> = sqlx::query_scalar(
+            "SELECT locked_until FROM rbac_login_failures WHERE username = ?",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(locked.unwrap_or(0))
+    }
+
+    /// 记录一次登录失败：5 分钟窗口内 10 次锁定 5 分钟（与原进程内口径一致）。
+    pub async fn record_login_failure(
+        &self,
+        username: &str,
+        now_unix: i64,
+    ) -> Result<(), DatabaseError> {
+        let mut transaction = self.pool.begin().await?;
+        // 顺带清理过期窗口，避免表无限增长。
+        sqlx::query(
+            "DELETE FROM rbac_login_failures \
+             WHERE locked_until <= ? AND ? - window_start >= 300",
+        )
+        .bind(now_unix)
+        .bind(now_unix)
+        .execute(&mut *transaction)
+        .await?;
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT fail_count, window_start FROM rbac_login_failures WHERE username = ?",
+        )
+        .bind(username)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let (count, window_start) = match row {
+            Some((count, start)) if now_unix.saturating_sub(start) < 300 => (count + 1, start),
+            _ => (1, now_unix),
+        };
+        let locked_until = if count >= 10 { now_unix + 300 } else { 0 };
+        sqlx::query(
+            "INSERT INTO rbac_login_failures (username, fail_count, window_start, locked_until) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(username) DO UPDATE SET fail_count = excluded.fail_count, \
+             window_start = excluded.window_start, locked_until = excluded.locked_until",
+        )
+        .bind(username)
+        .bind(count)
+        .bind(window_start)
+        .bind(locked_until)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn clear_login_failures(&self, username: &str) -> Result<(), DatabaseError> {
+        sqlx::query("DELETE FROM rbac_login_failures WHERE username = ?")
+            .bind(username)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 }
 
@@ -2085,6 +2808,14 @@ fn agent_run_from_row(row: sqlx::sqlite::SqliteRow) -> AgentRunRecord {
     }
 }
 
+/// BE-046: LIKE 搜索词转义（%/_/\ 按字面匹配），调用处 SQL 须带 ESCAPE '\\'。
+pub fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 pub fn sqlite_time_now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
@@ -2096,6 +2827,81 @@ fn non_empty(value: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_like_escapes_wildcards_be046() {
+        assert_eq!(escape_like("100%_a\\b"), "100\\%\\_a\\\\b");
+        assert_eq!(escape_like("plain"), "plain");
+    }
+
+    #[tokio::test]
+    async fn vulnerability_stats_normalize_legacy_values_be048() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Database::connect(temp.path().join("stats.db"))
+            .await
+            .expect("db");
+        sqlx::query(
+            "INSERT INTO vulnerabilities(id, title, severity, verification_status, evidence_level) VALUES ('v1', 'a', 'high', 'WEIRD', 'L9'), ('v2', 'b', 'low', ' Confirmed ', ' l3 ')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let stats = db
+            .vulnerability_stats(
+                "u1",
+                "all",
+                &crate::vulnerabilities::VulnerabilityFilter::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats["by_verification_status"]["pending"], 1);
+        assert_eq!(stats["by_verification_status"]["confirmed"], 1);
+        assert!(stats["by_verification_status"].get("WEIRD").is_none());
+        assert_eq!(stats["by_evidence_level"]["L1"], 1);
+        assert_eq!(stats["by_evidence_level"]["L3"], 1);
+        assert!(stats["by_evidence_level"].get("L9").is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_state_cas_be050() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Database::connect(temp.path().join("batch-cas.db"))
+            .await
+            .expect("db");
+        sqlx::query(
+            "INSERT INTO batch_task_queues(id, title, status, created_at) VALUES ('q1', 'q', 'cancelled', '2026-01-01 00:00:00')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO batch_tasks(id, queue_id, message, status) VALUES ('t1', 'q1', 'm', 'completed')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        // 已取消队列不能直接 begin（须 rerun reset），已完成任务不能被 mark running。
+        assert!(!db.begin_batch_queue("q1").await.unwrap());
+        assert!(!db.mark_batch_task_running("q1", "t1").await.unwrap());
+        // 单条占用互斥：第二次占用失败；complete 只对 running 任务生效。
+        assert!(db.begin_single_batch_task("q1").await.unwrap());
+        assert!(!db.begin_single_batch_task("q1").await.unwrap());
+        assert!(db.reset_batch_task("q1", "t1").await.unwrap());
+        assert!(db.mark_batch_task_running("q1", "t1").await.unwrap());
+        assert!(!db.reset_batch_task("q1", "t1").await.unwrap());
+        assert!(
+            db.complete_batch_task("q1", "t1", "completed", "", "ok", "")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.complete_batch_task("q1", "t1", "failed", "", "", "late")
+                .await
+                .unwrap()
+        );
+        assert!(db.pause_running_batch_queue("q1").await.unwrap());
+        assert!(!db.pause_running_batch_queue("q1").await.unwrap());
+    }
 
     #[tokio::test]
     async fn vulnerability_verification_columns_migrate_legacy_rows_idempotently() {

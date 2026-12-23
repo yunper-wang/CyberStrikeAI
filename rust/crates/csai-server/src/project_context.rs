@@ -698,7 +698,7 @@ impl ScopeViolation {
 
 #[derive(Debug, Default)]
 struct HostRuleSet {
-    domains: Vec<String>,
+    domains: Vec<(String, bool)>, // (domain, wildcard) BE-005
     ips: std::collections::HashSet<std::net::IpAddr>,
     cidrs: Vec<ipnet::IpNet>,
     seen_domains: std::collections::HashSet<String>,
@@ -714,13 +714,17 @@ impl HostRuleSet {
     fn add_domain(&mut self, raw: &str) {
         let mut domain = raw.trim().to_ascii_lowercase();
         domain = domain.trim_end_matches('.').to_owned();
+        // BE-005: 与 scope_guard 统一——裸域名只授权本身，*.域名才含子域。
+        let wildcard = domain.starts_with("*.");
         if let Some(stripped) = domain.strip_prefix("*.") {
             domain = stripped.to_owned();
         }
-        if domain.is_empty() || !self.seen_domains.insert(domain.clone()) {
+        if domain.is_empty()
+            || !self.seen_domains.insert(format!("{}:{domain}", wildcard))
+        {
             return;
         }
-        self.domains.push(domain);
+        self.domains.push((domain, wildcard));
     }
 
     fn add_ip(&mut self, raw: &str) {
@@ -773,7 +777,7 @@ impl HostRuleSet {
         }
         for capture in regex_wildcard().captures_iter(raw) {
             if let Some(domain) = capture.get(1) {
-                self.add_domain(domain.as_str());
+                self.add_domain(&format!("*.{}", domain.as_str()));
             }
         }
         for hit in regex_ipv4().find_iter(raw) {
@@ -817,8 +821,10 @@ impl HostRuleSet {
             }
             return None;
         }
-        for domain in &self.domains {
-            if candidate == *domain || candidate.ends_with(&format!(".{domain}")) {
+        for (domain, wildcard) in &self.domains {
+            if candidate == *domain
+                || (*wildcard && candidate.ends_with(&format!(".{domain}")))
+            {
                 return Some((candidate.clone(), format!("domain:{domain}")));
             }
         }
@@ -876,10 +882,11 @@ impl TargetScopeGuard {
                 }
             }
         }
+        // BE-005: targets 非空默认 strict（显式 false 才关闭），不再 opt-in 才拦。
         guard.strict_targets = value
             .get("strict_targets")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
+            .unwrap_or(true)
             && !guard.allow.empty();
         guard
     }
@@ -1138,7 +1145,6 @@ fn looks_like_filename(host: &str) -> bool {
             | "iso"
             | "img"
             | "enc"
-            | "local"
     )
 }
 
@@ -1265,21 +1271,36 @@ pub async fn evaluate_project_scope(
         return Ok(());
     }
     let mut resolved_project = project_id.unwrap_or_default().trim().to_owned();
-    if resolved_project.is_empty()
-        && !conversation_id.trim().is_empty()
-        && let Ok(Some(conversation)) = db.get_conversation(conversation_id.trim(), false).await
-    {
-        resolved_project = conversation
-            .project_id
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+    if resolved_project.is_empty() && !conversation_id.trim().is_empty() {
+        // BE-005: 会话查项目失败 fail-closed，不再静默放行。
+        match db.get_conversation(conversation_id.trim(), false).await {
+            Ok(Some(conversation)) => {
+                resolved_project = conversation
+                    .project_id
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+            }
+            Ok(None) => {}
+            Err(_) => {
+                return Err(
+                    "项目范围校验失败：无法读取会话归属，已拒绝工具调用".into(),
+                );
+            }
+        }
     }
     if resolved_project.is_empty() {
         return Ok(());
     }
-    let Ok(Some(project)) = db.get_project(&resolved_project).await else {
-        return Ok(());
+    // BE-005: 明确指定项目但不存在/读取失败时 fail-closed。
+    let project = match db.get_project(&resolved_project).await {
+        Ok(Some(project)) => project,
+        Ok(None) => {
+            return Err("项目范围校验失败：项目不存在，已拒绝工具调用".into());
+        }
+        Err(_) => {
+            return Err("项目范围校验失败：无法读取项目范围，已拒绝工具调用".into());
+        }
     };
     let guard = TargetScopeGuard::from_scope_json(&project.scope_json);
     if guard.is_empty() {
@@ -1346,9 +1367,15 @@ mod tests {
         let guard = TargetScopeGuard::from_scope_json(
             r#"{"targets":["example.com","*.safe.test"],"exclude":["admin.example.com"],"strict_targets":true}"#,
         );
+        // BE-005: 裸域名不含子域（与 scope_guard 统一）
         assert!(
             guard
                 .check_host("api.example.com", ScopeCheckMode::Full)
+                .is_some()
+        );
+        assert!(
+            guard
+                .check_host("example.com", ScopeCheckMode::Full)
                 .is_none()
         );
         assert!(
@@ -1391,6 +1418,23 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn targets_default_strict_and_local_not_filename() {
+        // BE-005 负向：未设 strict_targets 时 targets 非空即 strict；evil.local 不当文件名跳过
+        let guard = TargetScopeGuard::from_scope_json(r#"{"targets":["example.com"]}"#);
+        assert!(guard.strict_enabled());
+        assert!(guard
+            .check_value(
+                &serde_json::json!({"url": "https://evil.local/x"}),
+                ScopeCheckMode::Full
+            )
+            .is_some());
+        let relaxed = TargetScopeGuard::from_scope_json(
+            r#"{"targets":["example.com"],"strict_targets":false}"#,
+        );
+        assert!(!relaxed.strict_enabled());
     }
 
     #[test]

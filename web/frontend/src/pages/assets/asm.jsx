@@ -1284,8 +1284,12 @@ function CreateTaskDrawer({
       return out;
     }
     if (provider === 'xingrin') {
-      const out = { ports: xingrin.ports, rate_limit: Number(xingrin.rate_limit) || 20,
-        concurrency: Number(xingrin.concurrency) || 5 };
+      // BUG-26 数字字段非法显式报错，不静默改默认值
+      if (!(Number(xingrin.rate_limit) > 0) || !(Number(xingrin.concurrency) > 0)) {
+        throw new Error('速率限制与并发数须为正数');
+      }
+      const out = { ports: xingrin.ports, rate_limit: Number(xingrin.rate_limit),
+        concurrency: Number(xingrin.concurrency) };
       for (const [key] of XINGRIN_BOOL_OPTIONS) out[key] = Boolean(xingrin[key]);
       if (xingrin.engine_ids.length) {
         out.engine_ids = xingrin.engine_ids.map(Number).filter(Number.isFinite);
@@ -1311,7 +1315,11 @@ function CreateTaskDrawer({
         site_capture: Boolean(scopeSentry.site_capture),
         tls_probe: Boolean(scopeSentry.tls_probe),
         ports: scopeSentry.ports,
-        concurrency: Number(scopeSentry.concurrency) || 20,
+        concurrency: (() => {
+          const n = Number(scopeSentry.concurrency);
+          if (!(n > 0)) throw new Error('并发数须为正数'); // BUG-26
+          return n;
+        })(),
         all_nodes: Boolean(scopeSentry.all_nodes),
         ...(scopeSentry.all_nodes ? {} : { node_names: scopeSentry.node_names })
       };

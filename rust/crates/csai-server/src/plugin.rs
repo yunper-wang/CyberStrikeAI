@@ -2328,18 +2328,47 @@ async fn run_command_logged(
 }
 
 fn copy_directory_contents(source: &FsPath, destination: &FsPath) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let target = destination.join(entry.file_name());
-        let metadata = entry.metadata()?;
-        if metadata.is_dir() {
-            std::fs::create_dir_all(&target)?;
-            copy_directory_contents(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
+    // BE-010: 复制拒绝 symlink 且总量/条目数限额。
+    fn inner(
+        source: &FsPath,
+        destination: &FsPath,
+        total: &mut u64,
+        entries: &mut usize,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            *entries += 1;
+            if *entries > 20_000 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "too many entries",
+                ));
+            }
+            let target = destination.join(entry.file_name());
+            let metadata = std::fs::symlink_metadata(entry.path())?;
+            if metadata.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "symlink entry rejected",
+                ));
+            }
+            if metadata.is_dir() {
+                std::fs::create_dir_all(&target)?;
+                inner(&entry.path(), &target, total, entries)?;
+            } else if metadata.is_file() {
+                *total = total.saturating_add(metadata.len());
+                if *total > (1u64 << 30) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "archive too large",
+                    ));
+                }
+                std::fs::copy(entry.path(), target)?;
+            }
         }
+        Ok(())
     }
-    Ok(())
+    inner(source, destination, &mut 0, &mut 0)
 }
 
 fn plugin_install_root(state: &AppState, install_id: &str) -> PathBuf {
@@ -2485,23 +2514,57 @@ fn extract_release_archive(
     std::fs::create_dir_all(&temp_dir).map_err(|_| "plugin_install_failed".to_owned())?;
     match format {
         "tar_gz" => {
+            // BE-010: 逐条目解压，拒绝 symlink/hardlink，条目数/总量限额。
             let file = std::fs::File::open(archive_path)
                 .map_err(|_| "plugin_install_failed".to_owned())?;
             let decoder = flate2::read::GzDecoder::new(file);
             let mut archive = tar::Archive::new(decoder);
-            archive
-                .unpack(&temp_dir)
-                .map_err(|_| "plugin_install_failed".to_owned())?;
+            let mut total: u64 = 0;
+            let mut count: usize = 0;
+            for entry in archive
+                .entries()
+                .map_err(|_| "plugin_install_failed".to_owned())?
+            {
+                let mut entry = entry.map_err(|_| "plugin_install_failed".to_owned())?;
+                count += 1;
+                if count > 20_000 {
+                    return Err("plugin_install_failed".into());
+                }
+                let kind = entry.header().entry_type();
+                if kind.is_symlink() || kind.is_hard_link() {
+                    return Err("plugin_install_failed".into());
+                }
+                total = total.saturating_add(entry.header().size().unwrap_or(0));
+                if total > (1u64 << 30) {
+                    return Err("plugin_install_failed".into());
+                }
+                entry
+                    .unpack_in(&temp_dir)
+                    .map_err(|_| "plugin_install_failed".to_owned())?;
+            }
         }
         "zip" => {
             let file = std::fs::File::open(archive_path)
                 .map_err(|_| "plugin_install_failed".to_owned())?;
             let mut archive =
                 zip::ZipArchive::new(file).map_err(|_| "plugin_install_failed".to_owned())?;
+            if archive.len() > 20_000 {
+                return Err("plugin_install_failed".into());
+            }
+            let mut zip_total: u64 = 0;
             for index in 0..archive.len() {
                 let mut entry = archive
                     .by_index(index)
                     .map_err(|_| "plugin_install_failed".to_owned())?;
+                // BE-010: 拒绝 zip 内 symlink 条目并限总量。
+                #[cfg(unix)]
+                if entry.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000) {
+                    return Err("plugin_install_failed".into());
+                }
+                zip_total = zip_total.saturating_add(entry.size());
+                if zip_total > (1u64 << 30) {
+                    return Err("plugin_install_failed".into());
+                }
                 let Some(relative) = entry.enclosed_name() else {
                     continue;
                 };
@@ -2514,12 +2577,16 @@ fn extract_release_archive(
                         std::fs::create_dir_all(parent)
                             .map_err(|_| "plugin_install_failed".to_owned())?;
                     }
-                    std::io::copy(
-                        &mut entry,
+                    let mut limited = std::io::Read::take(&mut entry, (512u64 << 20) + 1);
+                    let copied = std::io::copy(
+                        &mut limited,
                         &mut std::fs::File::create(output)
                             .map_err(|_| "plugin_install_failed".to_owned())?,
                     )
                     .map_err(|_| "plugin_install_failed".to_owned())?;
+                    if copied > (512u64 << 20) {
+                        return Err("plugin_install_failed".into());
+                    }
                 }
             }
         }
@@ -2730,21 +2797,11 @@ fn load_or_create_plugin_secrets(
         .join(install_id)
         .join("data");
     std::fs::create_dir_all(&data_dir).map_err(|_| "plugin_install_failed".to_owned())?;
-    load_or_create_plugin_secrets_in(&data_dir, manifest)
-}
-
-fn load_or_create_plugin_secrets_in(
-    data_dir: &FsPath,
-    manifest: &Value,
-) -> Result<BTreeMap<String, String>, String> {
     let path = data_dir.join("secrets.json");
-    let mut secrets: BTreeMap<String, String> = match std::fs::read_to_string(&path) {
-        Ok(raw) => {
-            serde_json::from_str(&raw).map_err(|_| "plugin_install_failed".to_owned())?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(_) => return Err("plugin_install_failed".into()),
-    };
+    let mut secrets: BTreeMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
     if let Some(declared) = manifest.get("secrets").and_then(Value::as_object) {
         for (name, definition) in declared {
             if secrets.contains_key(name) {
@@ -3784,6 +3841,14 @@ async fn run_stop_operation(
     {
         return Err("plugin_cleanup_pending".into());
     }
+    let _ = sqlx::query("DELETE FROM plugin_embed_sessions WHERE install_id = ?")
+        .bind(install_id)
+        .execute(state.db.pool())
+        .await;
+    let _ = sqlx::query("DELETE FROM plugin_embed_tickets WHERE install_id = ?")
+        .bind(install_id)
+        .execute(state.db.pool())
+        .await;
     sqlx::query("DELETE FROM plugin_gateway_keys WHERE install_id = ?")
         .bind(install_id)
         .execute(state.db.pool())
@@ -4565,7 +4630,7 @@ async fn start_container_plugin(
     });
     let compose_path = version_dir.join("compose.yaml");
     let raw = serde_yaml::to_string(&compose).map_err(|_| "plugin_install_failed".to_owned())?;
-    crate::atomic_fs::write_atomic(&compose_path, raw.as_bytes(), true)
+    crate::atomic_fs::write_atomic(&compose_path, raw.as_bytes(), false)
         .map_err(|_| "plugin_install_failed".to_owned())?;
     run_command_logged(
         state,
@@ -4696,12 +4761,13 @@ async fn embed_session(
         ));
     }
     sqlx::query(
-        "INSERT INTO plugin_embed_tickets (ticket_hash, install_id, generation, expires_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO plugin_embed_tickets (ticket_hash, install_id, generation, expires_at, user_id) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(&ticket_hash)
     .bind(&install_id)
     .bind(row.get::<i64, _>("generation"))
     .bind(now_unix + 45)
+    .bind(&authenticated.0.user.id)
     .execute(&mut *transaction)
     .await
     .map_err(DatabaseError::from)?;
@@ -4733,7 +4799,7 @@ async fn exchange_embed_ticket(
     let ticket_hash = sha256_hex(ticket.as_bytes());
     let now_unix = chrono::Utc::now().timestamp();
     let grant = sqlx::query(
-        "DELETE FROM plugin_embed_tickets WHERE ticket_hash = ? AND expires_at > ? RETURNING install_id, generation",
+        "DELETE FROM plugin_embed_tickets WHERE ticket_hash = ? AND expires_at > ? RETURNING install_id, generation, user_id",
     )
     .bind(&ticket_hash)
     .bind(now_unix)
@@ -4743,6 +4809,9 @@ async fn exchange_embed_ticket(
     .ok_or_else(|| ApiError::Forbidden("plugin_ticket_rejected".into()))?;
     let grant_install_id = grant.get::<String, _>("install_id");
     let grant_generation = grant.get::<i64, _>("generation");
+    let grant_user_id = grant
+        .try_get::<String, _>("user_id")
+        .unwrap_or_default();
     let row = sqlx::query(
         "SELECT generation, observed_state FROM plugin_installs WHERE id = ? AND observed_state <> 'removed'",
     )
@@ -4765,12 +4834,13 @@ async fn exchange_embed_ticket(
         .await
         .map_err(DatabaseError::from)?;
     sqlx::query(
-        "INSERT INTO plugin_embed_sessions (token_hash, install_id, generation, expires_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO plugin_embed_sessions (token_hash, install_id, generation, expires_at, user_id) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(&digest)
     .bind(&grant_install_id)
     .bind(grant_generation)
     .bind(now_unix + 7200)
+    .bind(&grant_user_id)
     .execute(state.db.pool())
     .await
     .map_err(DatabaseError::from)?;
@@ -4829,7 +4899,7 @@ async fn proxy_authorized(
         let digest = sha256_hex(token.as_bytes());
         let now_unix = chrono::Utc::now().timestamp();
         let session = sqlx::query(
-            "SELECT install_id, generation FROM plugin_embed_sessions WHERE token_hash = ? AND expires_at > ?",
+            "SELECT install_id, generation, user_id FROM plugin_embed_sessions WHERE token_hash = ? AND expires_at > ?",
         )
         .bind(&digest)
         .bind(now_unix)
@@ -4840,7 +4910,21 @@ async fn proxy_authorized(
             && session.get::<String, _>("install_id") == install_id
             && session.get::<i64, _>("generation") == generation
         {
-            return Ok(());
+            // BE-042: 绑用户会话要求用户仍启用；存量空 user_id 兼容到期
+            let user_id = session.try_get::<String, _>("user_id").unwrap_or_default();
+            if user_id.is_empty() {
+                return Ok(());
+            }
+            let enabled = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM rbac_users WHERE id = ? AND enabled = 1",
+            )
+            .bind(&user_id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap_or(0);
+            if enabled > 0 {
+                return Ok(());
+            }
         }
     }
     if let Some(token) = header_bearer_token(headers)
@@ -5084,13 +5168,19 @@ async fn proxy_inner(
             .await
             .map_err(|_| ApiError::BadGateway("plugin_web_unavailable".into()))?;
         let rewritten = rewrite_html_paths(&String::from_utf8_lossy(&body), &prefix);
-        return Response::builder()
-            .status(status)
+        let mut builder = Response::builder().status(status);
+        if let Some(headers) = builder.headers_mut() {
+            headers.extend(response_headers);
+        }
+        return builder
             .body(Body::from(rewritten))
             .map_err(|_| ApiError::Internal("failed to build plugin response".into()));
     }
-    Response::builder()
-        .status(status)
+    let mut builder = Response::builder().status(status);
+    if let Some(headers) = builder.headers_mut() {
+        headers.extend(response_headers);
+    }
+    builder
         .body(Body::from_stream(response.bytes_stream()))
         .map_err(|_| ApiError::Internal("failed to build plugin response".into()))
 }
@@ -5159,6 +5249,91 @@ fn preserve_gateway_request_headers(
     builder
 }
 
+/// BE-007: gateway 限额执行（并发/RPM/token 预算，进程内计数）。
+struct GatewayLimitState {
+    window_start: std::time::Instant,
+    window_count: u64,
+    concurrent: u64,
+    tokens_used: u64,
+}
+static GATEWAY_LIMITS: std::sync::Mutex<Option<std::collections::HashMap<String, GatewayLimitState>>> =
+    std::sync::Mutex::new(None);
+
+struct GatewayPermit {
+    key: String,
+}
+impl Drop for GatewayPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = GATEWAY_LIMITS.lock()
+            && let Some(map) = guard.as_mut()
+            && let Some(state) = map.get_mut(&self.key)
+        {
+            state.concurrent = state.concurrent.saturating_sub(1);
+        }
+    }
+}
+
+fn gateway_acquire(
+    key: &str,
+    concurrency: i64,
+    rpm: i64,
+    token_budget: i64,
+    estimated_tokens: u64,
+) -> Result<GatewayPermit, ApiError> {
+    let mut guard = GATEWAY_LIMITS
+        .lock()
+        .map_err(|_| ApiError::Internal("plugin gateway limiter unavailable".into()))?;
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    gateway_acquire_in(map, key, concurrency, rpm, token_budget, estimated_tokens)
+}
+
+fn gateway_acquire_in(
+    map: &mut std::collections::HashMap<String, GatewayLimitState>,
+    key: &str,
+    concurrency: i64,
+    rpm: i64,
+    token_budget: i64,
+    estimated_tokens: u64,
+) -> Result<GatewayPermit, ApiError> {
+    const PRUNE_THRESHOLD: usize = 256;
+    if map.len() >= PRUNE_THRESHOLD {
+        map.retain(|_, state| {
+            state.concurrent > 0
+                || state.window_start.elapsed() < std::time::Duration::from_secs(120)
+        });
+    }
+    let state = map.entry(key.to_owned()).or_insert(GatewayLimitState {
+        window_start: std::time::Instant::now(),
+        window_count: 0,
+        concurrent: 0,
+        tokens_used: 0,
+    });
+    if state.window_start.elapsed() >= std::time::Duration::from_secs(60) {
+        state.window_start = std::time::Instant::now();
+        state.window_count = 0;
+        state.tokens_used = 0;
+    }
+    if concurrency > 0 && state.concurrent >= concurrency as u64 {
+        return Err(ApiError::TooManyRequests(
+            "plugin_gateway_concurrency_limit".into(),
+        ));
+    }
+    if rpm > 0 && state.window_count >= rpm as u64 {
+        return Err(ApiError::TooManyRequests("plugin_gateway_rpm_limit".into()));
+    }
+    if token_budget > 0
+        && state.tokens_used.saturating_add(estimated_tokens) > token_budget as u64
+    {
+        return Err(ApiError::TooManyRequests(
+            "plugin_gateway_token_budget_exceeded".into(),
+        ));
+    }
+    state.concurrent += 1;
+    state.window_count += 1;
+    state.tokens_used = state.tokens_used.saturating_add(estimated_tokens);
+    Ok(GatewayPermit { key: key.to_owned() })
+}
+
 async fn gateway_proxy_inner(
     state: AppState,
     install_id: String,
@@ -5207,6 +5382,26 @@ async fn gateway_proxy_inner(
     };
     if inferred_protocol.is_some_and(|expected| expected != protocol) {
         return Err(ApiError::Forbidden("protocol_mismatch".into()));
+    }
+    // BE-007: 路径规范化 + 端点白名单，禁止 .. 越出 base 访问 provider 其他端点。
+    let normalized_path = path
+        .trim_start_matches('/')
+        .strip_prefix("v1/")
+        .unwrap_or(path.trim_start_matches('/'))
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if normalized_path.split('/').any(|segment| segment == ".." || segment == ".")
+        || path.contains('%')
+    {
+        return Err(ApiError::Forbidden("plugin_gateway_path_rejected".into()));
+    }
+    let allowed_paths: &[&str] = if protocol == "anthropic_messages" {
+        &["messages", "models"]
+    } else {
+        &["chat/completions", "models"]
+    };
+    if !allowed_paths.contains(&normalized_path.as_str()) {
+        return Err(ApiError::Forbidden("plugin_gateway_path_rejected".into()));
     }
     let mode = key.get::<String, _>("mode");
     let configured_channel_id = key.get::<String, _>("channel_id");
@@ -5265,6 +5460,24 @@ async fn gateway_proxy_inner(
             body = Bytes::from(serialized);
         }
     }
+    // BE-007: 执行并发/RPM/token 预算限额（估算 = 请求体字节/4 + max_tokens）。
+    let estimated_tokens = (body.len() as u64 / 4).max(1)
+        + serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("max_tokens")
+                    .or_else(|| value.get("max_completion_tokens"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(0);
+    let _gateway_permit = gateway_acquire(
+        &digest,
+        key.get::<i64, _>("concurrency"),
+        key.get::<i64, _>("rpm"),
+        key.get::<i64, _>("token_budget"),
+        estimated_tokens,
+    )?;
     let method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .map_err(|_| ApiError::BadRequest("plugin gateway method invalid".into()))?;
     let client = reqwest::Client::builder()
@@ -5321,8 +5534,11 @@ async fn gateway_proxy_inner(
             response_headers.append(name, value);
         }
     }
-    Response::builder()
-        .status(status)
+    let mut builder = Response::builder().status(status);
+    if let Some(headers) = builder.headers_mut() {
+        headers.extend(response_headers);
+    }
+    builder
         .body(Body::from_stream(response.bytes_stream()))
         .map_err(|_| ApiError::Internal("failed to build plugin gateway response".into()))
 }
@@ -5664,39 +5880,35 @@ mod tests {
     }
 
     #[test]
-    fn plugin_secrets_are_private_and_corruption_is_not_overwritten() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let data = temp.path().join("data");
-        std::fs::create_dir_all(&data).expect("data dir");
-        let manifest = json!({
-            "secrets": {
-                "api_key": {"bytes": 16, "generator": "random_hex"}
-            }
-        });
-        let secrets =
-            load_or_create_plugin_secrets_in(&data, &manifest).expect("create secrets");
-        assert_eq!(secrets["api_key"].len(), 32);
-        let path = data.join("secrets.json");
-        #[cfg(unix)]
+    fn gateway_limit_resets_token_budget_with_the_rate_window() {
+        let mut map = std::collections::HashMap::new();
+        let permit = gateway_acquire_in(&mut map, "key", 4, 60, 100, 80).expect("first request");
+        assert!(gateway_acquire_in(&mut map, "key", 4, 60, 100, 40).is_err());
+        drop(permit);
         {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path)
-                    .expect("metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
+            let state = map.get_mut("key").expect("limiter state");
+            state.window_start = std::time::Instant::now() - std::time::Duration::from_secs(61);
         }
-        std::fs::write(&path, "{broken").expect("corrupt secrets");
-        assert_eq!(
-            load_or_create_plugin_secrets_in(&data, &manifest),
-            Err("plugin_install_failed".into())
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("corrupt file remains"),
-            "{broken"
-        );
+        let permit = gateway_acquire_in(&mut map, "key", 4, 60, 100, 90)
+            .expect("new window resets token budget");
+        drop(permit);
+    }
+
+    #[test]
+    fn gateway_limit_prunes_idle_stale_keys() {
+        let mut map = std::collections::HashMap::new();
+        for index in 0..260 {
+            let key = format!("key-{index}");
+            let permit = gateway_acquire_in(&mut map, &key, 4, 60, 0, 1).expect("acquire");
+            drop(permit);
+        }
+        for state in map.values_mut() {
+            state.window_start = std::time::Instant::now() - std::time::Duration::from_secs(121);
+            state.concurrent = 0;
+        }
+        let permit = gateway_acquire_in(&mut map, "fresh", 4, 60, 0, 1).expect("acquire");
+        drop(permit);
+        assert!(map.len() < 260);
+        assert!(map.contains_key("fresh"));
     }
 }

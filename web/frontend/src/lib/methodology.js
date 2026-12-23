@@ -78,5 +78,79 @@ export function lineageGaps(lineage) {
   if (!Array.isArray(lineage.attack_chain_nodes) || !lineage.attack_chain_nodes.length) {
     gaps.push('攻击链节点无记录');
   }
+  // 全链环节（证据图第二批）：后端 chain 明示 found，查不到不包装。
+  for (const stage of Array.isArray(lineage.chain) ? lineage.chain : []) {
+    if (stage && stage.found === false && stage.label) {
+      gaps.push(`${stage.label}环节无记录`);
+    }
+  }
   return gaps;
 }
+
+export const CHAIN_STAGE_ORDER = [
+  'vulnerability', 'intent_case', 'fact_capability',
+  'tool_execution', 'conversation', 'report'
+];
+
+/** 全链阶段按固定顺序整理；后端未返回 chain 时按已有字段如实推导。 */
+export function chainStages(lineage) {
+  const labels = {
+    vulnerability: '漏洞', intent_case: '意图/用例',
+    fact_capability: '事实/能力', tool_execution: '工具执行',
+    conversation: '会话', report: '报告'
+  };
+  const fromBackend = new Map(
+    (Array.isArray(lineage?.chain) ? lineage.chain : [])
+      .filter(s => s?.key).map(s => [s.key, s]));
+  const derived = {
+    vulnerability: { found: Boolean(lineage?.vulnerability), count: lineage?.vulnerability ? 1 : 0 },
+    intent_case: {
+      found: Boolean(lineage?.intents?.length || lineage?.logic_cases?.length),
+      count: (lineage?.intents?.length || 0) + (lineage?.logic_cases?.length || 0)
+    },
+    fact_capability: {
+      found: Boolean(lineage?.related_facts?.length || lineage?.capabilities?.length),
+      count: (lineage?.related_facts?.length || 0) + (lineage?.capabilities?.length || 0)
+    },
+    tool_execution: {
+      found: Boolean(lineage?.tool_executions?.length),
+      count: lineage?.tool_executions?.length || 0
+    },
+    conversation: { found: Boolean(lineage?.conversation), count: lineage?.conversation ? 1 : 0 },
+    report: {
+      found: Boolean((lineage?.reports || []).some(r => r?.has_report_markdown)),
+      count: lineage?.reports?.length || 0
+    }
+  };
+  return CHAIN_STAGE_ORDER.map(key => {
+    const stage = fromBackend.get(key);
+    return {
+      key,
+      label: stage?.label || labels[key],
+      found: stage ? stage.found === true : derived[key].found,
+      count: stage && Number.isFinite(Number(stage.count))
+        ? Number(stage.count) : derived[key].count
+    };
+  });
+}
+
+export const INTENT_BASIS_LABELS = {
+  assessment_source_step: '测评步骤直连',
+  assessment_source_snapshot: '来源快照（测评或步骤已不在）',
+  converted_deep: '用例已转深度测评',
+  exact_text_match: '标题/实际精确命中'
+};
+export const intentBasisLabel = value => INTENT_BASIS_LABELS[value] || '关联记录';
+
+export const CAPABILITY_BASIS_LABELS = {
+  referenced_by_assessment: '测评引用为前提',
+  evidence_cites_vulnerability: '证据引用本漏洞',
+  linked_fact: '关联事实的能力'
+};
+export const capabilityBasisLabel = value =>
+  CAPABILITY_BASIS_LABELS[value] || '关联能力';
+
+export const REVIEW_VERDICT_LABELS = {
+  verified: '已验证', not_reproduced: '未复现', needs_evidence: '待补证'
+};
+export const reviewVerdictLabel = value => REVIEW_VERDICT_LABELS[value] || '待补证';

@@ -65,12 +65,7 @@ function extractList(payload, listKey) {
       return { items: payload[key], total: payload.total ?? payload.count ?? payload[key].length };
     }
   }
-  // 兜底：取第一个数组字段（如 {assets,total} 未配 listKey 时）
-  for (const [key, value] of Object.entries(payload)) {
-    if (Array.isArray(value) && key !== 'permissions' && key !== 'roles') {
-      return { items: value, total: payload.total ?? value.length };
-    }
-  }
+  // BUG-25 不猜首个数组字段；调用方须配 listKey 或返回 items/list/data/rows
   return { items: [], total: payload.total ?? 0 };
 }
 
@@ -379,10 +374,17 @@ export default function ResourcePage({
 
   /* ---------- 保存视图（localStorage 按资源） ---------- */
   const viewsKey = `cs-views:${listEndpoint}`;
-  const [views, setViews] = useState(() => {
-    try { return JSON.parse(window.localStorage.getItem(viewsKey)) || []; }
-    catch { return []; }
-  });
+  const readViews = useCallback(() => {
+    try {
+      const parsed = JSON.parse(window.localStorage.getItem(viewsKey));
+      // BUG-13: 非数组旧值丢弃，条目逐项校验，不整页崩溃。
+      return Array.isArray(parsed)
+        ? parsed.filter(v => v && typeof v.name === 'string' && v.state && typeof v.state === 'object')
+        : [];
+    } catch { return []; }
+  }, [viewsKey]);
+  const [views, setViews] = useState(readViews);
+  useEffect(() => { setViews(readViews()); }, [readViews]); // 资源切换重读，不串键
   const [viewNameOpen, setViewNameOpen] = useState(false);
   const [viewName, setViewName] = useState('');
   const persistViews = useCallback(next => {
@@ -416,7 +418,9 @@ export default function ResourcePage({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState(null);
 
+  const detailSeq = useRef(0);
   const openDetail = useCallback(async row => {
+    const seq = ++detailSeq.current; // BUG-23 慢详情不覆盖新选择
     setDetailRow(row);
     setDetailData(row);
     setDetailError(null);
@@ -424,13 +428,14 @@ export default function ResourcePage({
     setDetailLoading(true);
     try {
       const payload = await api.get(fillPath(detail.endpoint, row));
+      if (seq !== detailSeq.current) return;
       const inner = payload && typeof payload === 'object' && !Array.isArray(payload)
         ? (payload.item || payload.data || payload) : payload;
       setDetailData(inner && typeof inner === 'object' ? { ...row, ...inner } : row);
     } catch (err) {
-      setDetailError(err);
+      if (seq === detailSeq.current) setDetailError(err);
     } finally {
-      setDetailLoading(false);
+      if (seq === detailSeq.current) setDetailLoading(false);
     }
   }, [detail]);
 
@@ -451,7 +456,7 @@ export default function ResourcePage({
     }
     setFormValues(values);
     setFormErrors({});
-    setFormState({ mode, row: row || null });
+    setFormState({ mode, row: row || null, initial: JSON.stringify(values) });
   }, [form]);
 
   const submitForm = useCallback(async () => {
@@ -459,7 +464,7 @@ export default function ResourcePage({
     const values = { ...formValues };
     for (const spec of form.fields) {
       const v = values[spec.name];
-      if (spec.required && (v === '' || v === undefined || v === null)) {
+      if (spec.required && (v === undefined || v === null || (typeof v === 'string' && !v.trim()))) { // BUG-26 空白不算填
         errors[spec.name] = `请填写${spec.label}`;
       }
       if (spec.type === 'json' && v) {
@@ -486,7 +491,7 @@ export default function ResourcePage({
         toast.success('已保存');
       }
       setFormState(null);
-      load();
+      await load(); // BUG-35 成功以刷新结果为准
     } catch (err) {
       toast.error(errorMessage(err, '保存失败'));
     } finally {
@@ -504,7 +509,7 @@ export default function ResourcePage({
     try {
       await confirmState.run();
       setConfirmState(null);
-      load();
+      await load(); // BUG-35
     } catch (err) {
       toast.error(errorMessage(err));
     } finally {
@@ -821,6 +826,7 @@ export default function ResourcePage({
       {/* 新建/编辑抽屉 */}
       <Drawer open={Boolean(formState)}
         title={formState?.mode === 'create' ? (form?.createLabel || '新建') : '编辑'}
+        dirty={Boolean(formState) && JSON.stringify(formValues) !== formState.initial}
         onClose={() => setFormState(null)}
         footer={(
           <>

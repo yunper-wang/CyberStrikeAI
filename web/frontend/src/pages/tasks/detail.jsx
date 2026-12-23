@@ -43,7 +43,7 @@ export default function QueueDetail({ queueId, canWrite, canDelete, onClose, onC
 
   useEffect(() => {
     if (!running) return undefined;
-    const timer = setInterval(() => detail.reload(true), 4000);
+    const timer = setInterval(() => { if (!document.hidden) detail.reload(true); }, 4000); // BUG-44
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [running, queueId]);

@@ -1,7 +1,7 @@
 import {
   useCallback, useEffect, useMemo, useRef, useState
 } from 'react';
-import { api, errorMessage, postStream } from '../../lib/http.js';
+import { api, assertUploadSize, errorMessage, postStream, uploadTimeoutMs } from '../../lib/http.js';
 import { navigate, patchQuery, useQuery } from '../../lib/router.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { formatNumber, formatRelative } from '../../lib/format.js';
@@ -174,6 +174,7 @@ export default function ChatPage() {
   const canReadHitl = hasPermission('hitl:read');
 
   const conversationId = query.conversation || '';
+  const newDraftMark = query.new || '';
   const [conversations, setConversations] = useState([]);
   const [convTotal, setConvTotal] = useState(0);
   const [convLoading, setConvLoading] = useState(true);
@@ -314,32 +315,37 @@ export default function ChatPage() {
   }, []);
 
   /* ---------- 会话详情 / HITL 配置 / 待审批 ---------- */
+  const detailSeqRef = useRef(0);
   const loadDetail = useCallback(async id => {
+    const seq = ++detailSeqRef.current;
     if (!id) { setDetail(null); return null; }
     setDetailLoading(true);
     try {
       const payload = await api.get(
         `/conversations/${encodeURIComponent(id)}`,
         { include_process_details: 1 });
+      if (seq !== detailSeqRef.current) return null; // BUG-07 慢响应不覆盖新会话
       const conv = payload?.conversation || payload;
       setDetail(conv);
       setDetailError(null);
       return conv;
     } catch (err) {
-      setDetailError(err);
+      if (seq === detailSeqRef.current) setDetailError(err);
       return null;
     } finally {
-      setDetailLoading(false);
+      if (seq === detailSeqRef.current) setDetailLoading(false);
     }
   }, []);
 
+  const hitlSeqRef = useRef(0);
   const loadPendingHitl = useCallback(async id => {
+    const seq = ++hitlSeqRef.current;
     if (!id || !canReadHitl) { setPendingHitl([]); return; }
     try {
       const payload = await api.get('/hitl/pending', { conversationId: id, pageSize: 50 });
-      setPendingHitl(listOf(payload, 'items', 'pending', 'list'));
+      if (seq === hitlSeqRef.current) setPendingHitl(listOf(payload, 'items', 'pending', 'list'));
     } catch {
-      setPendingHitl([]);
+      // BUG-11: 失败保留旧待审批，不伪装成清零。
     }
   }, [canReadHitl]);
 
@@ -361,9 +367,11 @@ export default function ChatPage() {
     }
     loadDetail(conversationId);
     loadPendingHitl(conversationId);
+    let hitlCancelled = false;
     if (canReadHitl) {
       api.get(`/hitl/config/${encodeURIComponent(conversationId)}`)
         .then(cfg => {
+          if (hitlCancelled) return; // BUG-07
           const c = cfg?.hitl || cfg?.config || cfg || {};
           setHitlMode(['off', 'approval', 'review_edit'].includes(c.mode)
             ? c.mode : (c.enabled ? 'approval' : 'off'));
@@ -372,6 +380,7 @@ export default function ChatPage() {
         })
         .catch(() => { /* 无会话级配置时保持当前选择 */ });
     }
+    return () => { hitlCancelled = true; };
   }, [conversationId, loadDetail, loadPendingHitl, canReadHitl]);
 
   /* ---------- 活跃任务轮询 ---------- */
@@ -379,9 +388,9 @@ export default function ChatPage() {
     let cancelled = false;
     const poll = () => api.get('/agent-loop/tasks')
       .then(p => { if (!cancelled) setActiveTasks(listOf(p, 'tasks', 'items')); })
-      .catch(() => { if (!cancelled) setActiveTasks([]); });
+      .catch(() => { /* BUG-11: 轮询失败保留旧活跃任务，不伪装空闲 */ });
     poll();
-    const timer = setInterval(poll, 10000);
+    const timer = setInterval(() => { if (!document.hidden) poll(); }, 10000); // BUG-44
     return () => { cancelled = true; clearInterval(timer); };
   }, []);
 
@@ -393,6 +402,18 @@ export default function ChatPage() {
 
   // 流式跟随：仅当用户在底部附近时自动滚动，否则显示「回到底部」胶囊
   useEffect(() => { nearBottomRef.current = true; setShowToBottom(false); }, [conversationId]);
+  // BUG-20 命令面板「新建对话」带 new 标记：清草稿与附件（hash 相同也生效）
+  const newMarkRef = useRef('');
+  useEffect(() => {
+    if (newDraftMark && newDraftMark !== newMarkRef.current) {
+      newMarkRef.current = newDraftMark;
+      setInput('');
+      setAttachments([]);
+      setDetail(null);
+      setLive(null);
+      setStreamNotice(null);
+    }
+  }, [newDraftMark]);
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -531,6 +552,9 @@ export default function ChatPage() {
   /* ---------- 附件 ---------- */
   const uploadFiles = async files => {
     for (const file of files) {
+      try { assertUploadSize(file, 50 * 1024 * 1024); } catch (err) { // BUG-22
+        toast.error(errorMessage(err)); continue;
+      }
       const entry = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         fileName: file.name, mimeType: file.type || '', size: file.size,
@@ -542,7 +566,7 @@ export default function ChatPage() {
         const form = new FormData();
         form.append('file', file);
         if (conversationRef.current) form.append('conversationId', conversationRef.current);
-        const payload = await api.post('/chat-uploads', form);
+        const payload = await api.post('/chat-uploads', form, { timeout: uploadTimeoutMs(file) });
         const serverPath = String(payload?.absolutePath || payload?.path || '').trim();
         if (!serverPath) throw new Error('上传响应缺少文件路径');
         setAttachments(prev => prev.map(a => (a.id === entry.id
@@ -635,6 +659,14 @@ export default function ChatPage() {
     }
   }, [loadDetail, loadConversations]);
 
+  // BUG-21 发送失败且无回复时把草稿/附件回填（输入框已被用户改动则不覆盖）
+  const restoreDraft = useCallback(run => {
+    if (!run?.draft || run.draftRestored) return;
+    run.draftRestored = true;
+    setInput(prev => (prev ? prev : run.draft.input));
+    setAttachments(prev => (prev.length ? prev : run.draft.attachments));
+  }, []);
+
   const finishRun = useCallback(async run => {
     if (run.finished) return;
     run.finished = true;
@@ -645,6 +677,7 @@ export default function ChatPage() {
     loadPendingHitl(boundId);
     if (!boundId) {
       if (state.status === 'error' && !state.text.trim()) {
+        restoreDraft(run); // BUG-21
         setStreamNotice({
           tone: 'error',
           text: `执行失败：${state.error || state.notice || '未知错误'}`
@@ -653,8 +686,9 @@ export default function ChatPage() {
       return;
     }
     recheckRef.current = () => confirmRun(run, boundId);
-    await confirmRun(run, boundId);
-  }, [confirmRun, loadPendingHitl]);
+    const persisted = await confirmRun(run, boundId);
+    if (!persisted && state.status === 'error' && !state.text.trim()) restoreDraft(run); // BUG-21
+  }, [confirmRun, loadPendingHitl, restoreDraft]);
 
   const send = () => {
     if (!canExecute) {
@@ -671,7 +705,8 @@ export default function ChatPage() {
     const state = createStreamState({ conversationId: conversationRef.current });
     const run = {
       state, finished: false, abort: null, stopRequested: false,
-      startedAt: Date.now()
+      startedAt: Date.now(),
+      draft: { input, attachments: ready } // BUG-21 失败回填快照
     };
     runRef.current = run;
     nearBottomRef.current = true;
@@ -821,8 +856,11 @@ export default function ChatPage() {
     }
   };
 
+  const chainSeqRef = useRef(0);
   const loadAttackChain = async regenerate => {
     if (!conversationId) return;
+    const chainSeq = ++chainSeqRef.current; // BUG-23 慢响应不覆盖新会话
+    const chainConv = conversationId;
     if (regenerate) setChainRegenerating(true);
     else setChainLoading(true);
     setChainError(null);
@@ -833,14 +871,18 @@ export default function ChatPage() {
           {}, { timeout: 310000 })
         : await api.get(`/attack-chain/${encodeURIComponent(conversationId)}`,
           null, { timeout: 310000 });
+      if (chainSeq !== chainSeqRef.current || conversationRef.current !== chainConv) return;
       setAttackChain(payload?.attackChain || payload?.chain || payload);
       if (regenerate) toast.success('攻击链已重新生成');
     } catch (err) {
+      if (chainSeq !== chainSeqRef.current) return;
       // 错误在抽屉内以中文可读形式呈现（带重试/重新生成），不再只弹英文 toast。
       setChainError(err);
     } finally {
-      setChainLoading(false);
-      setChainRegenerating(false);
+      if (chainSeq === chainSeqRef.current) {
+        setChainLoading(false);
+        setChainRegenerating(false);
+      }
     }
   };
 

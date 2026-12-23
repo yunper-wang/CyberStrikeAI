@@ -398,7 +398,8 @@ button.stat:hover .stat-value { color: var(--brand); }
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   min-height: var(--control-h); padding: 0 16px; border-radius: var(--radius-pill);
   border: 1px solid var(--hairline); background: var(--surface); color: var(--text);
-  font-size: var(--fs-sm); font-weight: 550; white-space: nowrap;
+  font-size: var(--fs-sm); font-weight: 550; white-space: normal; overflow-wrap: anywhere;
+  max-width: 100%; text-align: center; line-height: 1.35;
   transition: background var(--dur-fast), border-color var(--dur-fast);
 }
 .btn:hover:not(:disabled) { background: var(--surface-2); }
@@ -494,7 +495,8 @@ html[data-theme='dark'] .select {
 .tag {
   display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 9px;
   border-radius: var(--radius-pill); font-size: var(--fs-meta); font-weight: var(--fw-title);
-  background: var(--neutral-soft); color: var(--neutral); white-space: nowrap;
+  background: var(--neutral-soft); color: var(--neutral); white-space: normal;
+  overflow-wrap: anywhere; max-width: 100%; line-height: 1.35;
 }
 .tag .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
 .tag-success { background: var(--success-soft); color: var(--success); }
@@ -666,6 +668,7 @@ html[data-theme='dark'] .select {
   border-radius: var(--radius-lg); box-shadow: var(--shadow); padding: 12px 16px; font-size: var(--fs-md);
   animation: pop-in .15s ease;
 }
+.toast-message { flex: 1; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .toast-success { border-left: 3px solid var(--success); }
 .toast-error { border-left: 3px solid var(--danger); }
 .toast-warning { border-left: 3px solid var(--warning); }

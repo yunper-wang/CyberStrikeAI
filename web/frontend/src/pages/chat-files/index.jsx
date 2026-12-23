@@ -45,7 +45,7 @@ export default function ChatFilesPage() {
   const toast = useToast();
   const { hasPermission } = useAuth();
   const canWrite = hasPermission('files:write');
-  const canDelete = hasPermission('files:delete') || canWrite;
+  const canDelete = hasPermission('files:delete');
   const [query, patchQuery] = useQuery();
   const mode = query.mode === 'browse' ? 'browse' : 'list';
   const currentDir = query.dir || '';
@@ -146,9 +146,10 @@ export default function ChatFilesPage() {
   };
 
   const copyPath = async item => {
+    const path = item.relativePath || item.path;
     try {
-      const payload = await resolvePath(item.relativePath, 'file');
-      await navigator.clipboard.writeText(payload?.absolutePath || item.relativePath);
+      const payload = await resolvePath(path, item.isDir ? 'directory' : 'file');
+      await navigator.clipboard.writeText(payload?.absolutePath || path);
       toast.success('路径已复制，可到对话中粘贴使用');
     } catch (err) {
       toast.error(errorMessage(err, '复制路径失败'));
@@ -164,15 +165,38 @@ export default function ChatFilesPage() {
     }
   };
 
+  /* 文件夹删除：已知非空时一次确认即带 recursive；列表筛选可能漏计，
+     后端 409（非空明示项数）为最终口径，收到后留在弹窗二次确认。 */
+  const askDeleteFolder = row => {
+    const prefix = `${row.path}/`;
+    const childCount = folders.filter(f => f.startsWith(prefix)).length
+      + files.filter(f => String(f.relativePath || '').startsWith(prefix)).length;
+    setConfirmDelete({
+      relativePath: row.path, isDir: true, name: row.name,
+      childCount, recursive: childCount > 0, serverMessage: ''
+    });
+  };
+
   const remove = async () => {
     setDeleting(true);
     try {
-      await deleteFile(confirmDelete.relativePath);
-      toast.success('已删除');
+      await deleteFile(confirmDelete.relativePath, Boolean(confirmDelete.recursive));
+      toast.success(confirmDelete.isDir ? '已删除文件夹' : '已删除');
+      const deletedPath = confirmDelete.relativePath;
       setConfirmDelete(null);
+      if (currentDir === deletedPath || currentDir.startsWith(`${deletedPath}/`)) {
+        setDir(dirOf(deletedPath));
+      }
       load();
     } catch (err) {
-      toast.error(errorMessage(err, '删除失败'));
+      if (confirmDelete.isDir && !confirmDelete.recursive && err?.status === 409) {
+        setConfirmDelete(prev => (prev ? {
+          ...prev, recursive: true,
+          serverMessage: errorMessage(err, '文件夹非空，确认后将连同全部内容一起删除')
+        } : prev));
+      } else {
+        toast.error(errorMessage(err, '删除失败'));
+      }
     } finally { setDeleting(false); }
   };
 
@@ -261,6 +285,22 @@ export default function ChatFilesPage() {
       </>
     );
   };
+
+  const folderActions = row => (
+    <>
+      <Button variant="text" size="sm" onClick={() => setDir(row.path)}>进入</Button>
+      <Menu label="更多操作" align="right"
+        items={[
+          { key: 'copy', label: '复制路径', onClick: () => copyPath(row) },
+          { separator: true },
+          {
+            key: 'delete', label: '删除文件夹', icon: 'trash', danger: true,
+            disabled: !canDelete, onClick: () => askDeleteFolder(row)
+          }
+        ]}
+        trigger={<IconBtn icon="dots" label="更多操作" plain size={16} />} />
+    </>
+  );
 
   /* 文件名列给足宽度并单行省略，避免长文件名竖排（旧缺陷） */
   const nameColumn = {
@@ -391,9 +431,7 @@ export default function ChatFilesPage() {
               rowKey={row => row.rowKey || row.relativePath}
               emptyTitle={mode === 'browse' ? '此文件夹为空' : '暂无文件'}
               emptyDescription="上传文件或调整筛选条件后重试。"
-              actions={row => (row.isDir
-                ? <Button variant="text" size="sm" onClick={() => setDir(row.path)}>进入</Button>
-                : fileActions(row))} />
+              actions={row => (row.isDir ? folderActions(row) : fileActions(row))} />
             {mode === 'list' ? (
               <Pagination page={page} pageSize={pageSize} total={total}
                 onPage={changePage}
@@ -423,9 +461,17 @@ export default function ChatFilesPage() {
         </Field>
       </Drawer>
 
-      <Confirm open={Boolean(confirmDelete)} title="删除文件" danger confirmLabel="删除"
+      <Confirm open={Boolean(confirmDelete)}
+        title={confirmDelete?.isDir ? '删除文件夹' : '删除文件'} danger
+        confirmLabel={confirmDelete?.isDir && confirmDelete?.recursive ? '连同内容删除' : '删除'}
         loading={deleting}
-        message={`确定删除文件 ${confirmDelete?.relativePath || ''} 吗？此操作不可恢复。`}
+        message={confirmDelete?.isDir
+          ? (confirmDelete.serverMessage
+            ? `${confirmDelete.serverMessage}。文件夹 ${confirmDelete.relativePath} 删除后不可恢复，确定继续吗？`
+            : confirmDelete.childCount > 0
+              ? `文件夹 ${confirmDelete.relativePath} 非空（当前列表可见 ${confirmDelete.childCount} 项），删除将连同全部内容一起删除，此操作不可恢复。确定继续吗？`
+              : `确定删除空文件夹 ${confirmDelete.relativePath} 吗？此操作不可恢复。`)
+          : `确定删除文件 ${confirmDelete?.relativePath || ''} 吗？此操作不可恢复。`}
         onConfirm={remove} onCancel={() => setConfirmDelete(null)} />
     </div>
   );

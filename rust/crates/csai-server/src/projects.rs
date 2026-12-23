@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::db::{Database, DatabaseError, sqlite_time_now};
+use crate::db::{Database, DatabaseError, escape_like, sqlite_time_now};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -510,10 +510,58 @@ impl Database {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
+        // 事实边显式级联（不只靠 FK ON DELETE CASCADE，FK 关闭的存量库也不留孤儿边）
+        sqlx::query("DELETE FROM project_fact_edges WHERE project_id = ?")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
         sqlx::query("DELETE FROM project_facts WHERE project_id = ?")
             .bind(id)
             .execute(&mut *transaction)
             .await?;
+        // 证据图显式级联（事实版本/能力/引用/校准/复核，同事实边口径）
+        for sql in [
+            "DELETE FROM capability_references WHERE project_id = ?",
+            "DELETE FROM project_capability_versions WHERE project_id = ?",
+            "DELETE FROM project_capabilities WHERE project_id = ?",
+            "DELETE FROM fact_calibration_tasks WHERE project_id = ?",
+            "DELETE FROM independent_reviews WHERE project_id = ?",
+            "DELETE FROM project_fact_versions WHERE project_id = ?",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *transaction).await?;
+        }
+        // 业务逻辑链路/用例/清单显式级联（同事实边口径，不只靠 FK）
+        for sql in [
+            "DELETE FROM business_flow_edges WHERE flow_id IN (SELECT id FROM business_flows WHERE project_id = ?)",
+            "DELETE FROM business_flow_nodes WHERE flow_id IN (SELECT id FROM business_flows WHERE project_id = ?)",
+            "DELETE FROM business_flows WHERE project_id = ?",
+            "DELETE FROM logic_test_cases WHERE project_id = ?",
+            "DELETE FROM logic_checklist_marks WHERE project_id = ?",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *transaction).await?;
+        }
+        // 评审/对照/路由/标记/预算显式级联（同事实边口径，不只靠 FK；
+        // model_prices 为全局价格表，不随项目删除）
+        for sql in [
+            "DELETE FROM route_findings WHERE project_id = ?",
+            "DELETE FROM app_routes WHERE project_id = ?",
+            "DELETE FROM poc_comparisons WHERE project_id = ?",
+            "DELETE FROM source_reviews WHERE project_id = ?",
+            "DELETE FROM source_verdicts WHERE project_id = ?",
+            "DELETE FROM source_candidates WHERE project_id = ?",
+            "DELETE FROM engagement_markers WHERE project_id = ?",
+            "DELETE FROM project_cost_budgets WHERE project_id = ?",
+            "DELETE FROM work_order_sessions WHERE project_id = ?",
+            "DELETE FROM work_order_events WHERE project_id = ?",
+            "DELETE FROM work_orders WHERE project_id = ?",
+            "DELETE FROM work_order_policies WHERE project_id = ?",
+            "DELETE FROM stuck_alerts WHERE project_id = ?",
+            "DELETE FROM execution_receipts WHERE project_id = ?",
+            "DELETE FROM verification_checks WHERE project_id = ?",
+            "DELETE FROM attack_tree_nodes WHERE project_id = ?",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *transaction).await?;
+        }
         sqlx::query("DELETE FROM project_lessons WHERE project_id = ?")
             .bind(id)
             .execute(&mut *transaction)
@@ -530,6 +578,26 @@ impl Database {
             .await?;
         transaction.commit().await?;
         Ok(true)
+    }
+
+    /// 存量孤儿事实清理（启动时调用，幂等）：删除 project_id 已不存在的
+    /// 事实与事实边。这类行源于旧版本删除未级联/FK 关闭期写入，所有查询
+    /// 都按项目作用域或 JOIN projects，本身不可达；启动清理而非查询过滤
+    /// 是为了真正回收存量数据，JOIN 过滤保留作纵深。返回 (事实数, 边数)。
+    pub async fn cleanup_orphan_project_facts(&self) -> Result<(u64, u64), DatabaseError> {
+        let edges = sqlx::query(
+            "DELETE FROM project_fact_edges
+             WHERE NOT EXISTS (SELECT 1 FROM projects WHERE projects.id = project_fact_edges.project_id)",
+        )
+        .execute(self.pool())
+        .await?;
+        let facts = sqlx::query(
+            "DELETE FROM project_facts
+             WHERE NOT EXISTS (SELECT 1 FROM projects WHERE projects.id = project_facts.project_id)",
+        )
+        .execute(self.pool())
+        .await?;
+        Ok((facts.rows_affected(), edges.rows_affected()))
     }
 
     pub async fn project_stats(&self, project_id: &str) -> Result<ProjectStats, DatabaseError> {
@@ -631,9 +699,9 @@ impl Database {
               AND (? = '' OR category = ?)
               AND (? = '' OR confidence = ?)
               AND (? = 0 OR confidence != 'deprecated')
-              AND (? = '' OR LOWER(fact_key) LIKE LOWER(?)
-                   OR LOWER(summary) LIKE LOWER(?)
-                   OR LOWER(COALESCE(body, '')) LIKE LOWER(?))
+              AND (? = '' OR LOWER(fact_key) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(summary) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(COALESCE(body, '')) LIKE LOWER(?) ESCAPE '\')
             ORDER BY pinned DESC, updated_at DESC
             LIMIT ? OFFSET ?
             "#,
@@ -662,7 +730,7 @@ impl Database {
         project_id: &str,
         filter: &ProjectFactListFilter,
     ) -> Result<Vec<ProjectFact>, DatabaseError> {
-        let pattern = format!("%{}%", filter.search);
+        let pattern = format!("%{}%", escape_like(&filter.search)); // BE-046
         let fetch_limit = if filter.sparse_only {
             10_000
         } else {
@@ -932,9 +1000,15 @@ impl Database {
             )
             .await?;
         }
-        self.get_project_fact_by_key(project_id, fact_key)
+        let saved = self
+            .get_project_fact_by_key(project_id, fact_key)
             .await?
-            .ok_or_else(|| DatabaseError::Invalid("failed to reload project fact".into()))
+            .ok_or_else(|| DatabaseError::Invalid("failed to reload project fact".into()))?;
+        self.snapshot_project_fact_version(&saved, confirmation_note, "", "")
+            .await?;
+        // 矛盾断言自动生成校准待办（幂等，只生成待办不改事实）
+        crate::evidence_graph::scan_contradictions(self.pool(), project_id, "").await?;
+        Ok(saved)
     }
 
     async fn replace_fact_links(
@@ -977,6 +1051,70 @@ impl Database {
             .await?;
         }
         Ok(())
+    }
+
+    /// 事实版本快照（证据图第二批）：内容与最新版本不同才追加新版本，
+    /// 保留修订原因与影响范围；存量事实首次快照为 v1 基线（原因如实标注）。
+    /// 返回最新版本号。表由 ensure_evidence_graph_tables 幂等创建。
+    pub async fn snapshot_project_fact_version(
+        &self,
+        fact: &ProjectFact,
+        change_reason: &str,
+        impact_scope: &str,
+        changed_by: &str,
+    ) -> Result<i64, DatabaseError> {
+        let latest = sqlx::query(
+            "SELECT version, fact_key, category, summary, body, confidence \
+             FROM project_fact_versions WHERE fact_id = ? ORDER BY version DESC LIMIT 1",
+        )
+        .bind(&fact.id)
+        .fetch_optional(self.pool())
+        .await?;
+        if let Some(row) = &latest {
+            let same = row.get::<String, _>("fact_key") == fact.fact_key
+                && row.get::<String, _>("category") == fact.category
+                && row.get::<String, _>("summary") == fact.summary
+                && row.get::<String, _>("body") == fact.body
+                && row.get::<String, _>("confidence") == fact.confidence;
+            if same {
+                return Ok(row.get::<i64, _>("version"));
+            }
+        }
+        let version = latest
+            .as_ref()
+            .map(|row| row.get::<i64, _>("version") + 1)
+            .unwrap_or(1);
+        let reason = if change_reason.trim().is_empty() {
+            if version == 1 {
+                "首次纳入版本管理（存量基线快照，历史修订原因未记录）"
+            } else {
+                "通过事实接口修订（未填写修订原因）"
+            }
+        } else {
+            change_reason.trim()
+        };
+        sqlx::query(
+            "INSERT INTO project_fact_versions \
+             (id, project_id, fact_id, fact_key, version, category, summary, body, \
+              confidence, change_reason, impact_scope, changed_by, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&fact.project_id)
+        .bind(&fact.id)
+        .bind(&fact.fact_key)
+        .bind(version)
+        .bind(&fact.category)
+        .bind(&fact.summary)
+        .bind(&fact.body)
+        .bind(&fact.confidence)
+        .bind(reason)
+        .bind(impact_scope.trim())
+        .bind(changed_by.trim())
+        .bind(sqlite_time_now())
+        .execute(self.pool())
+        .await?;
+        Ok(version)
     }
 
     pub async fn update_project_fact(
@@ -1085,7 +1223,18 @@ impl Database {
             )
             .await?;
         }
-        self.get_project_fact_by_id(id).await
+        let saved = self.get_project_fact_by_id(id).await?;
+        if let Some(saved) = &saved {
+            self.snapshot_project_fact_version(saved, &saved.confirmation_note.clone(), "", "")
+                .await?;
+            crate::evidence_graph::scan_contradictions(
+                self.pool(),
+                &saved.project_id.clone(),
+                "",
+            )
+            .await?;
+        }
+        Ok(saved)
     }
 
     pub async fn delete_project_fact(&self, id: &str) -> Result<bool, DatabaseError> {
@@ -1314,30 +1463,7 @@ impl Database {
                    AND (? = 'all' OR COALESCE(v.owner_user_id, '') = ?
                         OR EXISTS (SELECT 1 FROM rbac_resource_assignments a
                                    WHERE a.user_id = ? AND a.resource_type = 'vulnerability'
-                                     AND a.resource_id = v.id)
-                        OR (COALESCE(v.project_id, '') != ''
-                            AND (EXISTS (SELECT 1 FROM projects vp
-                                         WHERE vp.id = v.project_id
-                                           AND COALESCE(vp.owner_user_id, '') = ?)
-                                 OR EXISTS (SELECT 1 FROM rbac_resource_assignments vpa
-                                            WHERE vpa.user_id = ? AND vpa.resource_type = 'project'
-                                              AND vpa.resource_id = v.project_id)))
-                        OR (COALESCE(v.conversation_id, '') != ''
-                            AND EXISTS (
-                                SELECT 1 FROM conversations vc
-                                LEFT JOIN projects vcp ON vcp.id = vc.project_id
-                                WHERE vc.id = v.conversation_id
-                                  AND (
-                                      COALESCE(vc.owner_user_id, '') = ?
-                                      OR EXISTS (SELECT 1 FROM rbac_resource_assignments vca
-                                                 WHERE vca.user_id = ? AND vca.resource_type = 'conversation'
-                                                   AND vca.resource_id = vc.id)
-                                      OR COALESCE(vcp.owner_user_id, '') = ?
-                                      OR EXISTS (SELECT 1 FROM rbac_resource_assignments vcpa
-                                                 WHERE vcpa.user_id = ? AND vcpa.resource_type = 'project'
-                                                   AND vcpa.resource_id = vcp.id)
-                                  )
-                            )))) AS open_vulnerabilities
+                                     AND a.resource_id = v.id))) AS open_vulnerabilities
             "#,
         )
         .bind(scope)
@@ -1347,12 +1473,6 @@ impl Database {
         .bind(user_id)
         .bind(user_id)
         .bind(scope)
-        .bind(user_id)
-        .bind(user_id)
-        .bind(user_id)
-        .bind(user_id)
-        .bind(user_id)
-        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .fetch_one(self.pool())
@@ -1413,6 +1533,12 @@ impl Database {
         .bind(fact_key)
         .execute(self.pool())
         .await?;
+        if result.rows_affected() != 0
+            && let Some(fact) = self.get_project_fact_by_key(project_id, fact_key).await?
+        {
+            self.snapshot_project_fact_version(&fact, "废弃事实（deprecate）", "", "")
+                .await?;
+        }
         Ok(result.rows_affected() != 0)
     }
 
@@ -1436,6 +1562,12 @@ impl Database {
         .bind(fact_key)
         .execute(self.pool())
         .await?;
+        if result.rows_affected() != 0
+            && let Some(fact) = self.get_project_fact_by_key(project_id, fact_key).await?
+        {
+            self.snapshot_project_fact_version(&fact, "恢复事实（restore）", "", "")
+                .await?;
+        }
         Ok(result.rows_affected() != 0)
     }
 }
@@ -1505,10 +1637,10 @@ pub fn validate_fact_key(key: &str) -> Result<(), DatabaseError> {
             .is_some_and(|value| value.is_ascii_alphanumeric())
         || !key
             .chars()
-            .all(|value| value.is_ascii_alphanumeric() || "._/-".contains(value))
+            .all(|value| value.is_ascii_alphanumeric() || "._/:-".contains(value))
     {
         return Err(DatabaseError::Invalid(
-            "fact_key must start with an alphanumeric character and contain only letters, numbers, '.', '_', '/' or '-'".into(),
+            "fact_key 须以字母/数字开头，仅含字母、数字及 . _ / : -".into(),
         ));
     }
     Ok(())

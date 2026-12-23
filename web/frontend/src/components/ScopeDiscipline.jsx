@@ -133,7 +133,7 @@ export function ScopeDisciplineFields({ value, onChange, errors = {}, idPrefix =
           onChange={items => set({ acceptanceItems: items })} />
       </Field>
       {errors.outside ? (
-        <div style={{ margin: '10px 0' }}>
+        <div style={{ margin: '10px 0' }} id="scope-outside-error" tabIndex={-1}>
           <Alert tone="error">{errors.outside}</Alert>
         </div>
       ) : null}
@@ -169,6 +169,7 @@ export function ScopeDisciplinePanel({
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
   const [completing, setCompleting] = useState(false);
+  const [completeError, setCompleteError] = useState(''); // BUG-R10 闸门拦截原地可见
   const missing = missingAcceptance(discipline.acceptanceItems);
   const running = status === 'running' || status === 'pausing' || status === 'cancelling';
 
@@ -204,12 +205,22 @@ export function ScopeDisciplinePanel({
   };
 
   const complete = async () => {
+    // BUG-R10: 验收未达成先原地明示缺哪几条，不静默无反馈。
+    if (missing.length) {
+      const text = `目标验收未达成（缺 ${missing.length} 条：${missing.filter(Boolean).join('；') || '验收条目未达成'}），不能标记完成`;
+      setCompleteError(text);
+      toast.error(text);
+      return;
+    }
+    setCompleteError('');
     setCompleting(true);
     try {
       await onComplete();
       toast.success('已标记完成');
     } catch (err) {
-      toast.error(errorMessage(err, '标记完成失败'));
+      const text = errorMessage(err, '标记完成失败');
+      setCompleteError(text);
+      toast.error(text);
     } finally {
       setCompleting(false);
     }
@@ -235,6 +246,11 @@ export function ScopeDisciplinePanel({
           </Button>
         </span>
       ) : null}>
+      {completeError ? (
+        <div style={{ marginBottom: 12 }}>
+          <Alert tone="error">{completeError}</Alert>
+        </div>
+      ) : null}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
         <AuthorizationTag discipline={discipline} />
         <Tag tone={missing.length ? 'warning' : 'success'} dot>
@@ -297,7 +313,7 @@ export function ScopeDisciplinePanel({
       )) : <p className="muted small">尚未设置验收标准，未达成前不能标记完成。</p>}
       {missing.length && status !== 'completed' ? (
         <p className="muted small">
-          目标未达成不许标记完成：还缺 {formatNumber(missing.length)} 条（{missing.join('；')}）。
+          {`目标未达成不许标记完成：还缺 ${missing.length} 条（${missing.filter(Boolean).join('；') || '验收条目未达成'}）。`}
         </p>
       ) : null}
 

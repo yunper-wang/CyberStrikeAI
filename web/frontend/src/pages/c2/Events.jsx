@@ -74,7 +74,7 @@ export default function EventsPanel({ canDelete }) {
 
   /* 5s 轮询兜底 + SSE 实时推送（收到事件 250ms 防抖刷新） */
   useEffect(() => {
-    const timer = setInterval(() => load(true), 5000);
+    const timer = setInterval(() => { if (!document.hidden) load(true); }, 5000); // BUG-44
     return () => clearInterval(timer);
   }, [load]);
 

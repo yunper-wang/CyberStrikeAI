@@ -96,7 +96,8 @@ const execTag = status => {
 };
 const durationMsOf = exec => {
   const raw = Number(exec?.duration);
-  if (Number.isFinite(raw) && raw > 0) return raw / 1e6;
+  // 后端 duration 即 duration_ms（毫秒），此前误按纳秒除 1e6 导致恒显 0 毫秒。
+  if (Number.isFinite(raw) && raw > 0) return raw;
   const start = exec?.startTime ? new Date(exec.startTime).getTime() : NaN;
   const end = exec?.endTime ? new Date(exec.endTime).getTime() : NaN;
   return Number.isFinite(start) && Number.isFinite(end) && end >= start ? end - start : null;

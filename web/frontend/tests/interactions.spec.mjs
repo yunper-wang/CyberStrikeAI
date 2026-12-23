@@ -14,11 +14,14 @@ async function gotoReady(page, hash) {
   await expect(page.locator('.skeleton-rows')).toHaveCount(0, { timeout: 15000 });
 }
 
-test('登录流程：填表单进入仪表盘，错误为空时按钮禁用', async ({ page }) => {
+test('登录流程：填表单进入仪表盘，空表单按钮可点并报字段错误', async ({ page }) => {
   await installAllMocks(page, {}, { authenticated: false });
   await page.goto('./');
   const loginButton = page.getByRole('button', { name: '登录', exact: true });
-  await expect(loginButton).toBeDisabled();
+  // 自动填充兼容：state 为空不禁用按钮（填充值可能只在 DOM），空提交报字段错误
+  await expect(loginButton).toBeEnabled();
+  await loginButton.click();
+  await expect(page.getByText('请输入用户名')).toBeVisible();
   await page.getByPlaceholder('请输入用户名').fill('admin');
   await page.getByPlaceholder('请输入密码').fill('mock-password');
   await expect(loginButton).toBeEnabled();

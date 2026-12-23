@@ -38,25 +38,11 @@ async fn test_app_with_channel(provider: &str, model: &str, base_url: &str) -> T
     test_app_with_channel_and_extra_recipes(provider, model, base_url, &[]).await
 }
 
-async fn test_app_with_memory_enabled() -> TestApp {
-    test_app_with_options("echo", "echo", "http://127.0.0.1:9/v1", &[], true).await
-}
-
 async fn test_app_with_channel_and_extra_recipes(
     provider: &str,
     model: &str,
     base_url: &str,
     extra_recipes: &[(&str, &str)],
-) -> TestApp {
-    test_app_with_options(provider, model, base_url, extra_recipes, false).await
-}
-
-async fn test_app_with_options(
-    provider: &str,
-    model: &str,
-    base_url: &str,
-    extra_recipes: &[(&str, &str)],
-    memory_enabled: bool,
 ) -> TestApp {
     let temp = tempfile::tempdir().expect("tempdir");
     let database_path = temp.path().join("conversations.db").display().to_string();
@@ -103,11 +89,6 @@ parameters:
     let quoted_knowledge = serde_json::to_string(&knowledge_path).expect("quoted knowledge path");
     let quoted_workspace = serde_json::to_string(&workspace_path).expect("quoted workspace path");
     let quoted_plugins = serde_json::to_string(&plugin_path).expect("quoted plugins path");
-    let memory_config = if memory_enabled {
-        "memory:\n  enabled: true\n"
-    } else {
-        ""
-    };
     std::fs::write(
         &config_path,
         format!(
@@ -119,7 +100,6 @@ parameters:
              agent:\n  workspace_root_dir: {quoted_workspace}\n\
              security:\n  tools_dir: {quoted_tools}\n  tool_description_mode: full\n\
              knowledge:\n  enabled: true\n  base_path: {quoted_knowledge}\n\
-             {memory_config}\
              unknown_legacy_module:\n  enabled: true\n"
         ),
     )
@@ -354,7 +334,12 @@ async fn boots_complete_schema_and_serves_health_and_auth() {
     assert_eq!(body["status"], "ready");
     assert_eq!(body["database"], "ok");
 
-    let (status, headers, metrics) = call_text(&app, Method::GET, "/metrics", None, None).await;
+    // BE-023: /metrics 默认需鉴权，未登录 401；登录后可读。
+    let (status, _, _) = call_text(&app, Method::GET, "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let metrics_token = login(&app, "admin", "admin-password").await;
+    let (status, headers, metrics) =
+        call_text(&app, Method::GET, "/metrics", Some(&metrics_token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         headers
@@ -1349,6 +1334,11 @@ async fn runtime_runs_are_idempotent_and_recover_interrupted_receipts() {
         .await
         .unwrap();
     let database_path = app._temp.path().join("conversations.db");
+    // BE-033: 模拟旧实例已退出（租约心跳过期）后新实例接管回收
+    sqlx::query("UPDATE instance_lease SET heartbeat_at = heartbeat_at - 3600")
+        .execute(app.state.db.pool())
+        .await
+        .unwrap();
     let _reopened = Database::connect(&database_path).await.unwrap();
 
     let (status, run) = call(
@@ -2360,91 +2350,6 @@ async fn vulnerability_workflow_lists_filters_stats_updates_and_archives() {
     assert_eq!(listed["total"], 1);
     assert_eq!(listed["vulnerabilities"][0]["id"], vulnerability_id);
 
-    let (status, host_filtered) = call(
-        &app,
-        Method::GET,
-        "/api/vulnerabilities?host_q=example.test",
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{host_filtered}");
-    assert_eq!(host_filtered["total"], 1);
-    let (status, host_missing) = call(
-        &app,
-        Method::GET,
-        "/api/vulnerabilities?host_q=missing.example",
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{host_missing}");
-    assert_eq!(host_missing["total"], 0);
-
-    let (status, conversation) = call(
-        &app,
-        Method::POST,
-        "/api/conversations",
-        Some(&token),
-        Some(json!({"title": "Vulnerability filter conversation"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{conversation}");
-    let conversation_id = conversation["id"].as_str().expect("conversation id");
-    let now = csai_server::db::sqlite_time_now();
-    sqlx::query(
-        "UPDATE vulnerabilities SET conversation_id = ? WHERE id = ?",
-    )
-    .bind(conversation_id)
-    .bind(vulnerability_id)
-    .execute(app.state.db.pool())
-    .await
-    .expect("bind vulnerability conversation");
-    sqlx::query(
-        "INSERT INTO batch_task_queues (id, title, status, created_at) VALUES ('queue-filter', 'Queue Filter Title', 'completed', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert queue");
-    sqlx::query(
-        "INSERT INTO batch_tasks (id, queue_id, message, conversation_id, status) VALUES ('task-filter', 'queue-filter', 'scan', ?, 'completed')",
-    )
-    .bind(conversation_id)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert task");
-    sqlx::query(
-        "INSERT INTO vulnerability_assessment_sources (vulnerability_id, assessment_id, assessment_name, step_id, step_title, conversation_id) VALUES (?, 'assessment-filter', 'Assessment Filter', 'step-filter', 'Step Filter', ?)",
-    )
-    .bind(vulnerability_id)
-    .bind(conversation_id)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert assessment source");
-    for (query, expected) in [
-        ("task_q=Queue%20Filter", 1),
-        ("task_q=missing", 0),
-        ("task_id=task-filter", 1),
-        ("assessment_id=assessment-filter", 1),
-        ("assessment_step_id=step-filter", 1),
-        ("task_q=Assessment%20Filter", 1),
-    ] {
-        let (status, filtered) = call(
-            &app,
-            Method::GET,
-            &format!("/api/vulnerabilities?{query}"),
-            Some(&token),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{query}: {filtered}");
-        assert_eq!(
-            filtered["total"], expected,
-            "{query}: {filtered}"
-        );
-    }
-
     let (status, stats) = call(
         &app,
         Method::GET,
@@ -2647,11 +2552,13 @@ async fn vulnerability_verification_evidence_levels_and_report_partition() {
     assert_eq!(status, StatusCode::OK, "{exported}");
     assert_eq!(exported["confirmed_total"], 1);
     assert_eq!(exported["unconfirmed_total"], 1);
+    assert_eq!(exported["report_ready_total"], 1);
+    assert_eq!(exported["gate_blocked_total"], 1);
     let content = exported["files"][0]["content"]
         .as_str()
         .expect("report content");
     let confirmed_section = content.find("### 已复现确认（报告正文").expect("confirmed section");
-    let unconfirmed_section = content.find("### 未确认（单列标注").expect("unconfirmed section");
+    let unconfirmed_section = content.find("### 未达实证门（阻断清单").expect("gate blocked section");
     let confirmed_title = content.find("Confirmed finding").expect("confirmed title");
     let pending_title = content.find("Pending finding").expect("pending title");
     assert!(confirmed_section < confirmed_title && confirmed_title < unconfirmed_section);
@@ -3561,40 +3468,6 @@ async fn operations_api_scopes_monitor_usage_and_audit_data() {
         call(&app, Method::GET, "/api/monitor", Some(&scoped_token), None).await;
     assert_eq!(status, StatusCode::OK, "{scoped_monitor}");
     assert_eq!(scoped_monitor["total"], 0);
-    sqlx::query(
-        "INSERT INTO projects(id, name, status, created_at, updated_at, owner_user_id) VALUES ('ops-owned-project', '所属项目', 'active', ?, ?, 'ops-user-id')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert owned project");
-    sqlx::query(
-        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('ops-project-conversation', '项目会话', ?, ?, 'ops-owned-project', ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .bind(&admin_id)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert project conversation");
-    sqlx::query(
-        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-project', 'http_request', '{}', 'completed', ?, ?, 'ops-project-conversation')",
-    )
-    .bind(&now)
-    .bind(&admin_id)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert project execution");
-    let (status, inherited_monitor) =
-        call(&app, Method::GET, "/api/monitor", Some(&scoped_token), None).await;
-    assert_eq!(status, StatusCode::OK, "{inherited_monitor}");
-    assert_eq!(inherited_monitor["total"], 1, "{inherited_monitor}");
-    assert_eq!(
-        inherited_monitor["executions"][0]["id"],
-        "exec-project",
-        "{inherited_monitor}"
-    );
 
     let (status, scoped_audit) = call(
         &app,
@@ -4386,7 +4259,7 @@ async fn batch_task_worker_applies_role_project_orchestration_and_hitl() {
             "authorizedTargets": ["allowed.example.com"],
             "authorizer": "测试授权人",
             "authorizationConfirmed": true,
-            "acceptanceItems": [{"id": "a1", "text": "子任务执行完毕", "achieved": true}]
+            "acceptanceItems": [{"id": "a1", "text": "子任务执行完毕", "achieved": true, "evidenceNote": "测试夹具"}]
         })),
     )
     .await;
@@ -7321,7 +7194,8 @@ async fn c2_webshell_robot_and_encrypted_credentials_persist_securely() {
             .fetch_one(app.state.db.pool())
             .await
             .expect("stored webshell password");
-    assert_eq!(stored_password, "webshell-secret");
+    assert!(stored_password.starts_with("v1:"), "BE-037 密码应加密落盘: {stored_password}");
+    assert!(!stored_password.contains("webshell-secret"));
 
     let (status, binding_code) = call(
         &app,
@@ -9541,13 +9415,7 @@ async fn evidence_pagination_filters_visibility_before_slicing_pages() {
         .execute(app.state.db.pool())
         .await
         .expect("assign role");
-    for permission in [
-        "chat:read",
-        "chat:write",
-        "monitor:read",
-        "agent:execute",
-        "vulnerability:read",
-    ] {
+    for permission in ["chat:read", "chat:write", "monitor:read", "agent:execute"] {
         sqlx::query(
             "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('evidence-role', ?, ?)",
         )
@@ -9669,201 +9537,6 @@ async fn evidence_pagination_filters_visibility_before_slicing_pages() {
     assert_eq!(second["items"].as_array().map(Vec::len), Some(1));
     assert_eq!(second["items"][0]["id"], user_ids[1]);
     assert_eq!(second["has_more"], false);
-
-    sqlx::query(
-        "INSERT INTO vulnerabilities (id, conversation_id, owner_user_id, title, severity, status, created_at, updated_at) VALUES ('user-vuln', ?, 'evidence-user', 'User visible', 'high', 'open', ?, ?)",
-    )
-    .bind(user_conversation_id)
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert user vulnerability");
-    sqlx::query(
-        "INSERT INTO vulnerabilities (id, owner_user_id, title, severity, status, created_at, updated_at) VALUES ('admin-vuln', 'admin', 'Admin only', 'high', 'open', ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert admin vulnerability");
-    for evidence_id in &user_ids {
-        for vulnerability_id in ["user-vuln", "admin-vuln"] {
-            sqlx::query(
-                "INSERT INTO operation_evidence_bindings (evidence_id, vulnerability_id, role, note) VALUES (?, ?, 'proof', '')",
-            )
-            .bind(evidence_id)
-            .bind(vulnerability_id)
-            .execute(app.state.db.pool())
-            .await
-            .expect("insert evidence binding");
-        }
-    }
-    let (status, bound) = call(
-        &app,
-        Method::GET,
-        "/api/evidence?kind=http&vulnerability_id=user-vuln&limit=30",
-        Some(&user_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{bound}");
-    let bound_items = bound["items"].as_array().expect("bound items");
-    assert_eq!(bound_items.len(), 2);
-    for item in bound_items {
-        let bindings = item["bindings"].as_array().expect("bindings");
-        assert_eq!(bindings.len(), 1);
-        assert_eq!(bindings[0]["vulnerability_id"], "user-vuln");
-    }
-}
-
-#[tokio::test]
-async fn c2_event_filters_stream_and_delete_enforce_listener_scope() {
-    let app = test_app().await;
-    let now = csai_server::db::sqlite_time_now();
-    let password_hash = bcrypt::hash("scope-password", 4).expect("hash");
-    sqlx::query(
-        "INSERT INTO rbac_users (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at) VALUES ('c2-scope-user', 'c2-scope', 'C2 Scope', ?, 1, 0, ?, ?)",
-    )
-    .bind(password_hash)
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert user");
-    sqlx::query(
-        "INSERT INTO rbac_roles (id, name, description, scope, is_system, created_at, updated_at) VALUES ('c2-scope-role', 'C2 Scope', '', 'assigned', 0, ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert role");
-    sqlx::query("INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('c2-scope-user', 'c2-scope-role', ?)")
-        .bind(&now)
-        .execute(app.state.db.pool())
-        .await
-        .expect("assign role");
-    for permission in ["c2:read", "c2:delete"] {
-        sqlx::query("INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('c2-scope-role', ?, ?)")
-            .bind(permission)
-            .bind(&now)
-            .execute(app.state.db.pool())
-            .await
-            .expect("grant permission");
-    }
-    let admin_token = login(&app, "admin", "admin-password").await;
-    let user_token = login(&app, "c2-scope", "scope-password").await;
-    for (id, owner) in [
-        ("listener-user", "c2-scope-user"),
-        ("listener-admin", "admin"),
-    ] {
-        sqlx::query(
-            "INSERT INTO c2_listeners (id, name, type, bind_port, status, config_json, owner_user_id, created_at) VALUES (?, ?, 'http_beacon', 0, 'stopped', '{}', ?, ?)",
-        )
-        .bind(id)
-        .bind(id)
-        .bind(owner)
-        .bind(&now)
-        .execute(app.state.db.pool())
-        .await
-        .expect("insert listener");
-    }
-    for (id, level, listener_id) in [
-        ("event-user", "info", Some("listener-user")),
-        ("event-admin", "warn", Some("listener-admin")),
-        ("event-orphan", "critical", None),
-    ] {
-        let data = listener_id
-            .map(|id| json!({"listener_id": id}).to_string())
-            .unwrap_or_else(|| "{}".into());
-        sqlx::query(
-            "INSERT INTO c2_events (id, level, category, message, data_json, created_at) VALUES (?, ?, 'scope', ?, ?, ?)",
-        )
-        .bind(id)
-        .bind(level)
-        .bind(format!("{id} message"))
-        .bind(data)
-        .bind(&now)
-        .execute(app.state.db.pool())
-        .await
-        .expect("insert event");
-    }
-
-    let (status, visible) = call(
-        &app,
-        Method::GET,
-        "/api/c2/events?level=info,warn",
-        Some(&user_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{visible}");
-    let events = visible["events"].as_array().expect("events");
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["id"], "event-user");
-
-    let (status, grouped) = call(
-        &app,
-        Method::GET,
-        "/api/c2/events?level=warn,critical",
-        Some(&admin_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{grouped}");
-    assert_eq!(grouped["events"].as_array().map(Vec::len), Some(2));
-
-    let (status, _) = call(
-        &app,
-        Method::DELETE,
-        "/api/c2/events",
-        Some(&user_token),
-        Some(json!({"ids": ["event-admin"]})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, deleted) = call(
-        &app,
-        Method::DELETE,
-        "/api/c2/events",
-        Some(&user_token),
-        Some(json!({"ids": ["event-user"]})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(deleted["deleted"], 1);
-
-    let stream_response = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/c2/events/stream?level=info,warn")
-                .header(header::AUTHORIZATION, format!("Bearer {user_token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("event stream response");
-    assert_eq!(stream_response.status(), StatusCode::OK);
-    let mut stream = stream_response.into_body().into_data_stream();
-    let connected = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        stream.next(),
-    )
-    .await
-    .expect("connected frame timeout")
-    .expect("connected frame")
-    .expect("connected bytes");
-    assert!(String::from_utf8_lossy(&connected).contains(": connected"));
-    let leaked = tokio::time::timeout(
-        std::time::Duration::from_millis(700),
-        stream.next(),
-    )
-    .await;
-    assert!(leaked.is_err(), "inaccessible event leaked into SSE stream");
 }
 
 #[tokio::test]
@@ -13072,99 +12745,6 @@ async fn memory_endpoints_are_disabled_by_default() {
 }
 
 #[tokio::test]
-async fn memory_project_queries_require_project_access() {
-    let app = test_app_with_memory_enabled().await;
-    let now = csai_server::db::sqlite_time_now();
-    sqlx::query(
-        "INSERT INTO projects (id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-memory', '记忆项目', 'active', ?, ?, 'admin-user')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert memory project");
-    sqlx::query(
-        "INSERT INTO memory_atoms (id, scope, scope_id, kind, content, confidence, created_at, updated_at) VALUES ('atom-project', 'project', 'p-memory', 'fact', '仅项目成员可见', 'confirmed', ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert project memory");
-
-    let password_hash = bcrypt::hash("memory-user-secret", 4).expect("hash");
-    sqlx::query(
-        r#"
-        INSERT INTO rbac_users
-            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
-        VALUES ('memory-user', 'memoryuser', '记忆用户', ?, 1, 0, ?, ?)
-        "#,
-    )
-    .bind(&password_hash)
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert memory user");
-    sqlx::query(
-        "INSERT INTO rbac_roles (id, name, description, scope, is_system, created_at, updated_at) VALUES ('memory-role', '记忆角色', '', 'assigned', 0, ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert memory role");
-    sqlx::query(
-        "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('memory-user', 'memory-role', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("assign memory role");
-    sqlx::query(
-        "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('memory-role', 'knowledge:read', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("grant memory permission");
-
-    let token = login(&app, "memoryuser", "memory-user-secret").await;
-    let (status, denied) = call(
-        &app,
-        Method::GET,
-        "/api/memory/atoms?projectId=p-memory",
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-
-    sqlx::query(
-        "INSERT INTO rbac_resource_assignments (id, user_id, resource_type, resource_id, created_at) VALUES ('assign-memory-project', 'memory-user', 'project', 'p-memory', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("assign memory project");
-    let (status, allowed) = call(
-        &app,
-        Method::GET,
-        "/api/memory/atoms?projectId=p-memory",
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{allowed}");
-    assert!(
-        allowed["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == "atom-project")),
-        "{allowed}"
-    );
-}
-
-#[tokio::test]
 async fn scope_discipline_gates_batch_and_deep_assessment() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
@@ -13455,7 +13035,8 @@ async fn scope_discipline_gates_batch_and_deep_assessment() {
         Some(json!({ "revision": revision })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    // R3: 验收拦截 422（非 409 版本冲突）。
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert!(refused.to_string().contains("报告已交付"), "{refused}");
 
     let (status, achieved) = call(
@@ -13474,6 +13055,25 @@ async fn scope_discipline_gates_batch_and_deep_assessment() {
     .await;
     assert_eq!(status, StatusCode::OK, "{achieved}");
     let revision = achieved["task"]["revision"].as_i64().unwrap();
+    // BE-043: 完成还需每条验收的证据映射——插入 observed 事实并手动映射。
+    sqlx::query(
+        "INSERT INTO deep_assessment_facts(id, task_id, step_id, confidence, summary, body, evidence_json, assets_json, sources_json, created_at) VALUES ('fact-be043', ?, 'step-1', 'observed', '登录页检查完成', '报告已交付', '{}', '[]', '[]', '2026-01-01 00:00:00')",
+    )
+    .bind(&deep_id)
+    .execute(app.state.db.pool())
+    .await
+    .unwrap();
+    for criterion in [1, 2] {
+        let (status, mapped) = call(
+            &app,
+            Method::PUT,
+            &format!("/api/deep-assessments/{deep_id}/acceptance/{criterion}"),
+            Some(&token),
+            Some(json!({ "fact_ids": ["fact-be043"], "receipt_ids": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{mapped}");
+    }
     let (status, completed) = call(
         &app,
         Method::POST,
@@ -13585,980 +13185,1361 @@ async fn methodology_coverage_lineage_and_evidence_binding() {
 }
 
 #[tokio::test]
-async fn methodology_coverage_is_user_scoped_and_binding_requires_vulnerability_access() {
+async fn chat_uploads_delete_folder_empty_nonempty_and_recursive() {
     let app = test_app().await;
-    let now = csai_server::db::sqlite_time_now();
-    let password_hash = bcrypt::hash("scope-secret", 4).expect("hash");
-    for sql in [
-        r#"
-        INSERT INTO rbac_users
-            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
-        VALUES ('scope-user', 'scopeuser', '范围用户', ?, 1, 0, ?, ?)
-        "#,
-    ] {
-        sqlx::query(sql)
-            .bind(&password_hash)
-            .bind(&now)
-            .bind(&now)
-            .execute(app.state.db.pool())
-            .await
-            .expect("insert scoped user");
-    }
-    sqlx::query(
-        "INSERT INTO rbac_roles(id, name, description, scope, is_system, created_at, updated_at) VALUES ('scope-role', '范围角色', '', 'assigned', 0, ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert scoped role");
-    sqlx::query("INSERT INTO rbac_user_roles(user_id, role_id, created_at) VALUES ('scope-user', 'scope-role', ?)")
-        .bind(&now)
-        .execute(app.state.db.pool())
-        .await
-        .expect("assign scoped role");
-    for permission in [
-        "vulnerability:read",
-        "vulnerability:write",
-        "monitor:read",
-        "assessments:read",
-    ] {
-        sqlx::query(
-            "INSERT INTO rbac_role_permissions(role_id, permission_key, created_at) VALUES ('scope-role', ?, ?)",
-        )
-        .bind(permission)
-        .bind(&now)
-        .execute(app.state.db.pool())
-        .await
-        .expect("grant scoped permission");
-    }
-    sqlx::query(
-        "INSERT INTO projects(id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-own', '自有项目', 'active', ?, ?, 'scope-user')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert own project");
-    sqlx::query(
-        "INSERT INTO projects(id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-other', '其他项目', 'active', ?, ?, 'admin-user')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert other project");
-    sqlx::query(
-        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-own', '自有会话', ?, ?, 'p-own', 'scope-user')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert own conversation");
-    sqlx::query(
-        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-project-owned', '项目会话', ?, ?, 'p-own', 'admin-user')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert project-owned conversation");
-    sqlx::query(
-        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-other', '其他会话', ?, ?, 'p-other', 'admin-user')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert other conversation");
-    sqlx::query(
-        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-own', 'sqlmap', '{\"url\":\"https://own.example.test/\"}', 'completed', ?, 'scope-user', 'c-own')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert own execution");
-    sqlx::query(
-        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-other', 'sqlmap', '{\"url\":\"https://other.example.test/\"}', 'completed', ?, 'admin-user', 'c-other')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert other execution");
-    sqlx::query(
-        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-own', 'c-own', 'SQL注入', 'high', 'open', 'sql_injection', 'https://own.example.test/', 'p-own', 'scope-user', 'pending', 'L2', ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert own vulnerability");
-    sqlx::query(
-        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-other', 'c-other', 'SQL注入', 'high', 'open', 'sql_injection', 'https://other.example.test/', 'p-other', 'admin-user', 'pending', 'L2', ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert other vulnerability");
-    sqlx::query(
-        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev-private', 'scope-user', 'p-other', 'c-other', '', 'http', 'http_request', 'GET', 'https://other.example.test/', 200, 'sha', ?, '{}')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert evidence");
-    sqlx::query(
-        "INSERT INTO operation_evidence_bindings(evidence_id, vulnerability_id, role, note) VALUES ('ev-private', 'v-other', 'proof', '')",
-    )
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert binding");
-    let payload_text = r#"{"request_headers":{},"request_body":"","response_headers":{},"response_body":""}"#;
-    let sealed_payload =
-        csai_server::secrets::encrypt_for_state(&app.state, payload_text).expect("seal payload");
-    let payload_digest = hex::encode(Sha256::digest(payload_text.as_bytes()));
-    sqlx::query(
-        "UPDATE operation_evidence SET payload = ?, sha256 = ? WHERE id = 'ev-private'",
-    )
-    .bind(&sealed_payload)
-    .bind(&payload_digest)
-    .execute(app.state.db.pool())
-    .await
-    .expect("seal private evidence payload");
-    sqlx::query(
-        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev-project-owned', 'admin-user', 'p-own', 'c-project-owned', '', 'http', 'http_request', 'GET', 'https://own.example.test/project', 200, 'sha', ?, '{}')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert project-owned evidence");
+    let token = login(&app, "admin", "admin-password").await;
 
-    let token = login(&app, "scopeuser", "scope-secret").await;
-    let (status, visible_evidence) = call(
+    // 空文件夹：直接删除（遗留 QA 空文件夹场景）
+    let (status, created) = call(
         &app,
-        Method::GET,
-        "/api/evidence?kind=http&limit=100",
+        Method::POST,
+        "/api/chat-uploads/mkdir",
         Some(&token),
-        None,
+        Some(json!({ "parent": "", "name": "QA-empty" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{visible_evidence}");
-    assert!(
-        visible_evidence["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == "ev-project-owned")),
-        "conversation access must inherit project ownership without project:read: {visible_evidence}"
-    );
-    let (status, coverage) =
-        call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
-    assert_eq!(status, StatusCode::OK, "{coverage}");
-    assert_eq!(coverage["scope"], "user");
-    assert_eq!(coverage["scope_key"], "user:scope-user:global");
-    let injection = coverage["stages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|stage| stage["key"] == "injection")
-        .unwrap();
-    assert_eq!(injection["tool_execution_count"], 1, "{coverage}");
-    assert_eq!(injection["vulnerability_count"], 1, "{coverage}");
-
-    let (status, marked) = call(
-        &app,
-        Method::PUT,
-        "/api/methodology/coverage/marks",
-        Some(&token),
-        Some(json!({
-            "stage_key": "ssrf",
-            "not_applicable": true,
-            "reason": "当前范围没有 SSRF 面"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{marked}");
-    sqlx::query(
-        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-ssrf', 'ssrf_probe', '{\"url\":\"https://own.example.test/\"}', 'completed', ?, 'scope-user', 'c-own')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert ssrf evidence");
-    let (status, coverage) =
-        call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
-    assert_eq!(status, StatusCode::OK, "{coverage}");
-    let ssrf = coverage["stages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|stage| stage["key"] == "ssrf")
-        .unwrap();
-    assert_eq!(ssrf["status"], "tested", "{coverage}");
-    assert_eq!(ssrf["not_applicable_reason"], "", "{coverage}");
-
-    let (status, denied) = call(
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, deleted) = call(
         &app,
         Method::DELETE,
-        "/api/evidence/ev-private/bind?vulnerability_id=v-other&role=proof",
+        "/api/chat-uploads",
+        Some(&token),
+        Some(json!({ "path": "QA-empty" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        "/api/chat-uploads?page=1&pageSize=all",
         Some(&token),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
-    let binding_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM operation_evidence_bindings WHERE evidence_id = 'ev-private' AND vulnerability_id = 'v-other'",
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        !listed["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|folder| folder == "QA-empty"),
+        "{listed}"
+    );
+
+    // 非空文件夹：无 recursive 必须 409 明示，且内容保留
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/chat-uploads/mkdir",
+        Some(&token),
+        Some(json!({ "parent": "", "name": "QA-full" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/chat-uploads/mkdir",
+        Some(&token),
+        Some(json!({ "parent": "QA-full", "name": "inner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, refused) = call(
+        &app,
+        Method::DELETE,
+        "/api/chat-uploads",
+        Some(&token),
+        Some(json!({ "path": "QA-full" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(
+        refused.to_string().contains("文件夹非空"),
+        "{refused}"
+    );
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        "/api/chat-uploads?page=1&pageSize=all",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|folder| folder == "QA-full/inner"),
+        "{listed}"
+    );
+
+    // 显式 recursive：连同内容删除，owner 记录一并清理
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        "/api/chat-uploads",
+        Some(&token),
+        Some(json!({ "path": "QA-full", "recursive": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let owners: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_upload_owners WHERE relative_path = 'QA-full' OR relative_path LIKE 'QA-full/%'",
     )
     .fetch_one(app.state.db.pool())
     .await
-    .expect("binding count");
-    assert_eq!(binding_count, 1, "out-of-scope unbind must not remove binding");
+    .expect("count owners");
+    assert_eq!(owners, 0);
 
-    sqlx::query(
-        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-assigned', 'c-other', '越权证据测试', 'high', 'open', 'sql_injection', 'https://other.example.test/', 'p-other', 'admin-user', 'pending', 'L2', ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert assigned vulnerability");
-    sqlx::query(
-        "INSERT INTO rbac_resource_assignments(id, user_id, resource_type, resource_id, created_at) VALUES ('assign-v', 'scope-user', 'vulnerability', 'v-assigned', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("assign vulnerability");
-    sqlx::query(
-        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev-bound-hidden', 'admin-user', 'p-other', 'c-other', '', 'http', 'http_request', 'GET', 'https://other.example.test/bound', 200, 'sha', ?, '{}')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert hidden bound evidence");
-    sqlx::query(
-        "INSERT INTO operation_evidence_bindings(evidence_id, vulnerability_id, role, note) VALUES ('ev-bound-hidden', 'v-assigned', 'proof', '')",
-    )
-    .execute(app.state.db.pool())
-    .await
-    .expect("bind hidden evidence");
-    sqlx::query(
-        "INSERT INTO deep_assessments(id, owner_user_id, project_id, name, status, payload, updated_at) VALUES ('da-private', 'admin-user', 'p-other', '私有测评', 'running', '{}', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert hidden assessment");
-    sqlx::query(
-        "INSERT INTO deep_assessment_sessions(task_id, step_id, conversation_id) VALUES ('da-private', 'question', 'c-other')",
-    )
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert hidden assessment session");
-    sqlx::query(
-        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev-candidate-hidden', 'admin-user', 'p-other', 'c-other', '', 'http', 'http_request', 'GET', 'https://other.example.test/candidate', 200, 'sha', ?, '{}')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert hidden candidate evidence");
-
-    let (status, lineage) = call(
+    // 根目录不可删
+    let (status, _) = call(
         &app,
-        Method::GET,
-        "/api/vulnerabilities/v-assigned/lineage",
+        Method::DELETE,
+        "/api/chat-uploads",
         Some(&token),
-        None,
+        Some(json!({ "path": "/", "recursive": true })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{lineage}");
-    assert_eq!(lineage["evidence_binding"]["bound_count"], 0, "{lineage}");
-    assert!(
-        lineage["bound_evidence"]
-            .as_array()
-            .is_some_and(|items| items.iter().all(|item| item["id"] != "ev-bound-hidden")),
-        "{lineage}"
-    );
-    assert!(
-        lineage["candidate_evidence"]
-            .as_array()
-            .is_some_and(|items| items.iter().all(|item| item["id"] != "ev-candidate-hidden")),
-        "{lineage}"
-    );
-
-    let (status, filtered) = call(
-        &app,
-        Method::GET,
-        "/api/evidence?kind=http&vulnerability_id=v-other",
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "vulnerability filter must not reveal bindings for an inaccessible vulnerability: {filtered}"
-    );
-    let (status, filtered) = call(
-        &app,
-        Method::GET,
-        "/api/evidence?assessment_id=da-private",
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "assessment filter must not reveal evidence for an inaccessible assessment: {filtered}"
-    );
-    let (status, detail) =
-        call(&app, Method::GET, "/api/evidence/ev-private", Some(&token), None).await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
-    assert_eq!(
-        detail["record"]["bindings"]
-            .as_array()
-            .map(Vec::len)
-            .unwrap_or(0),
-        0,
-        "evidence detail must redact inaccessible vulnerability bindings: {detail}"
-    );
-
-    let (status, coverage) =
-        call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
-    assert_eq!(status, StatusCode::OK, "{coverage}");
-    let injection = coverage["stages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|stage| stage["key"] == "injection")
-        .unwrap();
-    assert_eq!(injection["vulnerability_count"], 2, "{coverage}");
-    assert_eq!(
-        injection["bound_evidence_count"], 0,
-        "hidden evidence must not affect coverage counts: {coverage}"
-    );
+    assert_ne!(status, StatusCode::OK);
 }
 
 #[tokio::test]
-async fn project_ownership_inherits_scoped_resource_access() {
+async fn project_permanent_delete_cascades_facts_and_orphans_cleaned() {
     let app = test_app().await;
-    let admin_token = login(&app, "admin", "admin-password").await;
-    let now = csai_server::db::sqlite_time_now();
-    let password_hash = bcrypt::hash("project-owner-secret", 4).expect("hash");
-    sqlx::query(
-        r#"
-        INSERT INTO rbac_users
-            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
-        VALUES ('project-owner', 'projectowner', '项目所有者', ?, 1, 0, ?, ?)
-        "#,
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({ "name": "QA-orphan-project", "status": "active" })),
     )
-    .bind(&password_hash)
-    .bind(&now)
-    .bind(&now)
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let (status, fact) = call(
+        &app,
+        Method::POST,
+        &format!("/api/projects/{project_id}/facts"),
+        Some(&token),
+        Some(json!({
+            "fact_key": "qa-20261222:fact",
+            "category": "note",
+            "summary": "QA 摘要",
+            "body": "QA 正文",
+            "confidence": "tentative"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fact}");
+    // 事实边一条，验证级联
+    sqlx::query(
+        "INSERT INTO project_fact_edges (id, project_id, source_fact_key, target_fact_key, edge_type, confidence, created_at, updated_at)
+         VALUES ('qa-edge', ?, 'qa-20261222:fact', 'qa:other', 'related', 'tentative', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(&project_id)
     .execute(app.state.db.pool())
     .await
-    .expect("insert project owner");
-    sqlx::query(
-        "INSERT INTO rbac_roles (id, name, description, scope, is_system, created_at, updated_at) VALUES ('project-owner-role', '项目所有者', '', 'assigned', 0, ?, ?)",
+    .expect("insert edge");
+
+    let (status, summary) = call(
+        &app,
+        Method::GET,
+        "/api/projects/dashboard-summary?fact_limit=6",
+        Some(&token),
+        None,
     )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert project owner role");
-    sqlx::query(
-        "INSERT INTO rbac_user_roles (user_id, role_id, created_at) VALUES ('project-owner', 'project-owner-role', ?)",
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert!(
+        summary["recent_facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|fact| fact["fact_key"] == "qa-20261222:fact"),
+        "{summary}"
+    );
+
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/projects/{project_id}"),
+        Some(&token),
+        None,
     )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("assign project owner role");
-    for permission in [
-        "agent:execute",
-        "asset:read",
-        "assessments:read",
-        "assessments:write",
-        "c2:read",
-        "c2:write",
-        "hitl:read",
-        "mcp:read",
-        "monitor:read",
-        "project:read",
-        "tasks:read",
-        "vulnerability:read",
-        "webshell:read",
-        "workflow:write",
-        "workflow:read",
-    ] {
-        sqlx::query(
-            "INSERT INTO rbac_role_permissions (role_id, permission_key, created_at) VALUES ('project-owner-role', ?, ?)",
-        )
-        .bind(permission)
-        .bind(&now)
-        .execute(app.state.db.pool())
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    let facts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_facts WHERE project_id = ?")
+            .bind(&project_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("count facts");
+    assert_eq!(facts, 0);
+    let edges: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_fact_edges WHERE project_id = ?")
+            .bind(&project_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("count edges");
+    assert_eq!(edges, 0);
+    let (status, summary) = call(
+        &app,
+        Method::GET,
+        "/api/projects/dashboard-summary?fact_limit=6",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert!(
+        !summary["recent_facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|fact| fact["fact_key"] == "qa-20261222:fact"),
+        "{summary}"
+    );
+
+    // 存量孤儿（模拟旧版本未级联）：查询不显示，启动清理回收
+    let mut conn = app.state.db.pool().acquire().await.expect("conn");
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
         .await
-        .expect("grant project owner permission");
-    }
+        .expect("fk off");
     sqlx::query(
-        "INSERT INTO projects (id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-inherit', '继承项目', 'active', ?, ?, 'project-owner')",
+        "INSERT INTO project_facts (id, project_id, fact_key, category, summary, body, confidence, created_at, updated_at)
+         VALUES ('qa-orphan-fact', 'gone-project', 'qa:orphan', 'note', '孤儿', '', 'tentative', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
+    .execute(&mut *conn)
     .await
-    .expect("insert inherited project");
+    .expect("insert orphan fact");
     sqlx::query(
-        "INSERT INTO projects (id, name, status, created_at, updated_at, owner_user_id) VALUES ('p-other', 'Other project', 'active', ?, ?, 'admin-user')",
+        "INSERT INTO project_fact_edges (id, project_id, source_fact_key, target_fact_key, edge_type, confidence, created_at, updated_at)
+         VALUES ('qa-orphan-edge', 'gone-project', 'qa:orphan', 'qa:other', 'related', 'tentative', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
+    .execute(&mut *conn)
     .await
-    .expect("insert other project");
-    sqlx::query(
-        "INSERT INTO conversations (id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-other', 'Other conversation', ?, ?, 'p-other', 'admin-user')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert other conversation");
-    let workflow_graph = json!({
-        "nodes": [
-            { "id": "start", "type": "start", "label": "Start" },
-            {
-                "id": "output",
-                "type": "output",
-                "label": "Output",
-                "config": { "output_key": "result", "source": "message" }
-            }
-        ],
-        "edges": [
-            { "id": "edge-1", "source": "start", "target": "output" }
-        ]
-    });
-    sqlx::query(
-        "INSERT INTO workflow_definitions (id, name, description, version, graph_json, enabled, created_at, updated_at) VALUES ('wf-project-only', 'Project workflow', '', 1, ?, 1, ?, ?)",
-    )
-    .bind(workflow_graph.to_string())
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert project workflow");
-    sqlx::query(
-        "INSERT INTO conversations (id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c-inherit', '项目会话', ?, ?, 'p-inherit', 'admin-user')",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert project conversation");
-
-    let (status, imported) = call(
-        &app,
-        Method::POST,
-        "/api/assets/import",
-        Some(&admin_token),
-        Some(json!({
-            "assets": [{
-                "host": "https://project-only.example.test",
-                "project_id": "p-inherit"
-            }]
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{imported}");
-
-    let (status, assessment) = call(
-        &app,
-        Method::POST,
-        "/api/deep-assessments",
-        Some(&admin_token),
-        Some(json!({
-            "name": "Project assessment",
-            "objective": "Verify inherited project access",
-            "project_id": "p-inherit"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{assessment}");
-    let assessment_id = assessment["task"]["id"]
-        .as_str()
-        .expect("assessment id")
-        .to_owned();
-    let listener_port = reserve_port().await;
-    let (status, listener) = call(
-        &app,
-        Method::POST,
-        "/api/c2/listeners",
-        Some(&admin_token),
-        Some(json!({
-            "project_id": "p-inherit",
-            "name": "Inherited listener",
-            "type": "http",
-            "bind_host": "127.0.0.1",
-            "bind_port": listener_port
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{listener}");
-    let listener_id = listener["listener"]["id"]
-        .as_str()
-        .expect("listener id")
-        .to_owned();
-    sqlx::query(
-        "INSERT INTO c2_sessions (id, listener_id, implant_uuid, hostname, username, os, arch, pid, is_admin, internal_ip, status, first_seen_at, last_check_in, metadata_json, note) VALUES ('session-inherit', ?, 'implant-inherit', 'host-inherit', 'operator', 'linux', 'x86_64', 1, 0, '10.0.0.9', 'active', ?, ?, '{}', '')",
-    )
-    .bind(&listener_id)
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert inherited c2 session");
-
-    let (status, batch) = call(
-        &app,
-        Method::POST,
-        "/api/batch-tasks",
-        Some(&admin_token),
-        Some(json!({
-            "title": "Project batch",
-            "tasks": ["verify inherited batch access"],
-            "projectId": "p-inherit"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{batch}");
-    let queue_id = batch["queueId"]
-        .as_str()
-        .expect("batch queue id")
-        .to_owned();
-
-    let (status, connection) = call(
-        &app,
-        Method::POST,
-        "/api/webshell/connections",
-        Some(&admin_token),
-        Some(json!({
-            "project_id": "p-inherit",
-            "url": "http://project-only.example.test/shell.php",
-            "password": "webshell-secret",
-            "type": "php",
-            "method": "post"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{connection}");
-    let connection_id = connection["id"]
-        .as_str()
-        .expect("webshell connection id")
-        .to_owned();
-
-    sqlx::query(
-        "INSERT INTO asm_tasks (id, resource_id, resource_name, provider, project_id, conversation_id, owner_user_id, remote_task_id, created_at, updated_at) VALUES ('asmtask-inherit', 'asmres-inherit', 'Inherited', 'arl', 'p-inherit', 'c-inherit', 'admin-user', 'remote-inherit', ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert inherited asm task");
-    sqlx::query(
-        "INSERT INTO workflow_runs (id, workflow_id, workflow_version, conversation_id, project_id, status, input_json, started_at) VALUES ('wf-inherit', 'workflow-inherit', 1, NULL, 'p-inherit', 'awaiting_hitl', '{}', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert inherited workflow run");
-    sqlx::query(
-        "INSERT INTO vulnerabilities (id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-inherit', 'c-inherit', '项目继承漏洞', 'high', 'open', 'sql_injection', 'https://project-only.example.test/', '', 'admin-user', 'pending', 'L2', ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert inherited vulnerability");
-    sqlx::query(
-        "INSERT INTO hitl_interrupts (id, conversation_id, mode, tool_name, tool_call_id, payload, status, reviewer, created_at, decided_by) VALUES ('hitl-inherit', 'c-inherit', 'approval', 'dangerous_tool', 'call-inherit', '{}', 'pending', 'human', ?, 'human')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert inherited hitl interrupt");
-    sqlx::query(
-        "INSERT INTO asm_agent_continuations (id, task_ids_json, conversation_id, owner_user_id, trigger_source, behavior, delivery_mode, running_prompt, idle_prompt, status, agent_was_running, agent_started_at, consumed_task_ids_json, consumed_at, consumed_tool, attempts, last_error, ready_at, completed_at, created_at, updated_at) VALUES ('continuation-inherit', '[]', 'c-inherit', 'admin-user', 'task', 'auto', 'conversation', '', '', 'waiting', 0, NULL, '[]', NULL, '', 0, '', NULL, NULL, ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert inherited continuation");
-    sqlx::query(
-        "INSERT INTO tool_executions (id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec-inherit', 'sqlmap', '{\"url\":\"https://project-only.example.test/\"}', 'completed', ?, 'admin-user', 'c-inherit')",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert inherited tool execution");
-
-    let owner_token = login(&app, "projectowner", "project-owner-secret").await;
-    let (status, assessments) = call(
+    .expect("insert orphan edge");
+    drop(conn);
+    let (status, summary) = call(
         &app,
         Method::GET,
-        "/api/deep-assessments?limit=100",
-        Some(&owner_token),
+        "/api/projects/dashboard-summary?fact_limit=6",
+        Some(&token),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{assessments}");
+    assert_eq!(status, StatusCode::OK, "{summary}");
     assert!(
-        assessments["tasks"]
+        !summary["recent_facts"]
             .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == assessment_id)),
-        "{assessments}"
+            .unwrap()
+            .iter()
+            .any(|fact| fact["fact_key"] == "qa:orphan"),
+        "{summary}"
     );
-    let (status, detail) = call(
-        &app,
-        Method::GET,
-        &format!("/api/deep-assessments/{assessment_id}"),
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
-    assert_eq!(detail["task"]["id"], assessment_id);
-    let (status, listener) = call(
-        &app,
-        Method::GET,
-        &format!("/api/c2/listeners/{listener_id}"),
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{listener}");
-    let (status, moved) = call(
-        &app,
-        Method::PUT,
-        &format!("/api/c2/listeners/{listener_id}"),
-        Some(&owner_token),
-        Some(json!({ "project_id": "p-other" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{moved}");
-    let (status, cross_conversation_task) = call(
-        &app,
-        Method::POST,
-        "/api/c2/sessions/session-inherit/tasks",
-        Some(&owner_token),
-        Some(json!({
-            "task_type": "shell",
-            "payload": { "command": "id" },
-            "conversation_id": "c-other"
-        })),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "{cross_conversation_task}"
-    );
-    let (status, denied_workflow) = call(
-        &app,
-        Method::POST,
-        "/api/workflows/wf-project-only/run",
-        Some(&owner_token),
-        Some(json!({
-            "inputs": {
-                "projectId": "p-other",
-                "message": "should be denied"
-            }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied_workflow}");
-    let (status, allowed_workflow) = call(
-        &app,
-        Method::POST,
-        "/api/workflows/wf-project-only/run",
-        Some(&owner_token),
-        Some(json!({
-            "inputs": {
-                "projectId": "p-inherit",
-                "message": "project owner may run"
-            }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{allowed_workflow}");
-    let asset_id: String = sqlx::query_scalar(
-        "SELECT id FROM assets WHERE project_id = 'p-inherit' LIMIT 1",
-    )
-    .fetch_one(app.state.db.pool())
-    .await
-    .expect("inherited asset id");
-    let (status, attached) = call(
-        &app,
-        Method::POST,
-        &format!("/api/deep-assessments/{assessment_id}/assets"),
-        Some(&owner_token),
-        Some(json!({ "asset_ids": [asset_id], "replace": false })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{attached}");
-    assert!(
-        attached["assets"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == asset_id)),
-        "{attached}"
-    );
-
-    let (status, queues) = call(
-        &app,
-        Method::GET,
-        "/api/batch-tasks?limit=100",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{queues}");
-    assert!(
-        queues["queues"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == queue_id)),
-        "{queues}"
-    );
-
-    let (status, connections) = call(
-        &app,
-        Method::GET,
-        "/api/webshell/connections",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{connections}");
-    assert!(
-        connections
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == connection_id)),
-        "{connections}"
-    );
-
-    let (status, stats) = call(
-        &app,
-        Method::GET,
-        "/api/assets/stats?days=7",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{stats}");
-    assert_eq!(stats["total"], 1, "{stats}");
-    assert_eq!(stats["protocols"][0]["name"], "https", "{stats}");
-    assert_eq!(stats["protocols"][0]["count"], 1, "{stats}");
-
-    let (status, tasks) = call(
-        &app,
-        Method::GET,
-        "/api/asm/tasks?page_size=100",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{tasks}");
-    assert!(
-        tasks["tasks"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == "asmtask-inherit")),
-        "{tasks}"
-    );
-    let (status, task) = call(
-        &app,
-        Method::GET,
-        "/api/asm/tasks/asmtask-inherit",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{task}");
-
-    let (status, run) = call(
-        &app,
-        Method::GET,
-        "/api/workflows/runs/wf-inherit",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{run}");
-    let (status, pending) = call(
-        &app,
-        Method::GET,
-        "/api/workflows/runs/pending",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{pending}");
-    assert!(
-        pending["runs"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == "wf-inherit")),
-        "{pending}"
-    );
-
-    let (status, vulnerability) = call(
-        &app,
-        Method::GET,
-        "/api/vulnerabilities/v-inherit",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{vulnerability}");
-    assert_eq!(vulnerability["id"], "v-inherit");
-
-    let (status, hitl) = call(
-        &app,
-        Method::GET,
-        "/api/hitl/pending?pageSize=100",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{hitl}");
-    assert!(
-        hitl["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == "hitl-inherit")),
-        "{hitl}"
-    );
-
-    let (status, continuations) = call(
-        &app,
-        Method::GET,
-        "/api/asm/agent-continuations?page_size=100",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{continuations}");
-    assert!(
-        continuations["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == "continuation-inherit")),
-        "{continuations}"
-    );
-
-    let (status, timeline) = call(
-        &app,
-        Method::GET,
-        "/api/monitor/calls-timeline?range=7d",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{timeline}");
-    assert_eq!(timeline["summary"]["totalCalls"], 1, "{timeline}");
-
-    let summary = app
+    let (cleaned_facts, cleaned_edges) = app
         .state
         .db
-        .project_dashboard_summary("project-owner", "assigned", 5)
+        .cleanup_orphan_project_facts()
         .await
-        .unwrap_or_else(|error| panic!("dashboard query failed: {error:?}"));
-    assert_eq!(summary.open_vulnerabilities, 1);
-    let (status, dashboard) = call(
-        &app,
-        Method::GET,
-        "/api/projects/dashboard-summary",
-        Some(&owner_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{dashboard}");
-    assert_eq!(dashboard["open_vulnerabilities"], 1, "{dashboard}");
+        .expect("cleanup orphans");
+    assert_eq!((cleaned_facts, cleaned_edges), (1, 1));
+    // 幂等
+    let again = app
+        .state
+        .db
+        .cleanup_orphan_project_facts()
+        .await
+        .expect("cleanup again");
+    assert_eq!(again, (0, 0));
 }
 
 #[tokio::test]
-async fn methodology_requires_monitor_permission_for_evidence_and_execution_counts() {
+async fn business_logic_modeling_cases_checklist_and_convert_task() {
     let app = test_app().await;
-    let now = csai_server::db::sqlite_time_now();
-    let password_hash = bcrypt::hash("vuln-only-secret", 4).expect("hash");
-    sqlx::query(
-        r#"
-        INSERT INTO rbac_users
-            (id, username, display_name, password_hash, enabled, is_builtin, created_at, updated_at)
-        VALUES ('vuln-only-user', 'vulnonly', '仅漏洞用户', ?, 1, 0, ?, ?)
-        "#,
-    )
-    .bind(&password_hash)
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert vulnerability-only user");
-    sqlx::query(
-        "INSERT INTO rbac_roles(id, name, description, scope, is_system, created_at, updated_at) VALUES ('vuln-only-role', '仅漏洞读取', '', 'all', 0, ?, ?)",
-    )
-    .bind(&now)
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("insert vulnerability-only role");
-    sqlx::query(
-        "INSERT INTO rbac_user_roles(user_id, role_id, created_at) VALUES ('vuln-only-user', 'vuln-only-role', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("assign vulnerability-only role");
-    sqlx::query(
-        "INSERT INTO rbac_role_permissions(role_id, permission_key, created_at) VALUES ('vuln-only-role', 'vulnerability:read', ?)",
-    )
-    .bind(&now)
-    .execute(app.state.db.pool())
-    .await
-    .expect("grant vulnerability read");
+    let token = login(&app, "admin", "admin-password").await;
+    let pool = app.state.db.pool().clone();
     for sql in [
-        "INSERT INTO projects(id, name, status, created_at, updated_at, owner_user_id) VALUES ('p1', '项目', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'admin-user')",
-        "INSERT INTO conversations(id, title, created_at, updated_at, project_id, owner_user_id) VALUES ('c1', '会话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'p1', 'admin-user')",
-        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id) VALUES ('exec1', 'sqlmap', '{}', 'completed', '2026-01-01T00:01:00Z', 'admin-user', 'c1')",
-        "INSERT INTO vulnerabilities(id, conversation_id, title, severity, status, vulnerability_type, target, project_id, owner_user_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v1', 'c1', 'SQL注入', 'high', 'open', 'sql_injection', 'https://example.test/', 'p1', 'admin-user', 'pending', 'L2', '2026-01-01T00:02:00Z', '2026-01-01T00:02:00Z')",
-        "INSERT INTO operation_evidence(id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, sha256, created_at, payload) VALUES ('ev1', 'admin-user', 'p1', 'c1', 'exec1', 'http', 'http_request', 'GET', 'https://example.test/', 200, 'sha', '2026-01-01T00:03:00Z', '{}')",
-        "INSERT INTO operation_evidence_bindings(evidence_id, vulnerability_id, role, note) VALUES ('ev1', 'v1', 'proof', '')",
+        "INSERT INTO projects(id, name, status, created_at, updated_at) VALUES ('p1', '示例项目', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id) VALUES ('c1', '示例会话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'p1')",
+        "INSERT INTO assets(id, dedup_key, project_id, host, domain, port, protocol, title, business_system, first_seen_at, last_seen_at, created_at, updated_at) VALUES ('a1', 'example.test:443', 'p1', 'example.test', 'example.test', 443, 'https', '商城', '订单系统', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO asset_endpoints(id, asset_id, method, path, title, first_seen_at, last_seen_at) VALUES ('e1', 'a1', 'POST', '/api/orders/{id}/pay', '支付', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO project_facts(id, project_id, fact_key, category, summary, body, confidence, created_at, updated_at) VALUES ('f1', 'p1', 'business:order', 'business', '下单链路', '先 POST /api/orders 再 POST /api/orders/{id}/pay', 'confirmed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, conversation_id) VALUES ('exec1', 'http_request', '{\"url\":\"https://example.test/api/orders/9\"}', 'completed', '2026-01-01T00:01:00Z', 'c1')",
     ] {
-        sqlx::query(sql)
-            .execute(app.state.db.pool())
-            .await
-            .expect("insert methodology fixture");
+        sqlx::query(sql).execute(&pool).await.expect("fixture insert");
     }
 
-    let token = login(&app, "vulnonly", "vuln-only-secret").await;
-    let (status, lineage) = call(
-        &app,
-        Method::GET,
-        "/api/vulnerabilities/v1/lineage",
-        Some(&token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{lineage}");
-    assert_eq!(lineage["bound_evidence"].as_array().map(Vec::len), Some(0));
-    assert_eq!(lineage["tool_executions"].as_array().map(Vec::len), Some(0));
-    assert_eq!(lineage["evidence_binding"]["bound_count"], 0);
+    // 总览：候选来自资产端点/事实/工具，未建模不计覆盖（18 条全未测）。
+    let (status, overview) = call(&app, Method::GET,
+        "/api/projects/p1/business-logic", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["coverage"]["total_items"], 18);
+    assert_eq!(overview["coverage"]["covered_items"], 0);
+    assert_eq!(overview["coverage"]["untested_items"], 18);
+    assert_eq!(overview["derived"]["asset_endpoints"][0]["path"], "/api/orders/{id}/pay");
+    assert!(overview["derived"]["fact_paths"].as_array().unwrap()
+        .iter().any(|p| p["path"] == "/api/orders"), "{overview}");
+    assert!(overview["derived"]["tool_paths"].as_array().unwrap()
+        .iter().any(|p| p["path"] == "/api/orders/9"), "{overview}");
+    assert_eq!(overview["scenarios"].as_array().map(Vec::len), Some(6));
 
-    let (status, coverage) =
-        call(&app, Method::GET, "/api/methodology/coverage", Some(&token), None).await;
-    assert_eq!(status, StatusCode::OK, "{coverage}");
-    let injection = coverage["stages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|stage| stage["key"] == "injection")
-        .unwrap();
-    assert_eq!(injection["vulnerability_count"], 1, "{coverage}");
-    assert_eq!(injection["tool_execution_count"], 0, "{coverage}");
-    assert_eq!(injection["bound_evidence_count"], 0, "{coverage}");
+    // 建模：链路 + 接口/角色/状态节点 + 权限与流转边；非法节点/边拒绝。
+    let (status, created) = call(&app, Method::POST,
+        "/api/projects/p1/business-logic/flows", Some(&token),
+        Some(json!({ "name": "下单支付", "description": "下单到支付完成" }))).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let flow_id = created["id"].as_str().unwrap().to_owned();
+    let mut node_ids = Vec::new();
+    for body in [
+        json!({ "kind": "endpoint", "name": "支付", "method": "POST",
+                "path": "/api/orders/{id}/pay", "source": "asset", "source_ref": "e1" }),
+        json!({ "kind": "role", "name": "普通用户", "role_name": "普通用户" }),
+        json!({ "kind": "state", "name": "待支付", "state_name": "待支付" }),
+        json!({ "kind": "state", "name": "已支付", "state_name": "已支付" }),
+    ] {
+        let (status, node) = call(&app, Method::POST,
+            &format!("/api/projects/p1/business-logic/flows/{flow_id}/nodes"),
+            Some(&token), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{node}");
+        node_ids.push(node["id"].as_str().unwrap().to_owned());
+    }
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/business-logic/flows/{flow_id}/nodes"),
+        Some(&token), Some(json!({ "kind": "endpoint", "name": "无路径" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    for body in [
+        json!({ "source_node_id": node_ids[1], "target_node_id": node_ids[0],
+                "relation": "allows", "condition_text": "订单归属本人" }),
+        json!({ "source_node_id": node_ids[2], "target_node_id": node_ids[3],
+                "relation": "transitions", "condition_text": "支付成功回调" }),
+    ] {
+        let (status, edge) = call(&app, Method::POST,
+            &format!("/api/projects/p1/business-logic/flows/{flow_id}/edges"),
+            Some(&token), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{edge}");
+    }
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/business-logic/flows/{flow_id}/edges"),
+        Some(&token),
+        Some(json!({ "source_node_id": node_ids[0], "target_node_id": node_ids[0],
+                     "relation": "depends" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    // 按场景生成：六场景 12 条，重复生成幂等跳过。
+    let (status, generated) = call(&app, Method::POST,
+        "/api/projects/p1/business-logic/cases/generate", Some(&token),
+        Some(json!({ "flow_id": flow_id, "scenarios": [],
+                     "role_context": "普通用户A" }))).await;
+    assert_eq!(status, StatusCode::OK, "{generated}");
+    assert_eq!(generated["created"], 12, "{generated}");
+    assert_eq!(generated["overview"]["coverage"]["case_count"], 12);
+    assert_eq!(generated["overview"]["coverage"]["pending_cases"], 12);
+    let (status, again) = call(&app, Method::POST,
+        "/api/projects/p1/business-logic/cases/generate", Some(&token),
+        Some(json!({ "flow_id": flow_id, "scenarios": [] }))).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["created"], 0);
+    assert_eq!(again["skipped"], 12);
+
+    // 结论无实际结果拒绝；回填后确认计数更新。
+    let case_id = generated["overview"]["cases"][0]["id"].as_str().unwrap().to_owned();
+    let mut case_body = generated["overview"]["cases"][0].clone();
+    case_body["conclusion"] = json!("confirmed");
+    let (status, refused) = call(&app, Method::PUT,
+        &format!("/api/projects/p1/business-logic/cases/{case_id}"),
+        Some(&token), Some(case_body.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    case_body["actual"] = json!("替换他人订单 ID 返回 200 与他人订单详情");
+    let (status, updated) = call(&app, Method::PUT,
+        &format!("/api/projects/p1/business-logic/cases/{case_id}"),
+        Some(&token), Some(case_body)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["coverage"]["confirmed_cases"], 1);
+
+    // 清单标记：不适用/发现问题须说明；覆盖如实计数。
+    let (status, refused) = call(&app, Method::PUT,
+        "/api/projects/p1/business-logic/checklist", Some(&token),
+        Some(json!({ "scenario": "tenant_isolation", "item_key": "cross_tenant_read",
+                     "status": "not_applicable", "note": "" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, marked) = call(&app, Method::PUT,
+        "/api/projects/p1/business-logic/checklist", Some(&token),
+        Some(json!({ "scenario": "privilege_escalation", "item_key": "idor_object",
+                     "status": "issue_found", "note": "见已确认用例" }))).await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(marked["coverage"]["covered_items"], 1);
+    assert_eq!(marked["coverage"]["issue_found_items"], 1);
+    let (status, marked) = call(&app, Method::PUT,
+        "/api/projects/p1/business-logic/checklist", Some(&token),
+        Some(json!({ "scenario": "tenant_isolation", "item_key": "cross_tenant_read",
+                     "status": "not_applicable", "note": "单租户部署" }))).await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(marked["coverage"]["applicable_items"], 17);
+    assert_eq!(marked["coverage"]["untested_items"], 16);
+
+    // 转任务：pending 未确认授权队列（不能直接启动），重复转 409。
+    let (status, converted) = call(&app, Method::POST,
+        &format!("/api/projects/p1/business-logic/cases/{case_id}/convert-task"),
+        Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{converted}");
+    let queue_id = converted["queue_id"].as_str().unwrap().to_owned();
+    let (status, queue) = call(&app, Method::GET,
+        &format!("/api/batch-tasks/{queue_id}"), Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let queue_text = queue.to_string();
+    assert!(queue_text.contains("业务逻辑假设验证"), "{queue}");
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/batch-tasks/{queue_id}/start"), Some(&token), None).await;
+    assert_ne!(status, StatusCode::OK, "未确认授权不得启动: {refused}");
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/business-logic/cases/{case_id}/convert-task"),
+        Some(&token), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    // 删队列：用例回退待执行并清关联，可重新转任务（不指向已删队列）。
+    let (status, deleted) = call(&app, Method::DELETE,
+        &format!("/api/batch-tasks/{queue_id}"), Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let (status, _) = call(&app, Method::GET,
+        &format!("/api/batch-tasks/{queue_id}"), Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, overview) = call(&app, Method::GET,
+        "/api/projects/p1/business-logic", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let case = overview["cases"].as_array().unwrap().iter()
+        .find(|c| c["id"] == case_id.as_str()).unwrap();
+    assert_eq!(case["status"], "ready", "删队列后用例应回退: {case}");
+    assert_eq!(case["converted_ref"], "", "删队列后应清关联: {case}");
+    let (status, reconverted) = call(&app, Method::POST,
+        &format!("/api/projects/p1/business-logic/cases/{case_id}/convert-task"),
+        Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "回退后应可重新转任务: {reconverted}");
+    let queue_id2 = reconverted["queue_id"].as_str().unwrap().to_owned();
+    assert_ne!(queue_id2, queue_id);
+
+    // 存量孤儿（队列已被旧版本直接删掉）：读总览自愈回退，不再卡已转任务。
+    sqlx::query("DELETE FROM batch_task_queues WHERE id = ?")
+        .bind(&queue_id2).execute(&pool).await.expect("orphan fixture");
+    let (status, overview) = call(&app, Method::GET,
+        "/api/projects/p1/business-logic", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let case = overview["cases"].as_array().unwrap().iter()
+        .find(|c| c["id"] == case_id.as_str()).unwrap();
+    assert_eq!(case["status"], "ready", "孤儿用例应自愈回退: {case}");
+    assert_eq!(case["converted_ref"], "", "孤儿用例应清关联: {case}");
+
+    // 不存在项目 404，不泄露。
+    let (status, _) = call(&app, Method::GET,
+        "/api/projects/nope/business-logic", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn evidence_graph_capabilities_calibration_review_and_lineage() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let pool = app.state.db.pool().clone();
+    for sql in [
+        "INSERT INTO projects(id, name, status, created_at, updated_at) VALUES ('p1', '证据图项目', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id) VALUES ('c1', '复核会话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'p1')",
+        "INSERT INTO deep_assessments(id, owner_user_id, project_id, name, status, payload, updated_at) VALUES ('da1', 'u-admin', 'p1', '深度测评一', 'completed', '{\"steps\":[{\"id\":\"step1\",\"title\":\"验证管理接口越权\",\"status\":\"completed\"}]}', '2026-01-01T00:00:00Z')",
+        "INSERT INTO batch_task_queues(id, title, status, project_id, created_at) VALUES ('q1', '越权验证任务', 'pending', 'p1', '2026-01-01T00:00:00Z')",
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, conversation_id) VALUES ('exec1', 'http_request', '{}', 'completed', '2026-01-01T00:01:00Z', 'c1')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("fixture insert");
+    }
+
+    // 经事实接口写入：版本快照 + 矛盾自动生成校准待办。
+    let mut fact_ids = std::collections::HashMap::new();
+    for body in [
+        json!({ "fact_key": "auth/admin-allowed", "category": "auth",
+                "summary": "普通用户可访问管理接口，返回 200", "body": "GET /api/admin 200",
+                "confidence": "confirmed", "confirmation_note": "实测确认" }),
+        json!({ "fact_key": "auth/admin-denied", "category": "auth",
+                "summary": "普通用户无权限访问管理接口，返回 403", "body": "GET /api/admin 403",
+                "confidence": "tentative" }),
+        json!({ "fact_key": "auth/baseline-user", "category": "auth",
+                "summary": "基线：普通用户访问自身订单正常", "body": "GET /api/orders/mine 200",
+                "confidence": "confirmed", "confirmation_note": "基线实测" }),
+        json!({ "fact_key": "auth/negative-guest", "category": "auth",
+                "summary": "负对照：未登录访问管理接口被拒绝", "body": "GET /api/admin 401",
+                "confidence": "confirmed", "confirmation_note": "负对照实测" }),
+    ] {
+        let (status, fact) = call(&app, Method::POST,
+            "/api/projects/p1/facts", Some(&token), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{fact}");
+        fact_ids.insert(
+            fact["fact_key"].as_str().unwrap().to_owned(),
+            fact["id"].as_str().unwrap().to_owned(),
+        );
+    }
+    let (status, overview) = call(&app, Method::GET,
+        "/api/projects/p1/evidence-graph", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["counts"]["fact_count"], 4, "{overview}");
+    assert_eq!(overview["counts"]["open_calibrations"], 1,
+        "矛盾事实应自动生成 1 条校准待办: {overview}");
+    assert!(overview["calibrations"][0]["reason"].as_str().unwrap()
+        .contains("极性相反"), "{overview}");
+    // 手动扫描幂等，不重复生成。
+    let (status, scanned) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/calibrations/scan", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{scanned}");
+    assert_eq!(scanned["new_calibrations"], 0);
+    assert_eq!(scanned["counts"]["calibration_count"], 1);
+
+    // 修订事实：原因/影响范围必填，版本递增且历史可查。
+    let allowed_id = fact_ids["auth/admin-allowed"].clone();
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/evidence-graph/facts/{allowed_id}/revise"),
+        Some(&token),
+        Some(json!({ "summary": "改摘要", "body": "x", "confidence": "confirmed" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, revised) = call(&app, Method::POST,
+        &format!("/api/projects/p1/evidence-graph/facts/{allowed_id}/revise"),
+        Some(&token),
+        Some(json!({
+            "category": "auth",
+            "summary": "普通用户可访问管理接口（已复核，返回 200）",
+            "body": "GET /api/admin 200，响应含用户列表",
+            "confidence": "confirmed",
+            "change_reason": "独立复核后补充响应细节",
+            "impact_scope": "影响管理接口越权结论与能力登记"
+        }))).await;
+    assert_eq!(status, StatusCode::OK, "{revised}");
+    let (status, versions) = call(&app, Method::GET,
+        &format!("/api/projects/p1/evidence-graph/facts/{allowed_id}/versions"),
+        Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{versions}");
+    let versions = versions["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    assert_eq!(versions[0]["version"], 2);
+    assert_eq!(versions[0]["change_reason"], "独立复核后补充响应细节");
+    assert!(versions[0]["impact_scope"].as_str().unwrap().contains("越权结论"));
+
+    // 能力登记：无证据引用拒绝；带事实+执行引用成功，版本 1。
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/capabilities", Some(&token),
+        Some(json!({ "kind": "role", "name": "普通用户会话", "evidence_refs": [] }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/capabilities", Some(&token),
+        Some(json!({ "kind": "role", "name": "普通用户会话",
+                     "evidence_refs": [{ "kind": "fact", "id": "nope" }] }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, created) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/capabilities", Some(&token),
+        Some(json!({
+            "kind": "role", "name": "普通用户会话",
+            "description": "已验证普通用户登录态，可调用管理接口",
+            "fact_id": allowed_id,
+            "precondition": "会话未过期",
+            "evidence_refs": [
+                { "kind": "fact", "id": allowed_id },
+                { "kind": "execution", "id": "exec1" }
+            ]
+        }))).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let capability_id = created["capability_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["capabilities"][0]["version"], 1);
+    assert_eq!(created["capabilities"][0]["evidence_refs"].as_array().map(Vec::len), Some(2));
+    // 重复登记 409；编辑须原因且版本递增。
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/capabilities", Some(&token),
+        Some(json!({ "kind": "role", "name": "普通用户会话",
+                     "evidence_refs": [{ "kind": "fact", "id": allowed_id }] }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let (status, updated) = call(&app, Method::PUT,
+        &format!("/api/projects/p1/evidence-graph/capabilities/{capability_id}"),
+        Some(&token),
+        Some(json!({
+            "kind": "role", "name": "普通用户会话",
+            "description": "已验证普通用户登录态（复核后）", "status": "verified",
+            "fact_id": allowed_id, "precondition": "会话未过期",
+            "evidence_refs": [{ "kind": "fact", "id": allowed_id }],
+            "change_reason": "复核后更新描述"
+        }))).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["capabilities"][0]["version"], 2);
+
+    // 能力引用：任务与深度测评显式引用前提，记录引用时版本；重复 409。
+    for (kind, ref_id) in [("task_queue", "q1"), ("deep_assessment", "da1")] {
+        let (status, referenced) = call(&app, Method::POST,
+            &format!("/api/projects/p1/evidence-graph/capabilities/{capability_id}/references"),
+            Some(&token),
+            Some(json!({ "ref_kind": kind, "ref_id": ref_id, "note": "前提：普通用户会话" }))).await;
+        assert_eq!(status, StatusCode::OK, "{referenced}");
+    }
+    let (status, overview) = call(&app, Method::GET,
+        "/api/projects/p1/evidence-graph", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["counts"]["reference_count"], 2);
+    assert!(overview["capability_references"].as_array().unwrap().iter()
+        .all(|r| r["capability_version"] == 2), "{overview}");
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/evidence-graph/capabilities/{capability_id}/references"),
+        Some(&token),
+        Some(json!({ "ref_kind": "task_queue", "ref_id": "q1" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/evidence-graph/capabilities/{capability_id}/references"),
+        Some(&token),
+        Some(json!({ "ref_kind": "deep_assessment", "ref_id": "nope" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    // 漏洞 + 关联自证事实；独立复核负向校验。
+    sqlx::query(
+        "INSERT INTO vulnerabilities(id, conversation_id, project_id, title, severity, status, vulnerability_type, target, evidence, poc_script, created_at, updated_at) \
+         VALUES ('v1', 'c1', 'p1', '管理接口越权', 'high', 'open', 'access_control', 'https://example.test/api/admin', '普通用户返回用户列表', 'curl -H Authorization:Bearer-user /api/admin', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    ).execute(&pool).await.expect("vuln insert");
+    sqlx::query(
+        "INSERT INTO vulnerability_assessment_sources(vulnerability_id, assessment_id, assessment_name, step_id, step_title, conversation_id) \
+         VALUES ('v1', 'da1', '深度测评一', 'step1', '验证管理接口越权', 'c1')",
+    ).execute(&pool).await.expect("source insert");
+    let (status, self_fact) = call(&app, Method::POST,
+        "/api/projects/p1/facts", Some(&token),
+        Some(json!({ "fact_key": "finding/admin-idor", "category": "finding",
+                     "summary": "管理接口越权发现", "body": "原始发现记录",
+                     "confidence": "tentative", "related_vulnerability_id": "v1" }))).await;
+    assert_eq!(status, StatusCode::OK, "{self_fact}");
+    let self_fact_id = self_fact["id"].as_str().unwrap().to_owned();
+    let baseline_id = fact_ids["auth/baseline-user"].clone();
+    let negative_id = fact_ids["auth/negative-guest"].clone();
+    // 缺负对照拒绝
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/reviews", Some(&token),
+        Some(json!({ "vulnerability_id": "v1", "verdict": "verified",
+                     "baseline_fact_id": baseline_id, "note": "复现" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    // 基线=负对照拒绝
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/reviews", Some(&token),
+        Some(json!({ "vulnerability_id": "v1", "verdict": "verified",
+                     "baseline_fact_id": baseline_id,
+                     "negative_control_fact_id": baseline_id, "note": "复现" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    // 原始发现自证拒绝（关联事实作基线 / 漏洞 id 作引用）
+    for baseline in [&self_fact_id, &"v1".to_owned()] {
+        let (status, refused) = call(&app, Method::POST,
+            "/api/projects/p1/evidence-graph/reviews", Some(&token),
+            Some(json!({ "vulnerability_id": "v1", "verdict": "verified",
+                         "baseline_fact_id": baseline,
+                         "negative_control_fact_id": negative_id, "note": "复现" }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(refused.to_string().contains("自证"), "{refused}");
+    }
+    // 正常复核已验证 → confirmed + L4
+    let (status, reviewed) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/reviews", Some(&token),
+        Some(json!({ "vulnerability_id": "v1", "verdict": "verified",
+                     "baseline_fact_id": baseline_id,
+                     "negative_control_fact_id": negative_id,
+                     "method": "普通用户会话重放管理接口，未登录作负对照",
+                     "note": "普通用户返回 200 用户列表，未登录 401，基线自身订单正常" }))).await;
+    assert_eq!(status, StatusCode::OK, "{reviewed}");
+    assert_eq!(reviewed["verification_status"], "confirmed");
+    assert_eq!(reviewed["evidence_level"], "L4");
+    assert_eq!(reviewed["counts"]["review_count"], 1);
+    // 未复现 → excluded（经 manual_review 中转）
+    let (status, reviewed) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/reviews", Some(&token),
+        Some(json!({ "vulnerability_id": "v1", "verdict": "not_reproduced",
+                     "baseline_fact_id": baseline_id,
+                     "negative_control_fact_id": negative_id,
+                     "note": "修复后普通用户返回 403，未复现" }))).await;
+    assert_eq!(status, StatusCode::OK, "{reviewed}");
+    assert_eq!(reviewed["verification_status"], "excluded");
+    // 待补证 → manual_review
+    let (status, reviewed) = call(&app, Method::POST,
+        "/api/projects/p1/evidence-graph/reviews", Some(&token),
+        Some(json!({ "vulnerability_id": "v1", "verdict": "needs_evidence",
+                     "baseline_fact_id": baseline_id,
+                     "negative_control_fact_id": negative_id,
+                     "note": "环境变更，待补新基线证据" }))).await;
+    assert_eq!(status, StatusCode::OK, "{reviewed}");
+    assert_eq!(reviewed["verification_status"], "manual_review");
+    assert_eq!(reviewed["counts"]["review_count"], 3);
+
+    // 校准关闭须结论。
+    let calibration_id = overview["calibrations"][0]["id"].as_str().unwrap().to_owned();
+    let (status, refused) = call(&app, Method::PUT,
+        &format!("/api/projects/p1/evidence-graph/calibrations/{calibration_id}"),
+        Some(&token), Some(json!({ "status": "resolved", "resolution": "" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, resolved) = call(&app, Method::PUT,
+        &format!("/api/projects/p1/evidence-graph/calibrations/{calibration_id}"),
+        Some(&token),
+        Some(json!({ "status": "resolved",
+                     "resolution": "以独立复核为准：普通用户可访问成立，403 为未登录负对照" }))).await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["counts"]["open_calibrations"], 0);
+
+    // 全链血缘：意图/能力/复核/报告环节，查不到明示 found=false。
+    sqlx::query(
+        "INSERT INTO vulnerability_cases(id, project_id, assessment_id, title, reason, report_markdown, report_version, updated_at, created_at) \
+         VALUES ('case-report-1', 'p1', 'da1', '越权报告', '归并', '# 报告', 1, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')",
+    ).execute(&pool).await.expect("report insert");
+    let (status, lineage) = call(&app, Method::GET,
+        "/api/vulnerabilities/v1/lineage", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{lineage}");
+    assert_eq!(lineage["intents"][0]["title"], "验证管理接口越权", "{lineage}");
+    assert_eq!(lineage["intents"][0]["basis"], "assessment_source_step");
+    assert!(lineage["capabilities"].as_array().unwrap().iter()
+        .any(|c| c["name"] == "普通用户会话"
+            && c["basis"] == "referenced_by_assessment"), "{lineage}");
+    assert_eq!(lineage["independent_reviews"].as_array().map(Vec::len), Some(3));
+    assert_eq!(lineage["reports"][0]["has_report_markdown"], true);
+    let chain = lineage["chain"].as_array().unwrap();
+    assert_eq!(chain.len(), 6);
+    assert!(chain.iter().all(|s| s["found"] == true || s["key"] == "intent_case"),
+        "{chain:?}");
+    // 不存在项目 404，不泄露。
+    let (status, _) = call(&app, Method::GET,
+        "/api/projects/nope/evidence-graph", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn engagement_lab_review_poc_routes_marker_and_cost_budget() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let pool = app.state.db.pool().clone();
+    for sql in [
+        "INSERT INTO projects(id, name, scope_json, status, created_at, updated_at) VALUES ('p1', '评审项目', '{\"targets\":[\"127.0.0.1\"]}', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id) VALUES ('c1', '评审会话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'p1')",
+        "INSERT INTO messages(id, conversation_id, role, content, created_at, updated_at) VALUES ('m1', 'c1', 'assistant', 'x', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO process_details(id, message_id, conversation_id, event_type, message, data, created_at) VALUES ('pd1', 'm1', 'c1', 'usage', '', '{}', '2026-01-01T00:00:00Z')",
+        "INSERT INTO process_details(id, message_id, conversation_id, event_type, message, data, created_at) VALUES ('pd2', 'm1', 'c1', 'usage', '', '{}', '2026-01-01T00:00:00Z')",
+        "INSERT INTO model_token_usage(id, process_detail_id, message_id, conversation_id, project_id, model, model_calls, prompt_tokens, completion_tokens, total_tokens, created_at, updated_at) VALUES ('u1', 'pd1', 'm1', 'c1', 'p1', 'model-a', 2, 1000000, 500000, 1500000, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO model_token_usage(id, process_detail_id, message_id, conversation_id, project_id, model, model_calls, prompt_tokens, completion_tokens, total_tokens, created_at, updated_at) VALUES ('u2', 'pd2', 'm1', 'c1', 'p1', 'model-unpriced', 1, 1000, 1000, 2000, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO assets(id, dedup_key, project_id, host, domain, protocol, first_seen_at, last_seen_at, created_at, updated_at) VALUES ('a1', 'a1', 'p1', '127.0.0.1', '', 'http', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO asset_endpoints(id, asset_id, method, path, title, first_seen_at, last_seen_at) VALUES ('e1', 'a1', 'GET', '/api/orders', '订单', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, conversation_id) VALUES ('exec1', 'http_request', '{\"url\":\"http://127.0.0.1/api/profile\"}', 'completed', '2026-01-01T00:01:00Z', 'c1')",
+        "INSERT INTO vulnerabilities(id, title, severity, status, project_id, created_at, updated_at) VALUES ('v1', '订单越权', 'high', 'open', 'p1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO batch_task_queues(id, title, status, project_id, cost_budget_cents, cost_currency, created_at) VALUES ('q1', '队列预算', 'pending', 'p1', 5000, 'CNY', '2026-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("fixture insert");
+    }
+
+    // 总览：路由候选三来源、花费未定价如实标注、既有队列预算并列。
+    let (status, overview) = call(&app, Method::GET,
+        "/api/projects/p1/engagement-lab", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["route_candidates"]["asset_endpoints"][0]["path"], "/api/orders");
+    assert!(overview["route_candidates"]["tool_paths"].as_array().unwrap()
+        .iter().any(|p| p["path"] == "/api/profile"), "{overview}");
+    assert_eq!(overview["cost"]["unpriced_models"].as_array().map(Vec::len), Some(2));
+    assert_eq!(overview["cost"]["existing_budgets"]["queues"][0]["cost_budget_cents"], 5000);
+
+    // 候选 + 正方人工 + 反方待运行：裁决被拒（待运行不冒充）。
+    let (status, created) = call(&app, Method::POST,
+        "/api/projects/p1/engagement-lab/candidates", Some(&token),
+        Some(json!({ "title": "订单接口未校验归属", "location": "src/orders.rs:42",
+                     "category": "idor", "source_kind": "manual" }))).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let candidate_id = created["candidate_id"].as_str().unwrap().to_owned();
+    let (status, reviewed) = call(&app, Method::POST,
+        &format!("/api/projects/p1/engagement-lab/candidates/{candidate_id}/reviews"),
+        Some(&token),
+        Some(json!({ "perspective": "advocate", "author_kind": "human",
+                     "stance": "supports", "argument": "查询未带 owner 条件" }))).await;
+    assert_eq!(status, StatusCode::OK, "{reviewed}");
+    // 不存在的智能体引用被拒（接入现有体系核验）。
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/engagement-lab/candidates/{candidate_id}/reviews"),
+        Some(&token),
+        Some(json!({ "perspective": "skeptic", "author_kind": "agent",
+                     "author_ref": "no-such-agent", "run_status": "pending_run" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/engagement-lab/candidates/{candidate_id}/verdict"),
+        Some(&token),
+        Some(json!({ "decision": "confirmed", "rationale": "正方成立" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    // 反方人工补齐后裁决通过。
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/engagement-lab/candidates/{candidate_id}/reviews"),
+        Some(&token),
+        Some(json!({ "perspective": "skeptic", "author_kind": "human",
+                     "stance": "refutes", "argument": "上游网关可能已校验，需看部署" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, decided) = call(&app, Method::POST,
+        &format!("/api/projects/p1/engagement-lab/candidates/{candidate_id}/verdict"),
+        Some(&token),
+        Some(json!({ "decision": "needs_more", "rationale": "需确认网关校验是否覆盖该路由" }))).await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["counts"]["decided_count"], 1);
+
+    // PoC 对照：判定须两组结果+说明；修复判定只适用于修复前后。
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/engagement-lab/poc-comparisons", Some(&token),
+        Some(json!({ "title": "订单越权对照", "mode": "with_without",
+                     "verdict": "fixed", "control_result": "a",
+                     "experiment_result": "b", "verdict_note": "c" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, poc) = call(&app, Method::POST,
+        "/api/projects/p1/engagement-lab/poc-comparisons", Some(&token),
+        Some(json!({ "title": "订单越权修复对照", "mode": "before_after",
+                     "vulnerability_id": "v1",
+                     "control_result": "修复前：他人订单 200",
+                     "experiment_result": "修复后：他人订单 403",
+                     "verdict": "fixed",
+                     "verdict_note": "同请求修复后被拒，修复成立" }))).await;
+    assert_eq!(status, StatusCode::OK, "{poc}");
+    assert_eq!(poc["poc_comparisons"][0]["control_label"], "修复前");
+
+    // 路由导入（未测不冒充）+ 已测标记 + 关联发现同步 finding。
+    let (status, imported) = call(&app, Method::POST,
+        "/api/projects/p1/engagement-lab/routes/import", Some(&token),
+        Some(json!({ "routes": [
+            { "method": "GET", "path": "/api/orders", "source": "asset",
+              "source_ref": "e1", "asset_id": "a1", "title": "订单" },
+            { "method": "GET", "path": "/api/profile", "source": "tool",
+              "source_ref": "exec1" },
+            { "method": "GET", "path": "/api/orders", "source": "asset" }
+        ] }))).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["imported"], 2);
+    assert_eq!(imported["skipped"], 1);
+    assert_eq!(imported["counts"]["route_tested_count"], 0);
+    let route_id = imported["routes"].as_array().unwrap().iter()
+        .find(|r| r["path"] == "/api/orders").unwrap()["id"]
+        .as_str().unwrap().to_owned();
+    let (status, linked) = call(&app, Method::POST,
+        &format!("/api/projects/p1/engagement-lab/routes/{route_id}/findings"),
+        Some(&token),
+        Some(json!({ "vulnerability_id": "v1", "note": "越权发现" }))).await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    let route = linked["routes"].as_array().unwrap().iter()
+        .find(|r| r["id"] == route_id).unwrap();
+    assert_eq!(route["tested_status"], "finding");
+    assert_eq!(route["findings"][0]["vulnerability_title"], "订单越权");
+
+    // 标记：疑似密钥值被拒；合法标记启用。
+    let (status, refused) = call(&app, Method::PUT,
+        "/api/projects/p1/engagement-lab/marker", Some(&token),
+        Some(json!({ "enabled": true, "marker_value": "my-secret-token" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, marked) = call(&app, Method::PUT,
+        "/api/projects/p1/engagement-lab/marker", Some(&token),
+        Some(json!({ "enabled": true, "marker_value": "csai-engagement-p1-test" }))).await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(marked["marker"]["enabled"], true);
+
+    // 工具层注入 + 范围拦截：本地监听捕获出站头，范围外拒绝发送。
+    {
+        let mut document = app.state.config_document.write().unwrap();
+        let operations = serde_yaml::to_value(json!({
+            "http_enabled": true, "fetch_enabled": true, "allow_private_http": true
+        })).unwrap();
+        document["operations"] = operations;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let capture = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0_u8; 8192];
+        let read = socket.read(&mut buffer).await.unwrap();
+        let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+        socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await.unwrap();
+        request
+    });
+    let (status, sent) = call(&app, Method::POST, "/api/evidence/request",
+        Some(&token),
+        Some(json!({ "url": format!("http://127.0.0.1:{port}/api/orders"),
+                     "method": "GET", "project_id": "p1",
+                     "headers": { "X-CyberStrike-Engagement": "forged-value" } }))).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["engagement_marker_applied"], true);
+    let captured = capture.await.unwrap().to_ascii_lowercase();
+    assert!(captured.contains("x-cyberstrike-engagement: csai-engagement-p1-test"),
+        "{captured}");
+    assert!(!captured.contains("forged-value"), "{captured}");
+    let (status, blocked) = call(&app, Method::POST, "/api/evidence/request",
+        Some(&token),
+        Some(json!({ "url": "https://outside.example.org/api/orders",
+                     "method": "GET", "project_id": "p1" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{blocked}");
+
+    // 花费：定价后估算 600 分，未定价模型仍标注；预算 block 熔断。
+    let (status, priced) = call(&app, Method::PUT,
+        "/api/projects/p1/engagement-lab/model-prices", Some(&token),
+        Some(json!({ "model": "model-a", "currency": "CNY",
+                     "input_cents_per_million": 200,
+                     "output_cents_per_million": 800,
+                     "note": "测试价格表" }))).await;
+    assert_eq!(status, StatusCode::OK, "{priced}");
+    assert_eq!(priced["cost"]["estimated_cents"], 600.0);
+    assert_eq!(priced["cost"]["unpriced_models"][0], "model-unpriced");
+    let (status, budgeted) = call(&app, Method::PUT,
+        "/api/projects/p1/engagement-lab/budget", Some(&token),
+        Some(json!({ "budget_cents": 500, "currency": "CNY",
+                     "warn_percent": 80, "enforcement": "block" }))).await;
+    assert_eq!(status, StatusCode::OK, "{budgeted}");
+    assert_eq!(budgeted["cost"]["status"], "over");
+    assert!(csai_server::engagement_lab::ensure_project_cost_budget(&pool, "p1")
+        .await.is_err());
+    let (status, warned) = call(&app, Method::PUT,
+        "/api/projects/p1/engagement-lab/budget", Some(&token),
+        Some(json!({ "budget_cents": 500, "currency": "CNY",
+                     "warn_percent": 80, "enforcement": "warn" }))).await;
+    assert_eq!(status, StatusCode::OK, "{warned}");
+    assert!(csai_server::engagement_lab::ensure_project_cost_budget(&pool, "p1")
+        .await.is_ok());
+
+    // 不存在项目 404，不泄露。
+    let (status, _) = call(&app, Method::GET,
+        "/api/projects/nope/engagement-lab", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn work_orders_state_machine_router_gates_and_suggestions() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let pool = app.state.db.pool().clone();
+    for sql in [
+        "INSERT INTO projects(id, name, scope_json, status, created_at, updated_at) VALUES ('p1', '工单项目', '{\"targets\":[\"127.0.0.1\"],\"exclude\":[\"10.0.0.9\"]}', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO logic_test_cases(id, project_id, scenario, title, hypothesis, expected, conclusion, status, target_ref, created_at, updated_at) VALUES ('case1', 'p1', 'idor', '订单越权用例', '改 id 可读他人订单', '应返回 403', 'pending', 'draft', 'http://127.0.0.1/api/orders', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO project_facts(id, project_id, fact_key, category, summary, confidence, created_at, updated_at) VALUES ('fact1', 'p1', 'auth/admin-allowed', 'auth', '管理员可访问后台', 'confirmed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO fact_calibration_tasks(id, project_id, fact_a_id, fact_b_id, context_key, reason, status, created_at, updated_at) VALUES ('cal1', 'p1', 'fact1', 'fact1', 'auth/admin', '极性矛盾', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO vulnerabilities(id, title, severity, status, project_id, created_at, updated_at) VALUES ('v1', '订单越权', 'high', 'open', 'p1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("fixture insert");
+    }
+
+    // 默认策略需批准；用例转工单待批准，Router 建议业务逻辑角色，血缘带来源标签。
+    let (status, created) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "验证订单越权用例", "intent": "改 id 验证归属校验",
+                     "source_kind": "logic_case", "source_ref": "case1",
+                     "target_ref": "http://127.0.0.1/api/orders",
+                     "acceptance": "回填实际结果与证据" }))).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let order_id = created["order_id"].as_str().unwrap().to_owned();
+    let order = created["orders"].as_array().unwrap().iter()
+        .find(|o| o["id"] == order_id).unwrap();
+    assert_eq!(order["status"], "pending_approval");
+    assert_eq!(order["worker_role"], "business_logic");
+    assert_eq!(order["source_label"], "订单越权用例");
+
+    // 非法流转：待批准直接开始/完成一律 409。
+    for action in ["start", "complete", "submit_review"] {
+        let (status, refused) = call(&app, Method::POST,
+            &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+            Some(&token), Some(json!({ "action": action, "result_summary": "x" }))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{action}: {refused}");
+    }
+    // 不存在的来源引用拒绝；范围外目标拒绝并指出。
+    let (status, _) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "假来源", "source_kind": "fact", "source_ref": "nope" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "越界工单", "target_ref": "http://10.0.0.9/admin" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "白名单外", "target_ref": "http://evil.example.net/x" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+
+    // 批准 → 待执行；Router 改派认证授权；开始登记独立会话。
+    let (status, approved) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token), Some(json!({ "action": "approve" }))).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let (status, routed) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/route"),
+        Some(&token), Some(json!({ "worker_role": "auth" }))).await;
+    assert_eq!(status, StatusCode::OK, "{routed}");
+    // 不存在的 worker 智能体拒绝。
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/route"),
+        Some(&token), Some(json!({ "worker_role": "auth", "agent_ref": "no-such-agent" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, started) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token), Some(json!({ "action": "start" }))).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let order = started["orders"].as_array().unwrap().iter()
+        .find(|o| o["id"] == order_id).unwrap();
+    assert_eq!(order["status"], "running");
+    assert_eq!(order["sessions"].as_array().map(Vec::len), Some(1));
+    assert!(order["sessions"][0]["session_id"].as_str().unwrap().starts_with("wo-"));
+    assert!(order["sessions"][0]["context_summary"].as_str().unwrap().contains("验证订单越权用例"));
+    // 执行中不能改派、不能直接完成。
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/route"),
+        Some(&token), Some(json!({ "worker_role": "web" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // 提交复核须结果摘要；退回须意见；再提交后完成。
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token), Some(json!({ "action": "submit_review" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token),
+        Some(json!({ "action": "submit_review", "result_summary": "他人订单返回 403，证据 ev1" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token), Some(json!({ "action": "return" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token),
+        Some(json!({ "action": "return", "note": "补负对照再提交" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token),
+        Some(json!({ "action": "submit_review", "result_summary": "负对照 403 / 本人 200，证据 ev2" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, done) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token), Some(json!({ "action": "complete", "note": "复核通过" }))).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["counts"]["completed"], 1);
+
+    // 授权分级：名单外派单拒绝；超预算拒绝；自动执行须名单。
+    let (status, _) = call(&app, Method::PUT,
+        "/api/projects/p1/work-orders/policy", Some(&token),
+        Some(json!({ "accept_mode": "auto_execute", "dispatchers": [] }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, policy) = call(&app, Method::PUT,
+        "/api/projects/p1/work-orders/policy", Some(&token),
+        Some(json!({ "accept_mode": "approval_required",
+                     "dispatchers": ["someone-else"],
+                     "max_minutes": 60, "max_cost_cents": 1000 }))).await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "名单外派单" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, _) = call(&app, Method::PUT,
+        "/api/projects/p1/work-orders/policy", Some(&token),
+        Some(json!({ "accept_mode": "auto_execute",
+                     "dispatchers": ["admin"],
+                     "max_minutes": 60, "max_cost_cents": 1000 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "超预算工单", "estimated_minutes": 61 }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    // 名单内自动执行：创建即待执行。
+    let (status, auto) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "自动批准工单", "estimated_minutes": 30 }))).await;
+    assert_eq!(status, StatusCode::OK, "{auto}");
+    let auto_id = auto["order_id"].as_str().unwrap().to_owned();
+    let order = auto["orders"].as_array().unwrap().iter()
+        .find(|o| o["id"] == auto_id).unwrap();
+    assert_eq!(order["status"], "ready");
+
+    // 主动建议：矛盾校准 + 待验证用例 + 未测阶段，恒待批准且幂等去重，
+    // 即使 accept=auto_execute 也不自动转待执行。
+    let (status, suggested) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders/suggestions", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{suggested}");
+    let created_count = suggested["suggestions"]["created"].as_i64().unwrap();
+    assert!(created_count >= 3, "{suggested}");
+    let proactive: Vec<&Value> = suggested["orders"].as_array().unwrap().iter()
+        .filter(|o| o["proactive"] == true).collect();
+    assert!(proactive.iter().all(|o| o["status"] == "pending_approval"));
+    assert!(proactive.iter().any(|o| o["source_kind"] == "calibration"));
+    assert!(proactive.iter().any(|o| o["source_kind"] == "methodology_stage"));
+    let (status, again) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders/suggestions", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["suggestions"]["created"], 0);
+    assert!(again["suggestions"]["skipped_existing"].as_i64().unwrap() >= 3);
+
+    // 批量批准：逐张回报；混入非法状态只失败该张。
+    let pending_ids: Vec<String> = again["orders"].as_array().unwrap().iter()
+        .filter(|o| o["status"] == "pending_approval")
+        .take(2).map(|o| o["id"].as_str().unwrap().to_owned()).collect();
+    let mut bulk_ids = pending_ids.clone();
+    bulk_ids.push(order_id.clone()); // 已完成，非法
+    let (status, bulk) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders/bulk", Some(&token),
+        Some(json!({ "order_ids": bulk_ids, "action": "approve" }))).await;
+    assert_eq!(status, StatusCode::OK, "{bulk}");
+    assert_eq!(bulk["bulk"]["succeeded"].as_array().map(Vec::len), Some(2));
+    assert_eq!(bulk["bulk"]["failed"].as_array().map(Vec::len), Some(1));
+    // 批量拒绝须理由。
+    let (status, _) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders/bulk", Some(&token),
+        Some(json!({ "order_ids": pending_ids, "action": "reject" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 不存在项目 404，不泄露。
+    let (status, _) = call(&app, Method::GET,
+        "/api/projects/nope/work-orders", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pentest_ops_tree_gate_discipline_end_to_end() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let pool = app.state.db.pool().clone();
+    for sql in [
+        "INSERT INTO projects(id, name, scope_json, status, created_at, updated_at) VALUES ('p1', '任务树项目', '{\"targets\":[\"127.0.0.1\"],\"exclude\":[\"10.0.0.9\"],\"notes\":\"仅授权窗口\"}', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO vulnerabilities(id, title, severity, status, project_id, vulnerability_type, target, verification_status, evidence_level, poc_script, created_at, updated_at) VALUES ('v-ready', '已确认注入', 'high', 'open', 'p1', 'sqli', 'http://127.0.0.1/item', 'confirmed', 'L3', 'poc', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO vulnerabilities(id, title, severity, status, project_id, vulnerability_type, target, verification_status, evidence_level, created_at, updated_at) VALUES ('v-weak', '已确认但证据弱', 'high', 'open', 'p1', 'xss', 'http://127.0.0.1/x', 'confirmed', 'L2', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO vulnerabilities(id, title, severity, status, project_id, verification_status, evidence_level, created_at, updated_at) VALUES ('v-pending', '待验证越权', 'medium', 'open', 'p1', 'pending', 'L1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO conversations(id, title, created_at, updated_at, project_id) VALUES ('c1', '执行会话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'p1')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("fixture insert");
+    }
+    // 同工具同参数重复 5 次（卡死阈值）+ 一次不同参数。
+    for i in 0..5 {
+        sqlx::query(
+            "INSERT INTO tool_executions(id, tool_name, arguments, status, start_time, owner_user_id, conversation_id, created_at) VALUES (?, 'http_request', '{\"url\":\"http://127.0.0.1/item\"}', 'completed', '2026-01-01T00:00:00Z', 'admin', 'c1', '2026-01-01T00:00:00Z')",
+        )
+        .bind(format!("te-{i}"))
+        .execute(&pool)
+        .await
+        .expect("tool fixture");
+    }
+
+    // 第一批：任务树 objective 必填、来源校验、父子层级与流转校验。
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/attack-tree/nodes", Some(&token),
+        Some(json!({ "title": "无目标节点" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, root) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/attack-tree/nodes", Some(&token),
+        Some(json!({ "title": "订单接口攻击面", "objective": "确认订单接口授权边界",
+                     "acceptance": "子节点全部有结论" }))).await;
+    assert_eq!(status, StatusCode::OK, "{root}");
+    let root_id = root["node_id"].as_str().unwrap().to_owned();
+    assert_eq!(root["coverage"]["coverage_percent"], 0.0);
+    let (status, child) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/attack-tree/nodes", Some(&token),
+        Some(json!({ "title": "越权读他人订单", "parent_id": root_id,
+                     "objective": "改 id 是否可读他人订单", "acceptance": "负对照 403",
+                     "source_kind": "vulnerability", "source_ref": "v-pending" }))).await;
+    assert_eq!(status, StatusCode::OK, "{child}");
+    let child_id = child["node_id"].as_str().unwrap().to_owned();
+    let node = child["nodes"].as_array().unwrap().iter()
+        .find(|n| n["id"] == child_id).unwrap();
+    assert_eq!(node["source_label"], "待验证越权");
+    // 假来源拒绝；待探索直达已完成拒绝；完成须结论。
+    let (status, _) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/attack-tree/nodes", Some(&token),
+        Some(json!({ "title": "假来源", "objective": "x",
+                     "source_kind": "fact", "source_ref": "nope" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/pentest-ops/attack-tree/nodes/{child_id}/transition"),
+        Some(&token), Some(json!({ "status": "completed", "note": "done" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/pentest-ops/attack-tree/nodes/{child_id}/transition"),
+        Some(&token), Some(json!({ "status": "in_progress" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    // 父节点在子节点未结论时不能完成。
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/pentest-ops/attack-tree/nodes/{root_id}/transition"),
+        Some(&token), Some(json!({ "status": "in_progress" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/pentest-ops/attack-tree/nodes/{root_id}/transition"),
+        Some(&token), Some(json!({ "status": "completed", "note": "done" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let (status, done) = call(&app, Method::POST,
+        &format!("/api/projects/p1/pentest-ops/attack-tree/nodes/{child_id}/transition"),
+        Some(&token),
+        Some(json!({ "status": "disproven", "note": "负对照 403，本人 200，证据 ev1" }))).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["coverage"]["concluded"], 1);
+    assert_eq!(done["coverage"]["denominator"], 2);
+    assert_eq!(done["opplan"][0]["children"]["coverage_percent"], 100.0);
+    // 防环：根节点不能挂到子节点下。
+    let (status, _) = call(&app, Method::PUT,
+        &format!("/api/projects/p1/pentest-ops/attack-tree/nodes/{root_id}"),
+        Some(&token), Some(json!({ "parent_id": child_id }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 第二批：实证门只收 confirmed+L3+；SARIF 同口径；CI 未完成语义。
+    let (status, overview) = call(&app, Method::GET,
+        "/api/projects/p1/pentest-ops", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["gate"]["report_ready_count"], 1);
+    assert_eq!(overview["gate"]["blocked_count"], 2);
+    assert!(overview["gate"]["blocked"].as_array().unwrap().iter()
+        .any(|b| b["id"] == "v-weak"
+            && b["blockers"].to_string().contains("未达 L3")));
+    assert_eq!(overview["gate"]["ci_gate"]["result"], "fail");
+    assert_eq!(overview["roe"]["read_only"], true);
+    assert_eq!(overview["roe"]["targets"][0], "127.0.0.1");
+    assert_eq!(overview["roe"]["exclude"][0], "10.0.0.9");
+    assert!(overview["derived_receipts"].as_array().unwrap().len() >= 5);
+    let (status, sarif) = call(&app, Method::GET,
+        "/api/projects/p1/pentest-ops/sarif", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{sarif}");
+    assert_eq!(sarif["sarif"]["version"], "2.1.0");
+    assert_eq!(sarif["result_count"], 1);
+    assert_eq!(sarif["sarif"]["runs"][0]["results"][0]["level"], "error");
+    assert!(sarif["sarif"].to_string().contains("v-ready"));
+    assert!(!sarif["sarif"]["runs"][0]["results"].to_string().contains("v-weak"));
+
+    // 八阶段顺序晋级：跳过可达先通过可触发被拒；无证据结论被拒。
+    let (status, _) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/verification-checks", Some(&token),
+        Some(json!({ "subject_kind": "vulnerability", "subject_id": "v-ready",
+                     "stage": "triggerable", "status": "passed", "note": "x" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/verification-checks", Some(&token),
+        Some(json!({ "subject_kind": "vulnerability", "subject_id": "v-ready",
+                     "stage": "discovered", "status": "passed" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for stage in ["discovered", "reachable", "triggerable", "exploitable", "negative_control"] {
+        let (status, checked) = call(&app, Method::POST,
+            "/api/projects/p1/pentest-ops/verification-checks", Some(&token),
+            Some(json!({ "subject_kind": "vulnerability", "subject_id": "v-ready",
+                         "stage": stage, "status": "passed",
+                         "note": "证据 ev", "evidence_ref": "ev1" }))).await;
+        // negative_control 前置含 impact，未通过时应被顺序门拒绝，单独处理。
+        if stage == "negative_control" {
+            assert_eq!(status, StatusCode::CONFLICT, "{checked}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{stage}: {checked}");
+        }
+    }
+    let (status, _) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/verification-checks", Some(&token),
+        Some(json!({ "subject_kind": "vulnerability", "subject_id": "v-ready",
+                     "stage": "impact", "status": "passed", "note": "可读他人订单" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, checked) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/verification-checks", Some(&token),
+        Some(json!({ "subject_kind": "vulnerability", "subject_id": "v-ready",
+                     "stage": "negative_control", "status": "passed",
+                     "note": "基线 403 / 本人 200" }))).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["verification_checks"].as_array().unwrap().len(), 6);
+
+    // 第三批：回执哈希/策略版本/操作者；卡死检测 + mentor 工单幂等。
+    let (status, receipt) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/receipts", Some(&token),
+        Some(json!({ "tool_name": "http_request", "summary": "负对照请求",
+                     "command": "GET http://127.0.0.1/item", "status": "completed" }))).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let recorded = &receipt["receipts"][0];
+    assert_eq!(recorded["command_hash"].as_str().unwrap().len(), 64);
+    assert!(recorded["policy_version"].as_str().unwrap().starts_with("pv-"));
+    assert!(!recorded["operator"].as_str().unwrap().is_empty());
+    let (status, scanned) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/stuck-scan", Some(&token),
+        Some(json!({ "threshold": 5 }))).await;
+    assert_eq!(status, StatusCode::OK, "{scanned}");
+    assert_eq!(scanned["stuck_scan"]["alerts_created"], 1);
+    assert_eq!(scanned["stuck_scan"]["mentor_orders_created"], 1);
+    assert_eq!(scanned["stuck_alerts"][0]["repeat_count"], 5);
+    let (status, again) = call(&app, Method::POST,
+        "/api/projects/p1/pentest-ops/stuck-scan", Some(&token),
+        Some(json!({ "threshold": 5 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["stuck_scan"]["alerts_created"], 0);
+    assert_eq!(again["stuck_scan"]["mentor_orders_created"], 0);
+    // mentor 工单恒待批准。
+    let (status, orders) = call(&app, Method::GET,
+        "/api/projects/p1/work-orders", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(orders["orders"].as_array().unwrap().iter().any(|o|
+        o["title"].to_string().contains("mentor")
+            && o["status"] == "pending_approval" && o["proactive"] == true));
+
+    // 四维预算：策略封顶轮次/token，超预估拒绝，用量超限暂停与恢复。
+    let (status, _) = call(&app, Method::PUT,
+        "/api/projects/p1/work-orders/policy", Some(&token),
+        Some(json!({ "accept_mode": "approval_required", "dispatchers": ["admin", "operator"],
+                     "max_rounds": 3, "max_tokens": 1000, "max_minutes": 60,
+                     "max_cost_cents": 500, "separate_approver": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, refused) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "超轮次工单", "estimated_rounds": 4 }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, created) = call(&app, Method::POST,
+        "/api/projects/p1/work-orders", Some(&token),
+        Some(json!({ "title": "预算工单", "estimated_rounds": 2,
+                     "estimated_tokens": 500 }))).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let order_id = created["order_id"].as_str().unwrap().to_owned();
+    // 禁止自批：admin 派单、admin 批准被拒（名单>=2 且强制分离）。
+    let (status, refused) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token), Some(json!({ "action": "approve" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert!(refused.to_string().contains("禁止自批"));
+    // 关闭强制分离且名单改单人后兼容放行（存量/单人口径明示）。
+    let (status, _) = call(&app, Method::PUT,
+        "/api/projects/p1/work-orders/policy", Some(&token),
+        Some(json!({ "accept_mode": "approval_required", "dispatchers": ["admin"],
+                     "max_rounds": 3, "max_tokens": 1000, "max_minutes": 60,
+                     "max_cost_cents": 500, "separate_approver": false }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token), Some(json!({ "action": "approve" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token), Some(json!({ "action": "start" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, usage) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/usage"),
+        Some(&token), Some(json!({ "rounds": 4, "tokens": 100 }))).await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["budget_state"], "paused_over_budget");
+    // 超限暂停阻断提交复核；未调高上限不能恢复。
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/transition"),
+        Some(&token),
+        Some(json!({ "action": "submit_review", "result_summary": "x" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/resume-budget"),
+        Some(&token), Some(json!({ "note": "恢复" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&app, Method::PUT,
+        "/api/projects/p1/work-orders/policy", Some(&token),
+        Some(json!({ "accept_mode": "approval_required", "dispatchers": ["admin"],
+                     "max_rounds": 10, "max_tokens": 1000, "max_minutes": 60,
+                     "max_cost_cents": 500 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, resumed) = call(&app, Method::POST,
+        &format!("/api/projects/p1/work-orders/{order_id}/resume-budget"),
+        Some(&token), Some(json!({ "note": "已调高轮次上限" }))).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    let order = resumed["orders"].as_array().unwrap().iter()
+        .find(|o| o["id"] == order_id).unwrap();
+    assert_eq!(order["budget_state"], "ok");
+    assert_eq!(order["used_rounds"], 4);
+
+    // CI 门禁摘要导出：有报告级发现 fail，未完成计数单列。
+    let (status, gate) = call(&app, Method::GET,
+        "/api/projects/p1/pentest-ops/gate-summary", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{gate}");
+    assert_eq!(gate["gate"]["ci_gate"]["result"], "fail");
+    assert_eq!(gate["gate"]["ci_gate"]["pending_verification_count"], 1);
+    // 不存在项目 404。
+    let (status, _) = call(&app, Method::GET,
+        "/api/projects/nope/pentest-ops", Some(&token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

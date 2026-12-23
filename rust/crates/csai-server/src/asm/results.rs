@@ -422,6 +422,7 @@ pub(super) async fn sync_task_screenshots_body(
         {
             Ok((bytes, content_type)) => {
                 let digest = hex::encode(Sha256::digest(&bytes));
+                let size_bytes = bytes.len() as i64;
                 let extension = match content_type.as_str() {
                     "image/jpeg" => ".jpg",
                     "image/png" => ".png",
@@ -430,7 +431,9 @@ pub(super) async fn sync_task_screenshots_body(
                     _ => ".img",
                 };
                 let file_path = screenshot_dir.join(format!("{}{extension}", &digest[..32]));
-                if let Err(error) = tokio::fs::write(&file_path, &bytes).await {
+                if let Err(error) =
+                    crate::atomic_fs::write_atomic_async(file_path.clone(), bytes, false).await
+                {
                     errors.push(error.to_string());
                     continue;
                 }
@@ -445,7 +448,7 @@ pub(super) async fn sync_task_screenshots_body(
                 .bind(&reference.label)
                 .bind(&file_path)
                 .bind(&content_type)
-                .bind(bytes.len() as i64)
+                .bind(size_bytes)
                 .bind(&digest)
                 .bind(now())
                 .execute(state.db.pool())

@@ -218,9 +218,18 @@ fn walk_package(root: &Path, current: &Path, files: &mut Vec<PackageFile>) -> Re
         let relative = path
             .strip_prefix(root)
             .map_err(|_| ApiError::Internal("skill path is outside root".into()))?;
+        // BE-009: 遍历不跟随 symlink（防循环/越界枚举）。
         let metadata = entry
             .metadata()
             .map_err(|error| ApiError::Internal(format!("读取 skill 元数据失败: {error}")))?;
+        if entry
+            .path()
+            .symlink_metadata()
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
         files.push(PackageFile {
             path: relative.to_string_lossy().replace('\\', "/"),
             size: metadata.len(),
@@ -370,6 +379,22 @@ fn safe_relative(root: &Path, relative: &str) -> Result<PathBuf, ApiError> {
         .any(|component| !matches!(component, Component::Normal(_)))
     {
         return Err(ApiError::BadRequest("invalid path".into()));
+    }
+    // BE-009: 拒绝根目录以下 symlink 组件。
+    let mut current = root.to_path_buf();
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(ApiError::Forbidden(
+                        "路径包含符号链接，已拒绝访问".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
     }
     Ok(root.join(path))
 }
@@ -572,10 +597,9 @@ pub async fn update_skill(
     {
         manifest.insert("description".into(), json!(description.trim()));
     }
-    let rendered = render_skill(&manifest, content)?;
     crate::atomic_fs::write_atomic(
         &directory.join("SKILL.md"),
-        rendered.as_bytes(),
+        render_skill(&manifest, content)?.as_bytes(),
         false,
     )
     .map_err(|error| ApiError::Internal(format!("更新 SKILL.md 失败: {error}")))?;

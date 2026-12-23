@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
-use std::net::IpAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -602,46 +602,24 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<EvidenceRecord, ApiE
     })
 }
 
-async fn bindings_for_many(
+async fn bindings_for(
     state: &AppState,
-    session: &crate::auth::Session,
-    evidence_ids: &[String],
-) -> Result<HashMap<String, Vec<EvidenceBinding>>, ApiError> {
-    if !session.has_permission("vulnerability:read") || evidence_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let scope = permission_scope(session, "vulnerability:read");
-    let mut query = QueryBuilder::<Sqlite>::new(
-        "SELECT b.evidence_id, b.vulnerability_id, b.role, b.note \
-         FROM operation_evidence_bindings b \
-         JOIN vulnerabilities v ON v.id = b.vulnerability_id \
-         WHERE b.evidence_id IN (",
-    );
-    query.push_bind(evidence_ids[0].clone());
-    for evidence_id in &evidence_ids[1..] {
-        query.push(", ").push_bind(evidence_id.clone());
-    }
-    query.push(") AND ");
-    crate::vulnerabilities::push_vulnerability_access(
-        &mut query,
-        &session.user.id,
-        &scope,
-    );
-    query.push(" ORDER BY b.evidence_id, b.role, b.vulnerability_id");
-    let rows = query.build().fetch_all(state.db.pool()).await?;
-    let mut bindings = HashMap::<String, Vec<EvidenceBinding>>::new();
-    for row in rows {
-        let evidence_id: String = row.get("evidence_id");
-        bindings
-            .entry(evidence_id)
-            .or_default()
-            .push(EvidenceBinding {
-                vulnerability_id: row.get("vulnerability_id"),
-                role: row.get("role"),
-                note: row.get("note"),
-            });
-    }
-    Ok(bindings)
+    evidence_id: &str,
+) -> Result<Vec<EvidenceBinding>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT vulnerability_id, role, note FROM operation_evidence_bindings WHERE evidence_id = ? ORDER BY role, vulnerability_id",
+    )
+    .bind(evidence_id)
+    .fetch_all(state.db.pool())
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| EvidenceBinding {
+            vulnerability_id: row.get("vulnerability_id"),
+            role: row.get("role"),
+            note: row.get("note"),
+        })
+        .collect())
 }
 
 async fn can_view_record(
@@ -688,27 +666,6 @@ async fn can_view_record(
     Ok(false)
 }
 
-pub(crate) async fn evidence_is_visible(
-    state: &AppState,
-    session: &crate::auth::Session,
-    id: &str,
-) -> Result<bool, ApiError> {
-    if !session.has_permission("monitor:read") {
-        return Ok(false);
-    }
-    let row = sqlx::query(
-        "SELECT id, owner_id, project_id, conversation_id, execution_id, kind, source, method, url, status, duration_ms, truncated, sha256, created_at, provenance, payload FROM operation_evidence WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(state.db.pool())
-    .await?;
-    let Some(row) = row else {
-        return Ok(false);
-    };
-    let record = record_from_row(&row)?;
-    can_view_record(state, session, &record).await
-}
-
 #[derive(Debug, Deserialize, Default)]
 pub struct EvidenceQuery {
     kind: Option<String>,
@@ -733,44 +690,6 @@ pub async fn list_evidence(
     let execution_id = query.execution_id.unwrap_or_default();
     let offset = query.offset.unwrap_or(0).max(0);
     let limit = query.limit.unwrap_or(50).clamp(1, EVIDENCE_PAGE_LIMIT);
-    if !vulnerability_id.is_empty() {
-        if !authenticated.0.has_permission("vulnerability:read") {
-            return Err(ApiError::Forbidden(
-                "missing permission: vulnerability:read".into(),
-            ));
-        }
-        let scope = permission_scope(&authenticated.0, "vulnerability:read");
-        if !state
-            .db
-            .user_can_access_vulnerability(
-                &authenticated.0.user.id,
-                &scope,
-                vulnerability_id.trim(),
-            )
-            .await?
-        {
-            return Err(ApiError::NotFound("漏洞不存在或无权访问".into()));
-        }
-    }
-    if !assessment_id.is_empty() {
-        if !authenticated.0.has_permission("assessments:read") {
-            return Err(ApiError::Forbidden(
-                "missing permission: assessments:read".into(),
-            ));
-        }
-        let scope = permission_scope(&authenticated.0, "assessments:read");
-        if !state
-            .db
-            .user_can_access_deep_assessment(
-                &authenticated.0.user.id,
-                &scope,
-                assessment_id.trim(),
-            )
-            .await?
-        {
-            return Err(ApiError::NotFound("测评不存在或无权访问".into()));
-        }
-    }
     let mut builder = QueryBuilder::<Sqlite>::new(
         "SELECT e.id, e.owner_id, e.project_id, e.conversation_id, e.execution_id, e.kind, e.source, e.method, e.url, e.status, e.duration_ms, e.truncated, e.sha256, e.created_at, e.provenance FROM operation_evidence e WHERE ",
     );
@@ -819,18 +738,14 @@ pub async fn list_evidence(
             more = true;
             break;
         }
-        items.push(record_from_row(row)?);
-    }
-    if !vulnerability_id.is_empty() {
-        let ids = items
-            .iter()
-            .map(|record| record.id.clone())
-            .collect::<Vec<_>>();
-        let mut bindings =
-            bindings_for_many(&state, &authenticated.0, &ids).await?;
-        for record in &mut items {
-            record.bindings = bindings.remove(&record.id).unwrap_or_default();
+        let mut record = record_from_row(row)?;
+        if !can_view_record(&state, &authenticated.0, &record).await? {
+            continue;
         }
+        if !vulnerability_id.is_empty() {
+            record.bindings = bindings_for(&state, &record.id).await?;
+        }
+        items.push(record);
     }
     Ok(Json(json!({
         "items": items,
@@ -839,14 +754,7 @@ pub async fn list_evidence(
     })))
 }
 
-pub(crate) fn push_visibility_filter(
-    builder: &mut QueryBuilder<'_, Sqlite>,
-    session: &crate::auth::Session,
-) {
-    if !session.has_permission("monitor:read") {
-        builder.push(" AND 0 = 1");
-        return;
-    }
+fn push_visibility_filter(builder: &mut QueryBuilder<'_, Sqlite>, session: &crate::auth::Session) {
     let conversation_scope = permission_scope(session, "monitor:read");
     builder
         .push(" AND (e.owner_id = ")
@@ -860,11 +768,7 @@ pub(crate) fn push_visibility_filter(
             .push_bind(session.user.id.clone())
             .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments a WHERE a.user_id = ")
             .push_bind(session.user.id.clone())
-            .push(" AND a.resource_type = 'conversation' AND a.resource_id = c.id) OR EXISTS (SELECT 1 FROM projects cp WHERE cp.id = c.project_id AND (COALESCE(cp.owner_user_id, '') = ")
-            .push_bind(session.user.id.clone())
-            .push(" OR EXISTS (SELECT 1 FROM rbac_resource_assignments cpa WHERE cpa.user_id = ")
-            .push_bind(session.user.id.clone())
-            .push(" AND cpa.resource_type = 'project' AND cpa.resource_id = cp.id))))))");
+            .push(" AND a.resource_type = 'conversation' AND a.resource_id = c.id))))");
     }
     if session.has_permission("project:read") {
         let project_scope = permission_scope(session, "project:read");
@@ -900,9 +804,7 @@ async fn load_authorized_record(
     if !can_view_record(state, session, &record).await? {
         return Err(ApiError::NotFound("记录不存在或无权访问".into()));
     }
-    let mut bindings =
-        bindings_for_many(state, session, std::slice::from_ref(&record.id)).await?;
-    record.bindings = bindings.remove(&record.id).unwrap_or_default();
+    record.bindings = bindings_for(state, &record.id).await?;
     if include_body {
         let sealed: String = row.get("payload");
         let plain = crate::secrets::decrypt_for_state(state, &sealed)
@@ -1008,12 +910,19 @@ fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn validate_target(url: &reqwest::Url, allow_private: bool) -> Result<(), ApiError> {
+/// BE-001: 校验目标并返回已解析地址供 IP pinning；DNS 失败 fail-closed。
+async fn validate_target(
+    url: &reqwest::Url,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, ApiError> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(ApiError::BadRequest("仅支持有效的 http(s) 请求地址".into()));
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::BadRequest("请求地址不允许内嵌凭据".into()));
+    }
     if allow_private {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let raw_host = url.host_str().unwrap_or_default();
     let host = raw_host
@@ -1034,24 +943,43 @@ async fn validate_target(url: &reqwest::Url, allow_private: bool) -> Result<(), 
                 "未开启 allow_private_http，禁止访问私网或本机地址".into(),
             ));
         }
-        return Ok(());
+        return Ok(Vec::new());
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(addresses) = tokio::net::lookup_host((domain, port)).await {
-        let mut resolved = false;
-        for address in addresses {
-            resolved = true;
-            if is_private_ip(address.ip()) {
-                return Err(ApiError::Forbidden(
-                    "未开启 allow_private_http，目标域名解析到私网或本机地址".into(),
-                ));
-            }
-        }
-        if !resolved {
-            return Err(ApiError::BadRequest("目标域名没有可用地址".into()));
-        }
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+        .await
+        .map_err(|_| ApiError::BadRequest("目标域名解析失败，已拒绝请求".into()))?
+        .collect();
+    if addresses.is_empty() {
+        return Err(ApiError::BadRequest("目标域名没有可用地址".into()));
     }
-    Ok(())
+    if addresses.iter().any(|address| is_private_ip(address.ip())) {
+        return Err(ApiError::Forbidden(
+            "未开启 allow_private_http，目标域名解析到私网或本机地址".into(),
+        ));
+    }
+    Ok(addresses)
+}
+
+/// BE-001: 用校验时解析的地址 pinning 发送，防 DNS rebinding；不自动跟随重定向。
+fn pinned_client(
+    url: &reqwest::Url,
+    addresses: &[SocketAddr],
+    timeout: Duration,
+    insecure: bool,
+) -> Result<reqwest::Client, ApiError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(insecure)
+        .timeout(timeout);
+    if !addresses.is_empty()
+        && let Some(host) = url.host_str()
+    {
+        builder = builder.resolve_to_addrs(host.trim_end_matches('.'), addresses);
+    }
+    builder
+        .build()
+        .map_err(|error| ApiError::Internal(format!("failed to build HTTP client: {error}")))
 }
 
 async fn store_evidence(
@@ -1132,6 +1060,46 @@ async fn resolve_identity(
     Ok((conversation, project))
 }
 
+/// 流量标记头（增强第二轮第三批）：项目标记启用时，出站请求注入
+/// engagement 标记头（覆盖用户自带同名头，防伪造），并复用
+/// scope_guard 范围拦截——目标不在项目授权 targets 内或命中
+/// exclude 时拒绝发送，标记不发往范围外。标记未启用时保持既有行为。
+async fn engagement_marker_gate(
+    state: &AppState,
+    project_id: &str,
+    url: &reqwest::Url,
+) -> Result<Option<crate::engagement_lab::MarkerConfig>, ApiError> {
+    let Some(marker) = crate::engagement_lab::active_marker(state.db.pool(), project_id).await
+    else {
+        return Ok(None);
+    };
+    let scope_json: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(scope_json, '') FROM projects WHERE id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(state.db.pool())
+    .await?;
+    let parsed = crate::project_context::parse_project_scope(scope_json.as_deref().unwrap_or(""));
+    let target = url.as_str();
+    if !parsed.exclude.is_empty()
+        && crate::scope_guard::target_in_scope(target, &parsed.exclude)
+    {
+        return Err(ApiError::Forbidden(format!(
+            "目标命中项目 exclude 范围，已拦截出站请求（engagement 标记不发往范围外）：{target}"
+        )));
+    }
+    if !parsed.targets.is_empty() {
+        let outside = crate::scope_guard::out_of_scope_targets(&[target], &parsed.targets);
+        if !outside.is_empty() {
+            return Err(ApiError::Forbidden(format!(
+                "目标不在项目授权范围内，已拦截出站请求（engagement 标记不发往范围外）：{}",
+                outside.join("、")
+            )));
+        }
+    }
+    Ok(Some(marker))
+}
+
 pub(crate) async fn send_request(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -1146,7 +1114,7 @@ pub(crate) async fn send_request(
     }
     let url = reqwest::Url::parse(request.url.trim())
         .map_err(|_| ApiError::BadRequest("请求地址无效".into()))?;
-    validate_target(&url, config.allow_private_http).await?;
+    let pinned = validate_target(&url, config.allow_private_http).await?;
     let method = if request.method.trim().is_empty() {
         "GET"
     } else {
@@ -1174,6 +1142,7 @@ pub(crate) async fn send_request(
             return Err(ApiError::Conflict("只能重发 HTTP 证据".into()));
         }
     }
+    let marker = engagement_marker_gate(&state, &project_id, &url).await?;
     let noise_profile =
         crate::noise_governor::resolve_profile(&state, &conversation_id, &project_id).await;
     let request_host = url.host_str().unwrap_or_default().to_owned();
@@ -1181,14 +1150,16 @@ pub(crate) async fn send_request(
         .noise_governor
         .acquire(&request_host, &noise_profile)
         .await;
-    let request_headers = parse_flexible_headers(&request.headers);
+    let mut request_headers = parse_flexible_headers(&request.headers);
+    if let Some(marker) = &marker {
+        request_headers.retain(|name, _| !name.eq_ignore_ascii_case(&marker.header_name));
+        request_headers.insert(
+            marker.header_name.clone(),
+            vec![marker.marker_value.clone()],
+        );
+    }
     let timeout = request.timeout_seconds.unwrap_or(30).clamp(1, 120);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(request.insecure)
-        .timeout(Duration::from_secs(timeout))
-        .build()
-        .map_err(|error| ApiError::Internal(format!("failed to build HTTP client: {error}")))?;
+    let client = pinned_client(&url, &pinned, Duration::from_secs(timeout), request.insecure)?;
     let mut builder = client.request(
         reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| ApiError::BadRequest("HTTP 方法无效".into()))?,
@@ -1248,6 +1219,9 @@ pub(crate) async fn send_request(
     if request_redacted || response_redacted {
         transforms.push("headers_redacted".into());
     }
+    if marker.is_some() {
+        transforms.push("engagement_marker".into());
+    }
     let provenance = EvidenceProvenance {
         capture_mode: "direct_http".into(),
         importer: String::new(),
@@ -1288,6 +1262,8 @@ pub(crate) async fn send_request(
         "status": status,
         "duration_ms": duration_ms,
         "truncated": truncated,
+        "engagement_marker_applied": marker.is_some(),
+        "engagement_marker_header": marker.as_ref().map(|m| m.header_name.clone()).unwrap_or_default(),
     })))
 }
 
@@ -1436,17 +1412,6 @@ pub(crate) async fn bind_evidence(
     if request.note.chars().count() > 2000 {
         return Err(ApiError::BadRequest("证据备注过长".into()));
     }
-    if !state
-        .db
-        .user_can_access_vulnerability(
-            &authenticated.0.user.id,
-            &authenticated.0.scope,
-            request.vulnerability_id.trim(),
-        )
-        .await?
-    {
-        return Err(ApiError::NotFound("漏洞不存在".into()));
-    }
     let vulnerability = sqlx::query(
         "SELECT COALESCE(project_id, '') AS project_id, COALESCE(conversation_id, '') AS conversation_id, COALESCE(manually_archived, 0) AS archived FROM vulnerabilities WHERE id = ?",
     )
@@ -1454,6 +1419,18 @@ pub(crate) async fn bind_evidence(
     .fetch_optional(state.db.pool())
     .await?
     .ok_or_else(|| ApiError::NotFound("漏洞不存在".into()))?;
+    // BE-013: 绑定前校验漏洞访问权。
+    if !state
+        .db
+        .user_can_access_vulnerability(
+            &authenticated.0.user.id,
+            authenticated.0.scope_for("vulnerability:write"),
+            request.vulnerability_id.trim(),
+        )
+        .await?
+    {
+        return Err(ApiError::NotFound("漏洞不存在".into()));
+    }
     let vuln_project: String = vulnerability.get("project_id");
     let vuln_conversation: String = vulnerability.get("conversation_id");
     let archived = vulnerability.get::<i64, _>("archived") != 0;
@@ -1505,11 +1482,12 @@ pub(crate) async fn unbind_evidence(
     if vulnerability_id.is_empty() {
         return Err(ApiError::BadRequest("vulnerability_id 不能为空".into()));
     }
+    // BE-013: 解绑前校验漏洞访问权。
     if !state
         .db
         .user_can_access_vulnerability(
             &authenticated.0.user.id,
-            &authenticated.0.scope,
+            authenticated.0.scope_for("vulnerability:write"),
             vulnerability_id,
         )
         .await?
@@ -1655,19 +1633,28 @@ async fn web_fetch_tool(
         .ok_or_else(|| ApiError::BadRequest("url is required".into()))?;
     let url =
         reqwest::Url::parse(url_text).map_err(|_| ApiError::BadRequest("invalid url".into()))?;
-    validate_target(&url, false).await?;
-    let conversation_id = arguments
+    let conversation_arg = arguments
         .get("conversationId")
         .or_else(|| arguments.get("conversation_id"))
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let project_id = arguments
+        .unwrap_or_default()
+        .to_owned();
+    let project_arg = arguments
         .get("projectId")
         .or_else(|| arguments.get("project_id"))
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
+    let (conversation_id, project_id) = resolve_identity(
+        state,
+        &session,
+        Some(&conversation_arg),
+        Some(&project_arg),
+    )
+    .await?;
+    let marker = engagement_marker_gate(state, &project_id, &url).await?;
     let noise_profile =
-        crate::noise_governor::resolve_profile(state, conversation_id, project_id).await;
+        crate::noise_governor::resolve_profile(state, &conversation_id, &project_id).await;
     let request_host = url.host_str().unwrap_or_default().to_owned();
     let _noise_permit = state
         .noise_governor
@@ -1678,18 +1665,54 @@ async fn web_fetch_tool(
         .and_then(Value::as_u64)
         .unwrap_or(30)
         .clamp(1, 120);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .timeout(Duration::from_secs(timeout))
-        .user_agent("Mozilla/5.0 (compatible; CyberStrikeAI/1.0)")
-        .build()
-        .map_err(|error| ApiError::Internal(format!("failed to build HTTP client: {error}")))?;
     let started = Instant::now();
-    let response = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|error| ApiError::BadGateway(format!("web fetch failed: {error}")))?;
+    // BE-001: 逐跳校验重定向目标（含私网/元数据地址），最多 5 跳。
+    let mut current_url = url.clone();
+    let mut hops = 0u32;
+    let response = loop {
+        // 重定向每一跳都复核 engagement 范围，标记不跟随到范围外。
+        let hop_marker = engagement_marker_gate(state, &project_id, &current_url).await?;
+        let pinned = validate_target(&current_url, false).await?;
+        let client = pinned_client(
+            &current_url,
+            &pinned,
+            Duration::from_secs(timeout),
+            false,
+        )?;
+        let mut request_builder = client.get(current_url.clone()).header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (compatible; CyberStrikeAI/1.0)",
+        );
+        if let Some(hop_marker) = &hop_marker {
+            request_builder =
+                request_builder.header(&hop_marker.header_name, &hop_marker.marker_value);
+        }
+        let resp = request_builder
+            .send()
+            .await
+            .map_err(|error| ApiError::BadGateway(format!("web fetch failed: {error}")))?;
+        if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+        {
+            let next = current_url
+                .join(location)
+                .map_err(|_| ApiError::BadGateway("重定向地址无效".into()))?;
+            // 下一跳在循环顶部重新 validate_target；跳数由 URL 链长度限制
+            if current_url.as_str() == next.as_str() {
+                break resp;
+            }
+            hops += 1;
+            if hops > 5 {
+                return Err(ApiError::BadGateway("重定向次数过多".into()));
+            }
+            current_url = next;
+            continue;
+        }
+        break resp;
+    };
     let status = response.status().as_u16() as i64;
     let retry_after = response
         .headers()
@@ -1736,6 +1759,9 @@ async fn web_fetch_tool(
     if headers_redacted {
         transforms.push("headers_redacted".into());
     }
+    if marker.is_some() {
+        transforms.push("engagement_marker".into());
+    }
     let provenance = EvidenceProvenance {
         capture_mode: "web_fetch".into(),
         importer: String::new(),
@@ -1748,13 +1774,13 @@ async fn web_fetch_tool(
     let mut record = EvidenceRecord {
         id: Uuid::new_v4().to_string(),
         owner_id: session.user.id.clone(),
-        project_id: String::new(),
-        conversation_id: String::new(),
+        project_id: project_id.clone(),
+        conversation_id: conversation_id.clone(),
         execution_id: String::new(),
         kind: "http".into(),
         source: "web_fetch".into(),
         method: "GET".into(),
-        url: safe_url(url.as_str()),
+        url: safe_url(current_url.as_str()),
         status,
         duration_ms,
         truncated,
@@ -1765,8 +1791,15 @@ async fn web_fetch_tool(
         bindings: Vec::new(),
     };
     let content = String::from_utf8_lossy(&body).into_owned();
+    let mut fetch_request_headers = BTreeMap::new();
+    if let Some(marker) = &marker {
+        fetch_request_headers.insert(
+            marker.header_name.clone(),
+            vec![marker.marker_value.clone()],
+        );
+    }
     let payload = EvidencePayload {
-        request_headers: BTreeMap::new(),
+        request_headers: fetch_request_headers,
         request_body: String::new(),
         response_headers: redacted_headers,
         response_body: content.clone(),
@@ -1781,6 +1814,8 @@ async fn web_fetch_tool(
         "truncated": truncated,
         "sha256": record.sha256,
         "content": content,
+        "engagement_marker_applied": marker.is_some(),
+        "engagement_marker_header": marker.as_ref().map(|m| m.header_name.clone()).unwrap_or_default(),
     }))
 }
 
@@ -1985,5 +2020,13 @@ mod tests {
         }
         let loopback = reqwest::Url::parse("http://[::1]:8080/").expect("test URL");
         assert!(validate_target(&loopback, true).await.is_ok());
+        // BE-001: DNS 解析失败 fail-closed（.invalid 保留域名）
+        let unresolvable =
+            reqwest::Url::parse("http://nonexistent.invalid/").expect("test URL");
+        assert!(validate_target(&unresolvable, false).await.is_err());
+        // BE-001: 元数据地址拒绝
+        let metadata =
+            reqwest::Url::parse("http://169.254.169.254/latest/meta-data/").expect("test URL");
+        assert!(validate_target(&metadata, false).await.is_err());
     }
 }

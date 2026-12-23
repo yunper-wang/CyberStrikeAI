@@ -40,7 +40,7 @@ test('列表：验证/证据标注、证据不足与验证计数筛选', async (
   expect(page.__unmocked).toEqual([]);
 });
 
-test('详情：验证流转、PoC 编辑保存、Copy for agent 与复制失败反馈', async ({ page, context }) => {
+test('详情：验证流转、PoC 编辑保存、复制给 Agent 与复制失败反馈', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const now = new Date().toISOString();
   const state = {
@@ -97,9 +97,10 @@ test('详情：验证流转、PoC 编辑保存、Copy for agent 与复制失败�
   await expect(page.getByText('PoC 脚本已保存')).toBeVisible();
   await expect(drawer.getByText(/q=updated/)).toBeVisible();
 
-  // Copy for agent：剪贴板含修复任务文本
-  await drawer.getByRole('button', { name: /Copy for agent/ }).click();
+  // 复制给 Agent（BUG-R9/R11）：剪贴板含修复任务文本且按钮原地反馈
+  await drawer.getByRole('button', { name: /复制给 Agent/ }).click();
   await expect(page.getByText(/修复任务已复制/)).toBeVisible();
+  await expect(drawer.getByRole('button', { name: /已复制/ })).toBeVisible();
   const copied = await page.evaluate(() => navigator.clipboard.readText());
   expect(copied).toContain('修复任务：示例漏洞');
   expect(copied).toContain('严重度：高危');

@@ -1,4 +1,4 @@
-import { api, downloadFile } from '../../lib/http.js';
+import { api, assertUploadSize, downloadFile, uploadTimeoutMs } from '../../lib/http.js';
 
 /**
  * 对话附件（chat-uploads）接口封装（按 API 契约盘点 §3 /chat-uploads 10 端点新写）。
@@ -18,16 +18,19 @@ export const sourceLabel = source =>
 export const listFiles = query => api.get('/chat-uploads', query);
 
 export function uploadFile(file, relativeDir) {
+  assertUploadSize(file); // BUG-22 100MB 上限
   const form = new FormData();
   form.append('file', file, file.name);
   if (relativeDir) form.append('relativeDir', relativeDir);
-  return api.post('/chat-uploads', form);
+  return api.post('/chat-uploads', form, { timeout: uploadTimeoutMs(file) });
 }
 
 export const makeDirectory = (parent, name) =>
   api.post('/chat-uploads/mkdir', { parent: parent || '', name });
 
-export const deleteFile = path => api.del('/chat-uploads', { body: { path } });
+/** 删除文件或文件夹；非空文件夹须 recursive=true，否则后端 409 明示项数。 */
+export const deleteFile = (path, recursive = false) =>
+  api.del('/chat-uploads', { body: recursive ? { path, recursive: true } : { path } });
 
 export const getContent = path => api.get('/chat-uploads/content', { path });
 

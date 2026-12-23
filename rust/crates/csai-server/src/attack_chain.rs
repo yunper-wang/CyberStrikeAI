@@ -99,7 +99,7 @@ async fn load_cached(state: &AppState, conversation_id: &str) -> Result<Option<V
         .iter()
         .map(|row| {
             let metadata: String = row.get("metadata");
-            let metadata = serde_json::from_str(&metadata).unwrap_or_else(|_| json!({}));
+            let metadata = redact_value(&serde_json::from_str(&metadata).unwrap_or_else(|_| json!({})));
             let tool_execution_id: Option<String> = row.get("tool_execution_id");
             let mut value = json!({
                 "id": row.get::<String, _>("id"),
@@ -131,6 +131,94 @@ async fn load_cached(state: &AppState, conversation_id: &str) -> Result<Option<V
         "edges": edges,
         "context_summaries": [],
     })))
+}
+
+/// BE-030: 工具参数脱敏后入缓存（敏感键名 + Bearer/密码形态）。
+fn redact_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, child)| {
+                    let lower = key.to_ascii_lowercase();
+                    let sensitive = [
+                        "password", "passwd", "secret", "token", "api_key", "apikey",
+                        "authorization", "cookie", "credential", "private_key",
+                    ]
+                    .iter()
+                    .any(|needle| lower.contains(needle));
+                    (
+                        key.clone(),
+                        if sensitive {
+                            json!("[redacted]")
+                        } else {
+                            redact_value(child)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
+        Value::String(text) => json!(redact_text(text)),
+        other => other.clone(),
+    }
+}
+
+fn redact_text(text: &str) -> String {
+    let mut out = text.to_owned();
+    for marker in ["Bearer ", "bearer "] {
+        let mut cursor = 0;
+        while let Some(relative) = out[cursor..].find(marker) {
+            let index = cursor + relative;
+            let start = index + marker.len();
+            let end = out[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
+                .map(|offset| start + offset)
+                .unwrap_or(out.len());
+            out.replace_range(start..end, "[redacted]");
+            cursor = start + "[redacted]".len();
+        }
+    }
+    out
+}
+
+/// BE-030: 源数据指纹（计数 + 最新时间），变化则缓存失效重建。
+async fn source_fingerprint(state: &AppState, conversation_id: &str) -> Result<String, ApiError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+          (SELECT COUNT(*) FROM tool_executions WHERE conversation_id = ?) AS tools,
+          (SELECT COALESCE(MAX(start_time), '') FROM tool_executions WHERE conversation_id = ?) AS tools_max,
+          (SELECT COUNT(*) FROM vulnerabilities WHERE conversation_id = ?) AS vulns,
+          (SELECT COALESCE(MAX(created_at), '') FROM vulnerabilities WHERE conversation_id = ?) AS vulns_max,
+          (SELECT COUNT(*) FROM attack_chain_nodes WHERE conversation_id = ? AND node_type = 'tool') AS cached_tools,
+          (SELECT COUNT(*) FROM attack_chain_nodes WHERE conversation_id = ? AND node_type = 'vulnerability') AS cached_vulns,
+          (SELECT COALESCE(MAX(created_at), '') FROM attack_chain_nodes WHERE conversation_id = ?) AS cached_max
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(conversation_id)
+    .bind(conversation_id)
+    .bind(conversation_id)
+    .bind(conversation_id)
+    .bind(conversation_id)
+    .bind(conversation_id)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(DatabaseError::from)?;
+    let tools: i64 = row.get("tools");
+    let vulns: i64 = row.get("vulns");
+    let cached_tools: i64 = row.get("cached_tools");
+    let cached_vulns: i64 = row.get("cached_vulns");
+    let source_max = std::cmp::max(
+        row.get::<String, _>("tools_max"),
+        row.get::<String, _>("vulns_max"),
+    );
+    let cached_max: String = row.get("cached_max");
+    if tools == cached_tools && vulns == cached_vulns && source_max <= cached_max {
+        Ok("fresh".into())
+    } else {
+        Ok("stale".into())
+    }
 }
 
 fn severity_risk(severity: &str) -> i64 {
@@ -254,9 +342,9 @@ async fn build_chain(state: &AppState, conversation_id: &str) -> Result<Value, A
             metadata: json!({
                 "tool_name": tool_name,
                 "status": status,
-                "arguments": arguments,
-                "result_preview": result.unwrap_or_default().chars().take(500).collect::<String>(),
-                "error": error.unwrap_or_default(),
+                "arguments": redact_value(&arguments),
+                "result_preview": redact_text(&result.unwrap_or_default().chars().take(500).collect::<String>()),
+                "error": redact_text(&error.unwrap_or_default()),
             }),
             risk_score,
             created_at: row.get("start_time"),
@@ -411,7 +499,9 @@ pub async fn get_attack_chain(
         "attackchain:read",
     )
     .await?;
-    if let Some(chain) = load_cached(&state, &conversation_id).await? {
+    if source_fingerprint(&state, &conversation_id).await? == "fresh"
+        && let Some(chain) = load_cached(&state, &conversation_id).await?
+    {
         return Ok(Json(chain));
     }
     Ok(Json(build_chain(&state, &conversation_id).await?))

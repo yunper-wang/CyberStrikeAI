@@ -97,11 +97,10 @@ async fn can_access(
     id: &str,
 ) -> Result<bool, ApiError> {
     let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM webshell_connections w WHERE w.id = ? AND (? = 'all' OR w.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'webshell' AND r.resource_id = w.id) OR (COALESCE(w.project_id, '') <> '' AND (EXISTS (SELECT 1 FROM projects p WHERE p.id = w.project_id AND p.owner_user_id = ?) OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'project' AND r.resource_id = w.project_id))))",
+        "SELECT COUNT(*) FROM webshell_connections w WHERE w.id = ? AND (? = 'all' OR w.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'webshell' AND r.resource_id = w.id) OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'project' AND r.resource_id = w.project_id))",
     )
     .bind(id)
     .bind(&authenticated.0.scope)
-    .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
@@ -136,12 +135,11 @@ async fn list_connections(
 ) -> Result<Json<Value>, ApiError> {
     let project_id = query.get("project_id").map(String::as_str).unwrap_or("");
     let rows = sqlx::query(&format!(
-        "SELECT {CONNECTION_COLUMNS} FROM webshell_connections w WHERE (? = '' OR project_id = ?) AND (? = 'all' OR w.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'webshell' AND r.resource_id = w.id) OR (COALESCE(w.project_id, '') <> '' AND (EXISTS (SELECT 1 FROM projects p WHERE p.id = w.project_id AND p.owner_user_id = ?) OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'project' AND r.resource_id = w.project_id)))) ORDER BY w.created_at DESC",
+        "SELECT {CONNECTION_COLUMNS} FROM webshell_connections w WHERE (? = '' OR project_id = ?) AND (? = 'all' OR w.owner_user_id = ? OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'webshell' AND r.resource_id = w.id) OR EXISTS (SELECT 1 FROM rbac_resource_assignments r WHERE r.user_id = ? AND r.resource_type = 'project' AND r.resource_id = w.project_id)) ORDER BY w.created_at DESC",
     ))
     .bind(project_id)
     .bind(project_id)
     .bind(&authenticated.0.scope)
-    .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
     .bind(&authenticated.0.user.id)
@@ -196,7 +194,7 @@ async fn create_connection(
     .bind(&id)
     .bind(optional(&project_id))
     .bind(url)
-    .bind(field(&payload, "password"))
+    .bind(encrypt_password(&state, &field(&payload, "password"))?)
     .bind(shell_type)
     .bind(method)
     .bind(field(&payload, "cmd_param"))
@@ -210,6 +208,22 @@ async fn create_connection(
     .map_err(DatabaseError::from)?;
     let row = connection_row(&state, &authenticated, &id).await?;
     Ok(Json(connection_json(&row)))
+}
+
+fn encrypt_password(state: &AppState, plain: &str) -> Result<String, ApiError> {
+    if plain.is_empty() || plain.starts_with("v1:") {
+        Ok(plain.to_owned())
+    } else {
+        crate::secrets::encrypt_for_state(state, plain)
+    }
+}
+
+fn decrypt_password(state: &AppState, stored: &str) -> Result<String, ApiError> {
+    if stored.starts_with("v1:") {
+        crate::secrets::decrypt_for_state(state, stored)
+    } else {
+        Ok(stored.to_owned()) // 存量明文兼容，exec 时机会性回写加密
+    }
 }
 
 fn optional(value: &str) -> Option<&str> {
@@ -266,7 +280,7 @@ async fn update_connection(
     validate_url(&url)?;
     let password = match payload.get("password").and_then(Value::as_str) {
         Some("***") | None => current.get::<String, _>("password"),
-        Some(value) => value.to_owned(),
+        Some(value) => encrypt_password(&state, value)?,
     };
     let method = match payload.get("method").and_then(Value::as_str) {
         Some(value) if !value.trim().is_empty() => {
@@ -424,6 +438,7 @@ async fn exec_command(
     let mut cmd_param = field(&payload, "cmd_param");
     let mut encoding = field(&payload, "encoding");
     let connection_id = field(&payload, "connection_id");
+    let mut project_id = field(&payload, "project_id");
     if connection_id.is_empty() {
         if !authenticated.0.has_permission("webshell:write") {
             return Err(ApiError::Forbidden(
@@ -433,7 +448,24 @@ async fn exec_command(
     } else {
         let row = connection_row(&state, &authenticated, &connection_id).await?;
         url = row.get::<String, _>("url");
-        password = row.get::<String, _>("password");
+        project_id = row
+            .try_get::<Option<String>, _>("project_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let stored_password = row.get::<String, _>("password");
+        password = decrypt_password(&state, &stored_password)?;
+        if !stored_password.is_empty()
+            && !stored_password.starts_with("v1:")
+            && let Ok(encrypted) =
+                encrypt_password(&state, &stored_password)
+        {
+            let _ = sqlx::query("UPDATE webshell_connections SET password = ? WHERE id = ?")
+                .bind(encrypted)
+                .bind(&connection_id)
+                .execute(state.db.pool())
+                .await;
+        }
         method = row.get::<String, _>("method");
         cmd_param = row.get::<String, _>("cmd_param");
         encoding = row.get::<String, _>("encoding");
@@ -443,6 +475,38 @@ async fn exec_command(
         return Err(ApiError::BadRequest("url and command are required".into()));
     }
     validate_url(&url)?;
+    // BE-037: 手动 exec 同样走项目范围纪律（连接所属项目 scope_json）
+    if !project_id.is_empty() {
+        ensure_project_access(&state, &authenticated, &project_id).await?;
+        let scope_json = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT scope_json FROM projects WHERE id = ?",
+        )
+        .bind(&project_id)
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(DatabaseError::from)?
+        .flatten()
+        .unwrap_or_default();
+        let guard = crate::project_context::TargetScopeGuard::from_scope_json(&scope_json);
+        if let Ok(parsed) = reqwest::Url::parse(&url)
+            && let Some(host) = parsed.host_str()
+            && let Some(violation) =
+                guard.check_host(host, crate::project_context::ScopeCheckMode::Full)
+        {
+            return Err(ApiError::Forbidden(format!(
+                "目标不在项目授权范围内: {} ({})",
+                violation.matched, violation.kind
+            )));
+        }
+        if let Some(violation) =
+            guard.check_text(&command, crate::project_context::ScopeCheckMode::ExcludeOnly)
+        {
+            return Err(ApiError::Forbidden(format!(
+                "命令涉及项目排除目标: {}",
+                violation.matched
+            )));
+        }
+    }
     let cmd_param = if cmd_param.is_empty() {
         "cmd".into()
     } else {

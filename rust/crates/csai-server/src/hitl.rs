@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::Row;
 
-use crate::db::{Database, DatabaseError};
+use crate::db::{Database, DatabaseError, escape_like};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -47,19 +47,22 @@ const ACCESS_SQL: &str = r#"
     (? = 'all'
      OR EXISTS (
          SELECT 1 FROM conversations c
-         LEFT JOIN projects p ON p.id = c.project_id
-         WHERE c.id = hitl_interrupts.conversation_id
+         WHERE c.id = conversation_id
            AND (COALESCE(c.owner_user_id, '') = ?
                 OR EXISTS (
                     SELECT 1 FROM rbac_resource_assignments ra
                     WHERE ra.user_id = ? AND ra.resource_type = 'conversation'
                       AND ra.resource_id = c.id
                 )
-                OR COALESCE(p.owner_user_id, '') = ?
                 OR EXISTS (
-                    SELECT 1 FROM rbac_resource_assignments pa
-                    WHERE pa.user_id = ? AND pa.resource_type = 'project'
-                      AND pa.resource_id = p.id
+                    SELECT 1 FROM projects p
+                    WHERE p.id = c.project_id
+                      AND (COALESCE(p.owner_user_id, '') = ?
+                           OR EXISTS (
+                               SELECT 1 FROM rbac_resource_assignments pa
+                               WHERE pa.user_id = ? AND pa.resource_type = 'project'
+                                 AND pa.resource_id = p.id
+                           ))
                 ))
      ))
 "#;
@@ -80,7 +83,7 @@ impl Database {
             "status = 'pending' AND COALESCE(reviewer, 'human') = 'human'"
         };
         let access = ACCESS_SQL;
-        let search = format!("%{}%", filter.search);
+        let search = format!("%{}%", escape_like(&filter.search));
         let decide_by = normalize_decider(&filter.decided_by);
         let base = format!(
             r#"
@@ -95,12 +98,14 @@ impl Database {
             WHERE {status_clause}
               AND {access}
               AND (? = '' OR conversation_id = ?)
-              AND (? = '' OR tool_name LIKE ?)
+              AND (? = '' OR tool_name LIKE ? ESCAPE '\')
               AND (? = '' OR ? = 'all' OR decision = ?)
-              AND (? = '' OR ? = 'all' OR COALESCE(decided_by, 'human') = ?)
+              AND (? = '' OR ? = 'all' OR COALESCE(decided_by, 'human') = ? OR (? = 'human' AND COALESCE(decided_by, 'human') LIKE 'human:%'))
               AND (? = '' OR ? = 'all' OR status = ?)
-              AND (? = '' OR id LIKE ? OR conversation_id LIKE ? OR tool_name LIKE ?
-                   OR COALESCE(payload, '') LIKE ? OR COALESCE(decision_comment, '') LIKE ?)
+              AND (? = '' OR id LIKE ? ESCAPE '\' OR conversation_id LIKE ? ESCAPE '\'
+                   OR tool_name LIKE ? ESCAPE '\'
+                   OR COALESCE(payload, '') LIKE ? ESCAPE '\'
+                   OR COALESCE(decision_comment, '') LIKE ? ESCAPE '\')
             "#,
         );
         let query = format!(
@@ -120,12 +125,13 @@ impl Database {
             .bind(&filter.conversation_id)
             .bind(&filter.conversation_id)
             .bind(&filter.tool_name)
-            .bind(format!("%{}%", filter.tool_name))
+            .bind(format!("%{}%", escape_like(&filter.tool_name)))
             .bind(&filter.decision)
             .bind(&filter.decision)
             .bind(&filter.decision)
             .bind(&filter.decided_by)
             .bind(&filter.decided_by)
+            .bind(&decide_by)
             .bind(&decide_by)
             .bind(&filter.status)
             .bind(&filter.status)
@@ -150,12 +156,13 @@ impl Database {
                 .bind(&filter.conversation_id)
                 .bind(&filter.conversation_id)
                 .bind(&filter.tool_name)
-                .bind(format!("%{}%", filter.tool_name))
+                .bind(format!("%{}%", escape_like(&filter.tool_name)))
                 .bind(&filter.decision)
                 .bind(&filter.decision)
                 .bind(&filter.decision)
                 .bind(&filter.decided_by)
                 .bind(&filter.decided_by)
+                .bind(&decide_by)
                 .bind(&decide_by)
                 .bind(&filter.status)
                 .bind(&filter.status)
@@ -200,6 +207,7 @@ impl Database {
         comment: &str,
         edited_arguments: Option<&Value>,
         effective_arguments: Option<&Value>,
+        decided_by: &str,
     ) -> Result<bool, DatabaseError> {
         let decision = normalize_decision(decision);
         if decision.is_empty() {
@@ -211,12 +219,13 @@ impl Database {
             r#"
             UPDATE hitl_interrupts
             SET status = 'decided', decision = ?, decision_comment = ?,
-                decided_at = CURRENT_TIMESTAMP, decided_by = 'human'
+                decided_at = CURRENT_TIMESTAMP, decided_by = ?
             WHERE id = ? AND status = 'pending'
             "#,
         )
         .bind(&decision)
         .bind(comment)
+        .bind(decided_by)
         .bind(id)
         .execute(self.pool())
         .await?
@@ -249,16 +258,17 @@ impl Database {
         Ok(result > 0)
     }
 
-    pub async fn dismiss_hitl_interrupt(&self, id: &str) -> Result<bool, DatabaseError> {
+    pub async fn dismiss_hitl_interrupt(&self, id: &str, decided_by: &str) -> Result<bool, DatabaseError> {
         Ok(sqlx::query(
             r#"
             UPDATE hitl_interrupts
             SET status = 'cancelled', decision = 'reject',
                 decision_comment = 'dismissed by user',
-                decided_at = CURRENT_TIMESTAMP, decided_by = 'human'
+                decided_at = CURRENT_TIMESTAMP, decided_by = ?
             WHERE id = ? AND status = 'pending'
             "#,
         )
+        .bind(decided_by)
         .bind(id)
         .execute(self.pool())
         .await?
@@ -294,6 +304,16 @@ impl Database {
         }
         transaction.commit().await?;
         Ok(deleted)
+    }
+
+    pub async fn conversation_owner(&self, conversation_id: &str) -> Result<String, DatabaseError> {
+        let owner = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT owner_user_id FROM conversations WHERE id = ?",
+        )
+        .bind(conversation_id)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(owner.flatten().unwrap_or_default())
     }
 
     pub async fn get_hitl_conversation_config(

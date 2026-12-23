@@ -44,106 +44,18 @@ pub(crate) fn spawn_worker(state: AppState, task_id: String) {
     });
 }
 
-pub(crate) async fn resume_running_tasks(state: &AppState) {
-    if let Err(error) = recover_interrupted_tasks(state).await {
-        eprintln!("csai-server: deep assessment recovery failed: {error}");
-    }
-}
-
-const RESTART_INTERRUPTION: &str =
-    "server restarted before this execution completed; review the receipt before retrying";
-
-async fn recover_interrupted_tasks(state: &AppState) -> Result<(), ApiError> {
-    let rows = sqlx::query(
-        "SELECT id FROM deep_assessments WHERE status IN ('running', 'pausing', 'cancelling', 'recovering')",
-    )
-    .fetch_all(state.db.pool())
-    .await?;
-    let mut first_error = None;
-    for row in rows {
-        let task_id: String = row.get("id");
-        if let Err(error) = recover_interrupted_task(state, &task_id).await {
-            eprintln!(
-                "csai-server: deep assessment recovery failed for {task_id}: {error}"
-            );
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
-async fn recover_interrupted_task(state: &AppState, task_id: &str) -> Result<(), ApiError> {
-    loop {
-        let Some((_, status, mut task)) = load_task(state, task_id).await? else {
-            return Ok(());
+pub(crate) fn resume_running_tasks(state: AppState) {
+    tokio::spawn(async move {
+        let Ok(rows) = sqlx::query("SELECT id FROM deep_assessments WHERE status = 'running'")
+            .fetch_all(state.db.pool())
+            .await
+        else {
+            return;
         };
-        if !matches!(
-            status.as_str(),
-            "running" | "pausing" | "cancelling" | "recovering"
-        ) {
-            return Ok(());
+        for row in rows {
+            spawn_worker(state.clone(), row.get::<String, _>("id"));
         }
-        let expected = task["revision"].as_i64().unwrap_or_default();
-        let mut interrupted_steps = 0_i64;
-        if let Some(steps) = task["steps"].as_array_mut() {
-            for step in steps.iter_mut() {
-                if step["status"].as_str() != Some("running") {
-                    continue;
-                }
-                step["status"] = json!("interrupted");
-                step["run_token"] = Value::Null;
-                step["summary"] = json!(RESTART_INTERRUPTION);
-                let attempts = step["attempts"].as_i64().unwrap_or_default();
-                step["attempts"] = json!(attempts + 1);
-                interrupted_steps += 1;
-            }
-        }
-        let next_status = if status == "cancelling" {
-            "cancelled"
-        } else {
-            "paused"
-        };
-        task["status"] = json!(next_status);
-        task["restart_pending"] = json!(false);
-        task["next_wake"] = Value::Null;
-        task["run_started_at"] = Value::Null;
-        task["summary"] = json!(if next_status == "cancelled" {
-            "服务重启期间取消请求已生效。"
-        } else if interrupted_steps > 0 {
-            "服务重启导致执行中的步骤中断，请核对回执后重试或解除阻塞；未自动重试以避免重复副作用。"
-        } else {
-            "服务重启导致运行中的测评中断，请核对状态后继续。"
-        });
-        task["revision"] = json!(expected + 1);
-        task["updated_at"] = json!(crate::db::sqlite_time_now());
-        sqlx::query(
-            "UPDATE deep_assessment_calls SET status = 'interrupted', result = ?, updated_at = ? WHERE task_id = ? AND status = 'running'",
-        )
-        .bind(RESTART_INTERRUPTION)
-        .bind(crate::db::sqlite_time_now())
-        .bind(task_id)
-        .execute(state.db.pool())
-        .await
-        .map_err(DatabaseError::from)?;
-        if !persist_task_cas(state, task_id, expected, &task).await? {
-            continue;
-        }
-        add_event(
-            state,
-            task_id,
-            "",
-            if next_status == "cancelled" {
-                "cancelled"
-            } else {
-                "interrupted"
-            },
-            RESTART_INTERRUPTION,
-        )
-        .await?;
-        return Ok(());
-    }
+    });
 }
 
 async fn mark_runtime_error(
@@ -486,7 +398,24 @@ async fn execute_step(
             };
         }
     };
+    let budget_remaining =
+        crate::deep_assessment::assessment_budget_remaining_seconds(task);
     let signal = tokio::select! {
+        _ = async {
+            match budget_remaining {
+                Some(seconds) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        seconds.max(0) as u64,
+                    ))
+                    .await
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            // BE-031: 单步不超剩余时间预算
+            started.entry.cancel();
+            "budget_exceeded"
+        }
         completion = started.entry.wait_completion() => {
             match completion {
                 RunCompletion::Completed(response) => {
@@ -615,7 +544,7 @@ fn apply_step_outcome(task: &mut Value, outcome: &StepOutcome) -> bool {
     true
 }
 
-async fn acceptance_blocking_reason(
+pub(crate) async fn acceptance_blocking_reason(
     state: &AppState,
     task_id: &str,
     task: &Value,
@@ -628,7 +557,8 @@ async fn acceptance_blocking_reason(
             missing.join("；")
         )));
     }
-    if task["acceptance_mode"].as_str() == Some("per_item") {
+    // BE-043: 单条验收同样要求证据映射，不再仅 per_item
+    if !criteria_lines(task).is_empty() {
         let criteria = criteria_lines(task);
         for (index, criterion) in criteria.iter().enumerate() {
             let row = sqlx::query(
@@ -654,7 +584,13 @@ async fn acceptance_blocking_reason(
             let has_receipts = mapping["receipt_ids"]
                 .as_array()
                 .is_some_and(|items| !items.is_empty());
-            if mapping["needs_review"].as_bool().unwrap_or(false) || (!has_facts && !has_receipts) {
+            let text_mismatch = mapping["criterion_text"]
+                .as_str()
+                .is_some_and(|saved| !saved.is_empty() && saved != criterion.as_str());
+            if text_mismatch
+                || mapping["needs_review"].as_bool().unwrap_or(false)
+                || (!has_facts && !has_receipts)
+            {
                 return Ok(Some(format!(
                     "acceptance criterion {} still lacks verified evidence",
                     index + 1
@@ -1097,108 +1033,5 @@ mod tests {
         assert!(!apply_step_outcome(&mut replaced, &outcome));
         assert_eq!(replaced["steps"][0]["status"], "running");
         assert_eq!(replaced["steps"][0]["attempts"], 0);
-    }
-
-    #[tokio::test]
-    async fn restart_recovery_interrupts_running_steps_and_finalizes_pending_stops() {
-        let (_temp, state) = test_state().await;
-        let now = crate::db::sqlite_time_now();
-        let running = json!({
-            "id": "assessment-running",
-            "status": "running",
-            "revision": 0,
-            "steps": [
-                {
-                    "id": "step-1",
-                    "status": "running",
-                    "run_token": "old-run-token",
-                    "attempts": 0
-                },
-                {
-                    "id": "step-2",
-                    "status": "pending",
-                    "depends_on": ["step-1"],
-                    "attempts": 0
-                }
-            ]
-        });
-        let cancelling = json!({
-            "id": "assessment-cancelling",
-            "status": "cancelling",
-            "revision": 0,
-            "steps": [{
-                "id": "step-1",
-                "status": "running",
-                "run_token": "old-run-token",
-                "attempts": 0
-            }]
-        });
-        for (id, status, payload) in [
-            ("assessment-running", "running", running),
-            ("assessment-cancelling", "cancelling", cancelling),
-        ] {
-            sqlx::query(
-                "INSERT INTO deep_assessments (id, owner_user_id, project_id, name, status, payload, updated_at) VALUES (?, 'owner', '', ?, ?, ?, ?)",
-            )
-            .bind(id)
-            .bind(id)
-            .bind(status)
-            .bind(payload.to_string())
-            .bind(&now)
-            .execute(state.db.pool())
-            .await
-            .expect("insert assessment");
-            sqlx::query(
-                "INSERT INTO deep_assessment_calls (id, task_id, step_id, tool, arguments, status, updated_at) VALUES (?, ?, 'step-1', 'agent_step', '{}', 'running', ?)",
-            )
-            .bind(format!("call-{id}"))
-            .bind(id)
-            .bind(&now)
-            .execute(state.db.pool())
-            .await
-            .expect("insert call");
-        }
-
-        recover_interrupted_tasks(&state)
-            .await
-            .expect("recover assessments");
-
-        let (status, payload): (String, String) =
-            sqlx::query_as("SELECT status, payload FROM deep_assessments WHERE id = 'assessment-running'")
-                .fetch_one(state.db.pool())
-                .await
-                .expect("load running assessment");
-        assert_eq!(status, "paused");
-        let payload: Value = serde_json::from_str(&payload).expect("payload");
-        assert_eq!(payload["steps"][0]["status"], "interrupted");
-        assert!(payload["steps"][0]["run_token"].is_null());
-        assert_eq!(payload["steps"][0]["attempts"], 1);
-        assert_eq!(payload["steps"][1]["status"], "pending");
-        assert_eq!(payload["revision"], 1);
-        let call_status: String = sqlx::query_scalar(
-            "SELECT status FROM deep_assessment_calls WHERE task_id = 'assessment-running'",
-        )
-        .fetch_one(state.db.pool())
-        .await
-        .expect("call status");
-        assert_eq!(call_status, "interrupted");
-
-        let status: String =
-            sqlx::query_scalar("SELECT status FROM deep_assessments WHERE id = 'assessment-cancelling'")
-                .fetch_one(state.db.pool())
-                .await
-                .expect("load cancelling assessment");
-        assert_eq!(status, "cancelled");
-
-        recover_interrupted_tasks(&state)
-            .await
-            .expect("idempotent recovery");
-        let revision: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(json_extract(payload, '$.revision'), 0) FROM deep_assessments WHERE id = 'assessment-running'",
-        )
-        .fetch_one(state.db.pool())
-        .await
-        .expect("revision");
-        assert_eq!(revision, 1);
     }
 }

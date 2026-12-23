@@ -31,6 +31,8 @@ export default function PluginWorkspace({ install, onBack, onOpenDetail }) {
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState(false);
   const wrapRef = useRef(null);
+  const submittedRef = useRef(false);
+  const loadTimerRef = useRef(null);
 
   const connect = useCallback(async () => {
     if (!install?.id) return;
@@ -41,7 +43,19 @@ export default function PluginWorkspace({ install, onBack, onOpenDetail }) {
       if (!embed?.action || !embed?.ticket) {
         throw new Error('嵌入会话响应缺少 action/ticket，代理契约未确认');
       }
-      requestAnimationFrame(() => submitTicketForm(embed.action, embed.ticket, frameName));
+      submittedRef.current = false;
+      requestAnimationFrame(() => {
+        submittedRef.current = true;
+        submitTicketForm(embed.action, embed.ticket, frameName);
+        // BUG-15: 提交后超时未完成加载则报错重试，不把空白/错误页当成功。
+        clearTimeout(loadTimerRef.current);
+        loadTimerRef.current = setTimeout(() => {
+          setLoading(prev => {
+            if (prev) setError('插件页面加载超时，请重试连接');
+            return false;
+          });
+        }, 30000);
+      });
     } catch (err) {
       setError(pluginErrorText(err, '无法建立插件工作区会话'));
       setLoading(false);
@@ -53,6 +67,11 @@ export default function PluginWorkspace({ install, onBack, onOpenDetail }) {
   const openStandalone = async () => {
     const winName = `${frameName}-window`;
     const win = window.open('', winName);
+    // BUG-42: 弹窗被拦截时明示，不再向不存在的命名窗口 submit 静默失败。
+    if (!win) {
+      setError('独立窗口被浏览器拦截，请允许本站弹窗后重试，或在当前页使用插件工作区。');
+      return;
+    }
     try {
       const embed = await pluginApi.issueEmbedSession(install.id);
       if (!embed?.action || !embed?.ticket) {
@@ -65,12 +84,22 @@ export default function PluginWorkspace({ install, onBack, onOpenDetail }) {
     }
   };
 
+  // BUG-42: Esc/系统手势退出全屏也要同步按钮文案。
+  useEffect(() => {
+    const onChange = () => setExpanded(document.fullscreenElement === wrapRef.current);
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
   const toggleFullscreen = async () => {
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
-      else await wrapRef.current?.requestFullscreen();
-      setExpanded(Boolean(document.fullscreenElement));
-    } catch { /* 全屏不可用时静默 */ }
+      else if (wrapRef.current?.requestFullscreen) await wrapRef.current.requestFullscreen();
+      else throw new Error('当前浏览器不支持全屏');
+      setExpanded(document.fullscreenElement === wrapRef.current);
+    } catch (err) {
+      setError(`全屏切换失败：${err?.message || '浏览器拒绝了全屏请求'}`);
+    }
   };
 
   const meta = pluginStateMeta(install.observed_state);
@@ -100,9 +129,14 @@ export default function PluginWorkspace({ install, onBack, onOpenDetail }) {
         overflow: 'hidden', background: 'var(--surface)'
       }}>
         <iframe name={frameName} title={install.title || install.plugin_id}
-          sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-modals allow-popups"
+          sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups"
           allow="clipboard-read; clipboard-write"
-          onLoad={() => setLoading(false)}
+          onLoad={() => {
+            // BUG-15: 初始 about:blank 的 load 不算插件已打开。
+            if (!submittedRef.current) return;
+            clearTimeout(loadTimerRef.current);
+            setLoading(false);
+          }}
           style={{ width: '100%', height: '100%', minHeight: 480, border: 0, display: 'block' }} />
         {loading && !error ? (
           <div style={{

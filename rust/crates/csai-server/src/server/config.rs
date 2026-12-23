@@ -9,6 +9,15 @@ pub(super) const SENSITIVE_CONFIG_KEYS: &[&str] = &[
     "refresh_token",
     "service_token",
     "webhook_secret",
+    "authorization",
+    "cookie",
+    "credential",
+    "credentials",
+    "private_key",
+    "client_secret",
+    "encryption_key",
+    "apikey",
+    "passwd",
 ];
 
 pub(super) const CONFIG_UPDATE_ALLOWLIST: &[&str] = &[
@@ -32,12 +41,31 @@ pub(super) const CONFIG_UPDATE_ALLOWLIST: &[&str] = &[
 ];
 
 pub(super) fn load_config_document(config: &AppConfig, path: Option<&std::path::Path>) -> serde_yaml::Value {
-    if let Some(path) = path
-        && let Ok(content) = std::fs::read_to_string(path)
-        && !content.trim().is_empty()
-        && let Ok(document) = serde_yaml::from_str::<serde_yaml::Value>(&content)
-    {
-        return document;
+    if let Some(path) = path {
+        match std::fs::read_to_string(path) {
+            Ok(content) if !content.trim().is_empty() => {
+                match serde_yaml::from_str::<serde_yaml::Value>(&content) {
+                    Ok(document) => return document,
+                    Err(error) => {
+                        // BE-039: 损坏配置不静默兜底覆盖，先备份原文件再告警
+                        let backup = format!("{}.invalid-backup", path.display());
+                        let _ = std::fs::copy(path, &backup);
+                        eprintln!(
+                            "WARNING: config file {} failed to parse ({error}); original backed up to {backup}, falling back to defaults",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) if path.exists() => {
+                eprintln!(
+                    "WARNING: config file {} unreadable ({error}); falling back to defaults",
+                    path.display()
+                );
+            }
+            Err(_) => {}
+        }
     }
     serde_yaml::to_value(config).unwrap_or_else(|_| serde_yaml::Value::Mapping(Default::default()))
 }
@@ -567,16 +595,12 @@ pub(crate) fn persist_config_document(
         })?;
     }
     if path.exists() {
-        let backup_path = PathBuf::from(format!("{}.backup", path.display()));
-        let previous = std::fs::read(path).map_err(|error| {
-            ApiError::Internal(format!("failed to read configuration: {error}"))
-        })?;
-        crate::atomic_fs::write_atomic(&backup_path, &previous, true).map_err(|error| {
+        std::fs::copy(path, format!("{}.backup", path.display())).map_err(|error| {
             ApiError::Internal(format!("failed to back up configuration: {error}"))
         })?;
     }
     crate::atomic_fs::write_atomic(path, serialized.as_bytes(), true)
-        .map_err(|error| ApiError::Internal(format!("failed to replace configuration: {error}")))
+        .map_err(|error| ApiError::Internal(format!("failed to write configuration: {error}")))
 }
 
 pub(super) async fn get_config(
@@ -799,6 +823,21 @@ pub(super) async fn update_config(
             "hitl_audit_model cannot be updated together with hitl".into(),
         ));
     }
+    // BE-039: 非白名单段显式报错，不静默忽略假成功
+    let unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|name| {
+            !matches!(*name, "ai_channel" | "hitl_audit_model" | "tools")
+                && !CONFIG_UPDATE_ALLOWLIST.contains(name)
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "不支持通过此接口更新的配置段: {}",
+            unknown.join(", ")
+        )));
+    }
     let mut document = state
         .config_document
         .write()
@@ -865,12 +904,31 @@ pub(super) async fn apply_config(
     authenticated: Authenticated,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "config:write")?;
-    let document = state
+    // BE-039: 真正从磁盘重读并校验后替换内存文档，不再无操作报成功
+    let Some(path) = state.config_path.as_deref() else {
+        return Err(ApiError::Conflict(
+            "未配置配置文件路径，无法应用（仅内存配置）".into(),
+        ));
+    };
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        ApiError::Internal(format!("failed to read configuration: {error}"))
+    })?;
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|error| {
+        ApiError::BadRequest(format!("配置文件解析失败，未应用: {error}"))
+    })?;
+    if !parsed.is_mapping() {
+        return Err(ApiError::BadRequest(
+            "配置文件根节点不是映射，未应用".into(),
+        ));
+    }
+    let mut document = state
         .config_document
-        .read()
+        .write()
         .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
+    *document = parsed;
     Ok(Json(json!({
         "success": true,
+        "applied": true,
         "restart_required": true,
         "config": yaml_to_masked_json(&document),
     })))
@@ -1098,3 +1156,26 @@ pub(super) async fn config_tool_schema(
     })))
 }
 
+
+#[cfg(test)]
+mod be039_tests {
+    use super::*;
+
+    #[test]
+    fn masks_authorization_cookie_and_private_keys() {
+        let mut value = json!({
+            "headers": {"Authorization": "Bearer x", "Cookie": "a=b"},
+            "client_secret": "s",
+            "private_key": "k",
+            "model": "m",
+            "token_limit": 100
+        });
+        mask_config_value(&mut value);
+        assert_eq!(value["headers"]["Authorization"], "***");
+        assert_eq!(value["headers"]["Cookie"], "***");
+        assert_eq!(value["client_secret"], "***");
+        assert_eq!(value["private_key"], "***");
+        assert_eq!(value["model"], "m");
+        assert_eq!(value["token_limit"], 100);
+    }
+}

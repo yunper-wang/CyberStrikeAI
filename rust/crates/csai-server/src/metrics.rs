@@ -9,6 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::AppState;
+use subtle::ConstantTimeEq;
 
 #[derive(Clone)]
 pub struct RuntimeMetrics {
@@ -71,18 +72,35 @@ pub async fn record_request(
 }
 
 pub async fn prometheus(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Ok(expected) = std::env::var("CSAI_METRICS_TOKEN") {
-        let expected = expected.trim();
-        if !expected.is_empty() {
-            let supplied = headers
-                .get(AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .unwrap_or_default();
-            if supplied != expected {
-                return (StatusCode::UNAUTHORIZED, "metrics bearer token required\n")
-                    .into_response();
-            }
+    // BE-023: 默认鉴权——CSAI_METRICS_TOKEN（恒定时间比较）或
+    // 带 monitor:read 的登录会话二选一，未设 token 不再裸奔。
+    let supplied = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned();
+    let expected = std::env::var("CSAI_METRICS_TOKEN").unwrap_or_default();
+    let expected = expected.trim();
+    let token_ok = !expected.is_empty()
+        && supplied.len() == expected.len()
+        && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()));
+    if !token_ok {
+        let session_ok = if supplied.is_empty() {
+            false
+        } else {
+            state
+                .auth
+                .validate(&supplied)
+                .await
+                .is_some_and(|session| session.has_permission("monitor:read"))
+        };
+        if !session_ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "metrics requires CSAI_METRICS_TOKEN or a monitor:read session\n",
+            )
+                .into_response();
         }
     }
 

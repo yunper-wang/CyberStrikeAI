@@ -44,7 +44,6 @@ impl Default for ExternalMcpResilienceConfig {
         }
     }
 }
-
 impl ExternalMcpResilienceConfig {
     fn normalized(mut self) -> Self {
         let defaults = Self::default();
@@ -231,7 +230,8 @@ impl ExternalMcpManager {
             .find(|(server, tool)| exposed_tool_name(server, &tool.name) == exposed_name)
     }
 
-    pub(crate) async fn start(&self, name: &str, config: ExternalMcpServerConfig) {
+    pub(crate) async fn start(&self, name: &str, mut config: ExternalMcpServerConfig) {
+        config.expand_environment(); // BE-036 启动时展开，落盘保持占位符
         if !config.enabled() {
             return;
         }
@@ -688,6 +688,7 @@ struct StdioClient {
 impl StdioClient {
     async fn connect(config: &ExternalMcpServerConfig) -> Result<Self, String> {
         let mut command = Command::new(config.command.trim());
+        apply_child_env(&mut command);
         command
             .args(&config.args)
             .envs(&config.env)
@@ -1341,6 +1342,29 @@ pub fn start_background_tasks(state: &AppState) {
     tokio::spawn(async move {
         manager.run_background(document).await;
     });
+}
+
+/// BE-045: 子进程只继承白名单环境，服务端密钥类变量不下传；
+/// 运营可通过 CSAI_CHILD_ENV_PASSTHROUGH=NAME1,NAME2 显式放行。
+fn apply_child_env(command: &mut tokio::process::Command) {
+    const ALLOW: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "TMPDIR", "TEMP", "TMP", "TERM", "SHELL", "SystemRoot", "WINDIR",
+        "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    ];
+    command.env_clear();
+    for name in ALLOW {
+        if let Ok(value) = std::env::var(name) {
+            command.env(name, value);
+        }
+    }
+    if let Ok(extra) = std::env::var("CSAI_CHILD_ENV_PASSTHROUGH") {
+        for name in extra.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if let Ok(value) = std::env::var(name) {
+                command.env(name, value);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

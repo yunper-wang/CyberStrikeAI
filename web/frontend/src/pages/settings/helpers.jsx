@@ -8,7 +8,7 @@ export function useLoader(loader, deps = [], { skip = false } = {}) {
   const [state, setState] = useState({ data: null, loading: !skip, error: null });
   const seq = useRef(0);
   const load = useCallback(async () => {
-    if (skip) { setState({ data: null, loading: false, error: null }); return null; }
+    if (skip) { seq.current += 1; setState({ data: null, loading: false, error: null }); return null; } // BUG-24
     const id = ++seq.current;
     setState(s => ({ ...s, loading: true }));
     try {
@@ -20,7 +20,7 @@ export function useLoader(loader, deps = [], { skip = false } = {}) {
       return null;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  }, [...deps, skip]);
   useEffect(() => { load(); }, [load]);
   const setData = useCallback(data => {
     setState(s => ({ ...s, data: typeof data === 'function' ? data(s.data) : data, error: null }));
@@ -36,6 +36,7 @@ export function useDirtyGuard(dirty, label) {
   const idRef = useRef(null);
   if (idRef.current === null) { dirtySeq += 1; idRef.current = dirtySeq; }
   useEffect(() => {
+    installSettingsBeforeUnload();
     if (dirty) dirtyRegistry.set(idRef.current, label || '当前分区');
     else dirtyRegistry.delete(idRef.current);
   }, [dirty, label]);
@@ -43,6 +44,15 @@ export function useDirtyGuard(dirty, label) {
 }
 export function settingsDirtyLabels() {
   return [...new Set(dirtyRegistry.values())];
+}
+// BUG-27 刷新/关闭标签页时拦截未保存修改（只注册一次）
+let beforeUnloadInstalled = false;
+export function installSettingsBeforeUnload() {
+  if (beforeUnloadInstalled || typeof window === 'undefined') return;
+  beforeUnloadInstalled = true;
+  window.addEventListener('beforeunload', e => {
+    if (dirtyRegistry.size) { e.preventDefault(); e.returnValue = ''; }
+  });
 }
 
 /** 校验失败后聚焦第一个 aria-invalid 控件（Field error 已标红时）。 */

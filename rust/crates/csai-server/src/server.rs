@@ -115,11 +115,19 @@ impl AppState {
         let config_path = config.source_path.clone();
         let mut config_document = load_config_document(&config, config_path.as_deref());
         migrate_legacy_runtime_paths(&mut config, &mut config_document);
-        let tool_guard_config = config_document
-            .get("tool_guard")
-            .cloned()
-            .and_then(|value| serde_yaml::from_value(value).ok())
-            .unwrap_or_else(crate::tool_guard::ToolGuardConfig::default_policy);
+        let tool_guard_config = match config_document.get("tool_guard").cloned() {
+            None => crate::tool_guard::ToolGuardConfig::default_policy(),
+            Some(value) => match serde_yaml::from_value(value) {
+                Ok(config) => config,
+                Err(error) => {
+                    // BE-026: 配置解析失败显式告警并回落保护性默认策略，不静默
+                    eprintln!(
+                        "WARNING: tool_guard config parse failed ({error}); using default protective policy"
+                    );
+                    crate::tool_guard::ToolGuardConfig::default_policy()
+                }
+            },
+        };
         let web_search_config = config_document
             .get("web_search")
             .cloned()
@@ -173,7 +181,7 @@ impl AppState {
         .await?;
         let _ = shared.runtime.set(runtime.clone());
         let state = Self { shared, runtime };
-        crate::deep_assessment_runtime::resume_running_tasks(&state).await;
+        crate::deep_assessment_runtime::resume_running_tasks(state.clone());
         Ok(state)
     }
 }
@@ -1031,6 +1039,237 @@ pub fn router(state: AppState) -> Router {
             "/api/projects/{id}/fact-edges/{edge_id}",
             axum::routing::delete(delete_project_fact_edge),
         )
+        .route(
+            "/api/projects/{id}/business-logic",
+            get(crate::business_logic::get_overview),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/flows",
+            post(crate::business_logic::create_flow),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/flows/{flow_id}",
+            axum::routing::put(crate::business_logic::update_flow)
+                .delete(crate::business_logic::delete_flow),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/flows/{flow_id}/nodes",
+            post(crate::business_logic::create_node),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/flows/{flow_id}/edges",
+            post(crate::business_logic::create_edge),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/nodes/{node_id}",
+            axum::routing::put(crate::business_logic::update_node)
+                .delete(crate::business_logic::delete_node),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/edges/{edge_id}",
+            axum::routing::delete(crate::business_logic::delete_edge),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/cases",
+            post(crate::business_logic::create_case),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/cases/generate",
+            post(crate::business_logic::generate_cases),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/cases/{case_id}",
+            axum::routing::put(crate::business_logic::update_case)
+                .delete(crate::business_logic::delete_case),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/cases/{case_id}/convert-task",
+            post(crate::business_logic::convert_case_to_task),
+        )
+        .route(
+            "/api/projects/{id}/business-logic/checklist",
+            axum::routing::put(crate::business_logic::put_checklist_mark),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph",
+            get(crate::evidence_graph::get_overview),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/facts/{fact_id}/versions",
+            get(crate::evidence_graph::list_fact_versions),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/facts/{fact_id}/revise",
+            post(crate::evidence_graph::revise_fact),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/capabilities",
+            post(crate::evidence_graph::create_capability),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/capabilities/{capability_id}",
+            axum::routing::put(crate::evidence_graph::update_capability),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/capabilities/{capability_id}/references",
+            post(crate::evidence_graph::create_capability_reference),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/capability-references/{reference_id}",
+            axum::routing::delete(crate::evidence_graph::delete_capability_reference),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/calibrations/scan",
+            post(crate::evidence_graph::scan_calibrations),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/calibrations",
+            post(crate::evidence_graph::create_calibration),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/calibrations/{calibration_id}",
+            axum::routing::put(crate::evidence_graph::update_calibration),
+        )
+        .route(
+            "/api/projects/{id}/evidence-graph/reviews",
+            post(crate::evidence_graph::create_review),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab",
+            get(crate::engagement_lab::get_overview),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/candidates",
+            post(crate::engagement_lab::create_candidate),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/candidates/{candidate_id}",
+            axum::routing::put(crate::engagement_lab::update_candidate)
+                .delete(crate::engagement_lab::delete_candidate),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/candidates/{candidate_id}/reviews",
+            post(crate::engagement_lab::create_review),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/candidates/{candidate_id}/verdict",
+            post(crate::engagement_lab::create_verdict),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/poc-comparisons",
+            post(crate::engagement_lab::create_poc),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/poc-comparisons/{poc_id}",
+            axum::routing::put(crate::engagement_lab::update_poc)
+                .delete(crate::engagement_lab::delete_poc),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/routes",
+            post(crate::engagement_lab::create_route),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/routes/import",
+            post(crate::engagement_lab::import_routes),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/routes/{route_id}",
+            axum::routing::put(crate::engagement_lab::update_route)
+                .delete(crate::engagement_lab::delete_route),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/routes/{route_id}/findings",
+            post(crate::engagement_lab::create_route_finding),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/route-findings/{finding_id}",
+            axum::routing::delete(crate::engagement_lab::delete_route_finding),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/marker",
+            axum::routing::put(crate::engagement_lab::put_marker),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/budget",
+            axum::routing::put(crate::engagement_lab::put_budget),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/model-prices",
+            axum::routing::put(crate::engagement_lab::put_model_price),
+        )
+        .route(
+            "/api/projects/{id}/engagement-lab/model-prices/delete",
+            post(crate::engagement_lab::delete_model_price),
+        )
+        .route(
+            "/api/projects/{id}/work-orders",
+            get(crate::work_orders::get_overview).post(crate::work_orders::create_order),
+        )
+        .route(
+            "/api/projects/{id}/work-orders/policy",
+            axum::routing::put(crate::work_orders::put_policy),
+        )
+        .route(
+            "/api/projects/{id}/work-orders/suggestions",
+            post(crate::work_orders::generate_suggestions),
+        )
+        .route(
+            "/api/projects/{id}/work-orders/bulk",
+            post(crate::work_orders::bulk_transition),
+        )
+        .route(
+            "/api/projects/{id}/work-orders/{order_id}/route",
+            post(crate::work_orders::route_order),
+        )
+        .route(
+            "/api/projects/{id}/work-orders/{order_id}/transition",
+            post(crate::work_orders::transition_order),
+        )
+        .route(
+            "/api/projects/{id}/work-orders/{order_id}/usage",
+            post(crate::work_orders::record_usage),
+        )
+        .route(
+            "/api/projects/{id}/work-orders/{order_id}/resume-budget",
+            post(crate::work_orders::resume_budget),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops",
+            get(crate::pentest_ops::get_overview),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops/attack-tree/nodes",
+            post(crate::pentest_ops::create_node),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops/attack-tree/nodes/{node_id}",
+            axum::routing::put(crate::pentest_ops::update_node)
+                .delete(crate::pentest_ops::delete_node),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops/attack-tree/nodes/{node_id}/transition",
+            post(crate::pentest_ops::transition_node),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops/verification-checks",
+            post(crate::pentest_ops::put_check),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops/sarif",
+            get(crate::pentest_ops::get_sarif),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops/gate-summary",
+            get(crate::pentest_ops::get_gate_summary),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops/receipts",
+            post(crate::pentest_ops::create_receipt),
+        )
+        .route(
+            "/api/projects/{id}/pentest-ops/stuck-scan",
+            post(crate::pentest_ops::scan_stuck),
+        )
         .route("/api/assets", get(list_assets))
         .route("/api/assets/selection", get(asset_selection))
         .route("/api/assets/stats", get(asset_stats))
@@ -1331,6 +1570,9 @@ fn login_error(error: AuthError) -> ApiError {
     match error {
         AuthError::InvalidCredentials | AuthError::Disabled => {
             ApiError::Unauthorized("invalid username or password".into())
+        }
+        AuthError::RateLimited => {
+            ApiError::TooManyRequests("登录失败次数过多，请稍后再试".into())
         }
         _ => ApiError::Internal("login failed".into()),
     }

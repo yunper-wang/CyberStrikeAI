@@ -62,21 +62,31 @@ export function UpdateSection() {
   const pollJob = (bootID, targetCommit) => {
     if (pollRef.current) clearInterval(pollRef.current);
     let misses = 0;
+    let polling = false; // BUG-30 防重叠
     pollRef.current = setInterval(async () => {
+      if (document.hidden) return; // BUG-44 后台不轮询，回前台继续
+      if (polling) return;
+      polling = true;
       try {
         const current = await api.get('/system/update/job', {}, { timeout: 5000 });
         misses = 0;
-        if (current && current.state === 'running') {
+        if (current && (current.state === 'running' || current.state === 'pending')) {
           resource.setData({ ...resource.data, job: current });
           return;
         }
-        if (current && current.state) {
+        if (current && current.state && current.state !== 'pending') {
           clearInterval(pollRef.current);
           setRestarting(false);
-          await resource.reload();
-          if (current.state === 'succeeded') toast.success('更新任务已完成');
-          if (current.state === 'failed') {
+          const fresh = await resource.reload(); // BUG-30 先确认刷新再报成功
+          if (current.state === 'succeeded') {
+            if (fresh) toast.success('更新任务已完成');
+            else toast.warning('更新任务已完成，但状态刷新失败，请手动刷新确认');
+          } else if (current.state === 'failed') {
             setError(new Error(current.error || '更新任务失败，请查看任务详情。'));
+          } else {
+            // BUG-30 未知终态显式提示，不静默停轮询
+            toast.warning(`更新任务已结束（状态：${current.state}），请刷新查看详情`);
+            setNotice(`更新任务状态：${current.state}`);
           }
           return;
         }
@@ -102,6 +112,8 @@ export function UpdateSection() {
           setRestarting(false);
           setError(new Error('等待更新任务超时，请稍后刷新查看状态。'));
         }
+      } finally {
+        polling = false;
       }
     }, 2000);
   };

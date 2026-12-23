@@ -86,7 +86,7 @@ impl ExternalMcpServerConfig {
         }
     }
 
-    fn expand_environment(&mut self) {
+    pub(crate) fn expand_environment(&mut self) {
         self.r#type = expand_env(&self.r#type);
         self.command = expand_env(&self.command);
         self.args = self.args.iter().map(|value| expand_env(value)).collect();
@@ -512,6 +512,8 @@ pub async fn get_external_mcp(
     Ok(Json(response))
 }
 
+static MCP_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn upsert_external_mcp(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -521,6 +523,7 @@ pub async fn upsert_external_mcp(
     if !authenticated.0.has_permission("mcp:write") {
         return Err(ApiError::Forbidden("missing permission: mcp:write".into()));
     }
+    let _write_guard = MCP_WRITE_LOCK.lock().await;
     let name = name.trim();
     if name.is_empty() {
         return Err(ApiError::BadRequest("name must not be empty".into()));
@@ -535,8 +538,10 @@ pub async fn upsert_external_mcp(
     let disabled_present = raw_config.get("disabled").and_then(Value::as_bool);
     let mut cfg: ExternalMcpServerConfig = serde_json::from_value(raw_config)
         .map_err(|error| ApiError::BadRequest(format!("invalid external MCP config: {error}")))?;
-    cfg.expand_environment();
-    cfg.validate().map_err(ApiError::BadRequest)?;
+    // BE-036: 落盘保留 ${VAR} 占位符，展开只用于校验与启动，避免密钥明文落盘
+    let mut expanded = cfg.clone();
+    expanded.expand_environment();
+    expanded.validate().map_err(ApiError::BadRequest)?;
     let mut config = configured_servers(&state)?;
     let previous = config.servers.get(name);
     cfg.external_mcp_enable = if disabled_present == Some(true) {
@@ -567,6 +572,7 @@ pub async fn delete_external_mcp(
     if !authenticated.0.has_permission("mcp:write") {
         return Err(ApiError::Forbidden("missing permission: mcp:write".into()));
     }
+    let _write_guard = MCP_WRITE_LOCK.lock().await;
     let mut config = configured_servers(&state)?;
     if config.servers.remove(&name).is_none() {
         return Err(ApiError::NotFound("external MCP config not found".into()));
@@ -584,6 +590,7 @@ pub async fn start_external_mcp(
     if !authenticated.0.has_permission("mcp:write") {
         return Err(ApiError::Forbidden("missing permission: mcp:write".into()));
     }
+    let _write_guard = MCP_WRITE_LOCK.lock().await;
     let mut config = configured_servers(&state)?;
     let cfg = config
         .servers
@@ -591,7 +598,9 @@ pub async fn start_external_mcp(
         .ok_or_else(|| ApiError::NotFound("external MCP config not found".into()))?;
     cfg.external_mcp_enable = true;
     cfg.disabled = false;
-    cfg.validate().map_err(ApiError::BadRequest)?;
+    let mut expanded = cfg.clone();
+    expanded.expand_environment();
+    expanded.validate().map_err(ApiError::BadRequest)?;
     let launch = cfg.clone();
     persist_servers(&state, &config.servers)?;
     state.external_mcp.start(&name, launch).await;
@@ -609,6 +618,7 @@ pub async fn stop_external_mcp(
     if !authenticated.0.has_permission("mcp:write") {
         return Err(ApiError::Forbidden("missing permission: mcp:write".into()));
     }
+    let _write_guard = MCP_WRITE_LOCK.lock().await;
     let mut config = configured_servers(&state)?;
     let cfg = config
         .servers

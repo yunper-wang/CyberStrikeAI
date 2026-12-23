@@ -13,14 +13,33 @@
  *   动态调用  api.request(变量)（api-docs Try-it-out，盘点记动态 ANY，单列）；
  *             其余无法静态解析的变量调用逐条列出，避免静默漏检。
  */
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const srcRoot = fileURLToPath(new URL('../src/', import.meta.url));
-const rustSrc = join(root, 'rust/crates/csai-server/src');
+// BUG-46: 后端源码位置可配置（CSAI_RUST_SRC 指向 crates/csai-server/src 或
+// rust 根），并依次探测完整仓库/VM 精简布局；找不到时明确报错退出，
+// 不再 ENOENT 崩栈或静默假绿。
+function resolveRustSrc() {
+  const candidates = [];
+  if (process.env.CSAI_RUST_SRC) {
+    candidates.push(process.env.CSAI_RUST_SRC);
+    candidates.push(join(process.env.CSAI_RUST_SRC, 'crates/csai-server/src'));
+  }
+  candidates.push(join(root, 'rust/crates/csai-server/src'));
+  candidates.push(join(root, '../backend-workspace/rust/crates/csai-server/src'));
+  candidates.push(join(root, '../../backend-workspace/rust/crates/csai-server/src'));
+  return candidates.find(dir => existsSync(join(dir, 'server.rs'))) || null;
+}
+const rustSrc = resolveRustSrc();
+if (!rustSrc) {
+  console.error('audit:api 无法定位后端源码（csai-server/src/server.rs）。'
+    + '请设置 CSAI_RUST_SRC 指向 rust 根目录或 crates/csai-server/src 后重试。');
+  process.exit(2);
+}
 const strict = process.argv.includes('--strict');
 const verbose = process.argv.includes('--verbose');
 

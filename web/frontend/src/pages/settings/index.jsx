@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '../../lib/router.js';
 import { Card, Confirm, PageHeader } from '../../components/ui.jsx';
 import { settingsDirtyLabels } from './helpers.jsx';
@@ -39,6 +39,24 @@ export default function SettingsPage() {
     ? query.section : 'basic';
 
   const [pendingNav, setPendingNav] = useState(null); // {next, extra, labels}
+  // BUG-27 侧栏导航/后退离开设置页时拦截脏修改
+  const settingsHashRef = useRef(window.location.hash);
+  useEffect(() => {
+    const onHash = () => {
+      const labels = settingsDirtyLabels();
+      const leaving = !window.location.hash.startsWith('#/settings');
+      if (labels.length && leaving) {
+        if (!window.confirm(`${labels.join('、')}有未保存的修改，离开将丢失。确定离开吗？`)) {
+          window.history.replaceState(null, '', settingsHashRef.current);
+          window.dispatchEvent(new HashChangeEvent('hashchange'));
+          return;
+        }
+      }
+      settingsHashRef.current = window.location.hash;
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
   const go = (next, extra = {}) => {
     if (next !== section) {
       const labels = settingsDirtyLabels();

@@ -101,7 +101,37 @@ async fn run() -> Result<(), String> {
             .await
             .map_err(|error| error.to_string())?;
         println!("Admin password reset for account: admin");
-        if requested_password.is_none() {
+        // 打印实际命中的 config/database 绝对路径（2026-12-23）：在错误
+        // 目录运行 reset 时 config 缺失会静默用默认相对路径新建空库并报
+        // 成功，运行中服务用的却是另一份 DB，新密码必然被拒——路径对不上
+        // 一眼可见。服务启动日志同样打印 database 路径，可直接比对。
+        let absolutize = |path: &std::path::Path| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_default()
+                    .join(path)
+            }
+        };
+        println!(
+            "Config file: {}",
+            absolutize(&arguments.config).display()
+        );
+        if !arguments.config.exists() {
+            eprintln!(
+                "WARNING: config file does not exist; default settings and a                  possibly new database were used. Run from the project                  directory or pass --config <path> matching the running server."
+            );
+        }
+        println!(
+            "Database: {}",
+            absolutize(std::path::Path::new(&config.database.path)).display()
+        );
+        if requested_password.is_some() {
+            println!(
+                "Password source: CSAI_ADMIN_PASSWORD environment variable                  (value not printed)."
+            );
+        } else {
             println!("New admin password: {generated}");
         }
         return Ok(());
@@ -109,7 +139,7 @@ async fn run() -> Result<(), String> {
     csai_server::robot_background::start_background_tasks(&state);
     csai_server::asm::start_background_worker(&state);
     csai_server::external_mcp_manager::start_background_tasks(&state);
-    csai_server::server::start_batch_scheduler(&state).await;
+    csai_server::server::start_batch_scheduler(&state);
     if let Some(password) = state
         .auth
         .bootstrap_admin(requested_password.as_deref())

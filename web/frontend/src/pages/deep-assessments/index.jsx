@@ -46,6 +46,25 @@ const FILTER_STATUSES = [
   'completed', 'failed', 'cancelled', 'stopped_no_yield'
 ];
 
+
+/** R5 停滞对象人话化，不暴露原始 JSON。 */
+export function formatStall(stall) {
+  if (!stall) return '';
+  if (typeof stall === 'string') return stall;
+  const parts = [];
+  const reason = stall.reason || stall.message || stall.detail;
+  if (reason) parts.push(String(reason));
+  const blocked = stall.blocked_ids || stall.blockedIds || [];
+  if (Array.isArray(blocked) && blocked.length) parts.push(`受阻步骤 ${blocked.length} 个`);
+  if (stall.can_auto_resolve === false || stall.canAutoResolve === false) {
+    parts.push('无法自动恢复，需要人工处理');
+  } else if (stall.can_auto_resolve || stall.canAutoResolve) {
+    parts.push('可自动恢复');
+  }
+  if (stall.since || stall.stalled_since) parts.push(`自 ${stall.since || stall.stalled_since} 起无进展`);
+  return parts.join('；') || '测评长时间无进展，请查看意图与步骤状态';
+}
+
 function optionsOf(payload, key, labelKeys = ['name', 'label', 'title']) {
   return listOf(payload, key).map(item => {
     if (typeof item === 'string') return { value: item, label: item };
@@ -320,6 +339,11 @@ function CreateDrawer({ open, initialProjectId, onClose, onCreated }) {
       toast.error('请修正标红的字段后再创建');
       return;
     }
+    if (!Number.isInteger(Number(form.concurrency)) || Number(form.concurrency) < 1
+      || Number(form.concurrency) > 16 || String(form.concurrency).trim() === '') {
+      toast.error('并发数须为 1–16 的整数，不会自动改成默认值'); // BUG-26
+      return;
+    }
     const disciplinePayload = payloadFromForm(form.discipline, disciplineCheck.targets);
     setSaving(true);
     const proxyPolicy = form.proxy_mode === 'fixed'
@@ -352,7 +376,7 @@ function CreateDrawer({ open, initialProjectId, onClose, onCreated }) {
         no_yield_min_severity: form.no_yield_min_severity || 'medium',
         proxy_mode: form.proxy_mode,
         proxy_policy: proxyPolicy,
-        concurrency: Number(form.concurrency) || 2,
+        concurrency: Number(form.concurrency),
         auto_resume: form.auto_resume !== false
       });
       toast.success('已创建测评');
@@ -505,7 +529,7 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
   // 运行中轮询刷新（5 秒），终态停止。
   useEffect(() => {
     if (!isActive) return undefined;
-    const timer = setInterval(() => detail.reload(true), 5000);
+    const timer = setInterval(() => { if (!document.hidden) detail.reload(true); }, 5000); // BUG-44
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActive, id]);
@@ -716,9 +740,7 @@ function Workbench({ id, query, canWrite, canDelete, canExecute }) {
       </div>
       {detail.data?.stall ? (
         <div style={{ marginBottom: 12 }}>
-          <Alert tone="warning">进展停滞提示：{displayValue(
-            typeof detail.data.stall === 'string'
-              ? detail.data.stall : detail.data.stall.reason || detail.data.stall)}</Alert>
+          <Alert tone="warning">进展停滞提示：{formatStall(detail.data.stall)}</Alert>
         </div>
       ) : null}
       {task?.question ? (
@@ -1199,11 +1221,16 @@ function RuntimeConfigDrawer({ open, id, task, onClose, onSaved }) {
   const set = (key, value) => setForm(prev => ({ ...prev, [key]: value }));
 
   const save = async () => {
+    if (!Number.isInteger(Number(form.concurrency)) || Number(form.concurrency) < 1
+      || Number(form.concurrency) > 16 || String(form.concurrency ?? '').trim() === '') {
+      toast.error('并发数须为 1–16 的整数，不会自动改成默认值'); // BUG-26
+      return;
+    }
     setSaving(true);
     try {
       await api.post(`/deep-assessments/${id}/control/runtime-config`, {
         revision: task?.revision,
-        concurrency: Number(form.concurrency) || 2,
+        concurrency: Number(form.concurrency),
         model: form.model || '',
         fallback_models: String(form.fallback_models || '')
           .split(/[\s,，]+/).map(s => s.trim()).filter(Boolean),

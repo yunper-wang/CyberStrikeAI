@@ -256,9 +256,14 @@ export function HitlCard({ item, canDecide, onDone }) {
       onDone?.();
     } catch (err) {
       if (err?.status === 409) {
-        await api.post('/hitl/dismiss', { interruptId }).catch(() => null);
-        toast.warning('该审批已失效，已自动清理');
-        onDone?.();
+        try {
+          await api.post('/hitl/dismiss', { interruptId });
+          toast.warning('该审批已失效，已自动清理');
+          onDone?.();
+        } catch (dismissErr) {
+          // BUG-34 清理失败不假装已处理，卡片保留可重试
+          toast.error(errorMessage(dismissErr, '审批已失效但清理失败，请刷新后重试'));
+        }
       } else {
         toast.error(errorMessage(err, '审批操作失败'));
       }

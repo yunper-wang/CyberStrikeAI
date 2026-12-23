@@ -276,6 +276,8 @@ function notificationTarget(item) {
  * v2 只精修外壳呈现（未读底色/空态/Esc 返回焦点），接口调用语义不变。
  */
 function NotificationBell() {
+  const toast = useToast();
+  const seqRef = useRef(0); // BUG-19 请求序号防旧响应覆盖
   const [items, setItems] = useState([]);
   const [unread, setUnread] = useState(0);
   const [open, setOpen] = useState(false);
@@ -287,9 +289,11 @@ function NotificationBell() {
   const onTriggerKey = useMenuOpenFocus(open, ref, setOpen);
 
   const load = async () => {
+    const seq = ++seqRef.current;
     setLoadState(prev => (prev === 'ok' ? 'ok' : 'loading'));
     try {
       const payload = await api.get('/notifications/summary', { limit: 80 });
+      if (seq !== seqRef.current) return;
       const list = Array.isArray(payload?.items) ? payload.items : [];
       setItems(list);
       const count = payload?.unread ?? payload?.unreadCount
@@ -297,13 +301,13 @@ function NotificationBell() {
       setUnread(Number(count) || 0);
       setLoadState('ok');
     } catch {
-      setLoadState('error'); // 保留上次结果，下拉内呈现失败态可重试
+      if (seq === seqRef.current) setLoadState('error'); // 保留上次结果
     }
   };
 
   useEffect(() => {
     load();
-    const timer = setInterval(load, 60000);
+    const timer = setInterval(() => { if (!document.hidden) load(); }, 60000);
     return () => clearInterval(timer);
   }, []);
 
@@ -315,8 +319,11 @@ function NotificationBell() {
       setItems(list => list.map(item => (
         ids.includes(item.id ?? item.eventId) ? { ...item, read: true, unread: false } : item
       )));
-      setUnread(n => Math.max(0, n - ids.length));
-    } catch { /* 标记失败保持未读，下次轮询校准 */ } finally {
+      // BUG-19 不按 ids 本地扣减（列表可能只拉 80 条），以服务端为准回读
+      await load();
+    } catch (err) {
+      toast.error(errorMessage(err, '标记已读失败，请重试'));
+    } finally {
       setMarking(false);
     }
   };
@@ -479,7 +486,7 @@ export default function AppLayout({ pageId, children }) {
     {
       id: 'new-chat', label: '新建对话', icon: 'chat', hint: '对话',
       keywords: '新建 对话 chat new',
-      run: () => navigate('chat')
+      run: () => navigate('chat', { new: String(Date.now()) }) // BUG-20 清会话+草稿
     },
     {
       id: 'refresh', label: '刷新页面', icon: 'refresh', hint: '动作',

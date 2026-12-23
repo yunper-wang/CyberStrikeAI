@@ -52,7 +52,7 @@ function parseConfigJson(row) {
 export default function C2Page() {
   const { hasPermission } = useAuth();
   const canWrite = hasPermission('c2:write');
-  const canDelete = hasPermission('c2:delete') || canWrite;
+  const canDelete = hasPermission('c2:delete');
   const [query, patchQuery] = useQuery();
   const activeTab = TABS.some(t => t.key === query.tab) ? query.tab : 'listeners';
 
@@ -352,7 +352,7 @@ function TasksPanel({ canWrite, canDelete, initialSessionId, onSessionFilter }) 
 
   /* 5s 轮询：ResourcePage 无轮询钩子，经 toolbarExtra 捕获其 reload */
   useEffect(() => {
-    const timer = setInterval(() => reloadRef.current?.(), 5000);
+    const timer = setInterval(() => { if (!document.hidden) reloadRef.current?.(); }, 5000); // BUG-44
     return () => clearInterval(timer);
   }, []);
 

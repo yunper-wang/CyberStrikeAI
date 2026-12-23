@@ -51,6 +51,16 @@ pub fn write_atomic(path: &Path, contents: &[u8], private: bool) -> io::Result<(
     result
 }
 
+pub async fn write_atomic_async(
+    path: PathBuf,
+    contents: Vec<u8>,
+    private: bool,
+) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || write_atomic(&path, &contents, private))
+        .await
+        .map_err(|error| io::Error::other(format!("atomic write task failed: {error}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +78,18 @@ mod tests {
             let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn async_atomic_write_replaces_existing_file() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("artifact.bin");
+        write_atomic_async(path.clone(), b"first".to_vec(), false)
+            .await
+            .expect("first");
+        write_atomic_async(path.clone(), b"second".to_vec(), false)
+            .await
+            .expect("second");
+        assert_eq!(fs::read(path).expect("read"), b"second");
     }
 }

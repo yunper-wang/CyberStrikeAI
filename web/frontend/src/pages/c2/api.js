@@ -1,4 +1,4 @@
-import { api, consumeEventStream, downloadFile } from '../../lib/http.js';
+import { api, assertUploadSize, consumeEventStream, downloadFile, uploadTimeoutMs } from '../../lib/http.js';
 
 /**
  * C2 接口封装（按 API 契约盘点 §3 /c2 31 端点 + §5/§6.2 新写）。
@@ -102,11 +102,12 @@ export const waitTaskEndpoint = (id, timeout = 30) =>
 export const downloadTaskResult = (id, filename) =>
   downloadFile(`/c2/tasks/${enc(id)}/result-file`, { filename });
 export function uploadSessionFile(sessionId, remotePath, file) {
+  assertUploadSize(file, 50 * 1024 * 1024); // BUG-22
   const body = new FormData();
   body.append('session_id', sessionId);
   body.append('remote_path', remotePath);
   body.append('file', file, file.name);
-  return api.post('/c2/files/upload', body);
+  return api.post('/c2/files/upload', body, { timeout: uploadTimeoutMs(file) });
 }
 
 /** 轮询任务至终态（终端/文件用）；超时返回最后一次任务或 null。 */
@@ -152,12 +153,13 @@ export function streamEvents({ onEvent, onError, onState } = {}) {
           timeout: 0
         });
         if (!response.body) throw new Error('事件流响应无内容');
-        retryDelay = 1000;
         onState?.('live');
-        await consumeEventStream(response, evt => onEvent?.(evt));
+        // BUG-12: 收到数据才重置退避，干净关流不形成 1 次/秒重连风暴。
+        await consumeEventStream(response, evt => { retryDelay = 1000; onEvent?.(evt); });
       } catch (err) {
         if (controller.signal.aborted || err?.message === '请求已取消') return;
-        if (err?.status === 401 || (err?.status >= 400 && err?.status < 500)) {
+        if (err?.status === 401
+          || (err?.status >= 400 && err?.status < 500 && ![408, 429].includes(err.status))) {
           onState?.('stopped');
           onError?.(err);
           return;
