@@ -186,6 +186,101 @@ pub(crate) fn apply_custom_headers(
     builder
 }
 
+/// Whether `base_url` targets the native OpenAI service. An empty URL uses
+/// the provider default (`https://api.openai.com/v1`); a third-party
+/// OpenAI-compatible gateway says nothing about official model capabilities,
+/// so model-specific reasoning rules must not apply to it.
+pub fn uses_official_openai_endpoint(base_url: Option<&str>) -> bool {
+    let Some(base_url) = base_url.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+        && url.path().trim_end_matches('/') == "/v1"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn matches_openai_model(model: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        model == *name
+            || model
+                .strip_prefix(&format!("{name}-"))
+                .is_some_and(is_iso_date)
+    })
+}
+
+fn is_iso_date(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let (Some(year), Some(month), Some(day), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    year.len() == 4
+        && month.len() == 2
+        && day.len() == 2
+        && [year, month, day]
+            .iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+        && matches!(month.parse::<u32>(), Ok(1..=12))
+        && matches!(day.parse::<u32>(), Ok(1..=31))
+}
+
+/// Known official OpenAI models that accept `reasoning_effort: "none"`.
+/// Deliberately an allowlist: future GPT versions, Codex models, and pro
+/// variants are not assumed to support it.
+pub fn supports_openai_reasoning_none(provider: &str, base_url: Option<&str>, model: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "" | "openai" | "openai_compatible"
+    ) && uses_official_openai_endpoint(base_url)
+        && matches_openai_model(
+            model.trim(),
+            &[
+                "gpt-5.5",
+                "gpt-5.6",
+                "gpt-5.6-sol",
+                "gpt-5.6-terra",
+                "gpt-5.6-luna",
+                "gpt-6-sol",
+                "gpt-6-luna",
+            ],
+        )
+}
+
+/// Models whose Chat Completions function tools require reasoning to be
+/// explicitly disabled with `reasoning_effort: "none"`.
+pub(crate) fn openai_chat_tools_need_none(
+    provider: &str,
+    base_url: Option<&str>,
+    model: &str,
+) -> bool {
+    supports_openai_reasoning_none(provider, base_url, model)
+        && !matches_openai_model(model.trim(), &["gpt-5.5"])
+}
+
+/// Models for which disabling reasoning cannot make Chat Completions tool
+/// calling work; they require the Responses API.
+pub(crate) fn openai_tools_require_responses(
+    provider: &str,
+    base_url: Option<&str>,
+    model: &str,
+) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "" | "openai" | "openai_compatible"
+    ) && uses_official_openai_endpoint(base_url)
+        && matches_openai_model(model.trim(), &["gpt-6-astra", "gpt-6.1-sol"])
+}
+
 pub(crate) fn response_timeout(model: &ModelSpec) -> Duration {
     model_timeout(
         model,

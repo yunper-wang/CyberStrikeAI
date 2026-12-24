@@ -131,6 +131,7 @@ export function prettyJson(value, limit = 6000) {
 export function createStreamState({ conversationId = '' } = {}) {
   return {
     conversationId: str(conversationId),
+    runId: '',
     status: 'streaming', // streaming | done | error | cancelled | timeout
     text: '',
     blocks: [],
@@ -338,6 +339,7 @@ export function applyStreamEvent(state, rawEvent) {
   const { type, message, data } = event;
   try {
     recordRaw(state, event);
+    if (data.runId) state.runId = str(data.runId);
     switch (type) {
       case 'heartbeat':
         break;
@@ -345,6 +347,7 @@ export function applyStreamEvent(state, rawEvent) {
         if (data.conversationId || data.id) {
           state.conversationId = str(data.conversationId || data.id);
         }
+        if (data.runId) state.runId = str(data.runId);
         state.statusText = '已连接，正在生成…';
         break;
       case 'message_saved':
@@ -438,10 +441,18 @@ export function applyStreamEvent(state, rawEvent) {
         state.statusText = message || '正在规划…';
         pushNote(state, EVENT_LABELS[type], message || str(data.plan ?? data.text));
         break;
-      case 'progress':
+      case 'progress': {
         state.statusText = message || str(data.text ?? data.stage) || '执行中…';
-        if (message) pushNote(state, EVENT_LABELS[type], message);
+        if (data.runId) state.runId = str(data.runId);
+        // 阶段/周期进度只更新状态行，不逐条成块，避免长任务刷屏；
+        // 其余 progress（重试、切换模型等）保留为提示块。
+        const transient = data.progress === true
+          || ['run_started', 'turn_started', 'tool_call_delta',
+            'turn_finished', 'run_finished', 'segment_wrapup']
+            .includes(str(data.stage));
+        if (message && !transient) pushNote(state, EVENT_LABELS[type], message);
         break;
+      }
       case 'agent_reply': {
         const text = data.content ?? data.text ?? message;
         state.blocks.push({
@@ -483,12 +494,17 @@ export function applyStreamEvent(state, rawEvent) {
         finish(state, 'done');
         break;
       }
-      case 'cancelled':
+      case 'cancelled': {
+        const finalText = data.content ?? data.text;
+        if (typeof finalText === 'string' && finalText && !state.text) {
+          state.text = truncateText(finalText, 100000);
+        }
         if (data.messageId) state.messageId = str(data.messageId);
         if (data.conversationId) state.conversationId = str(data.conversationId);
         finish(state, 'cancelled', message || '已停止生成');
         pushNote(state, EVENT_LABELS[type], message || '生成已被停止', 'warning');
         break;
+      }
       case 'timeout':
         if (data.messageId) state.messageId = str(data.messageId);
         if (data.conversationId) state.conversationId = str(data.conversationId);
@@ -679,4 +695,67 @@ export function isRunPersisted(conversationPayload, live) {
       .has(normalizeEventType(d?.eventType || d?.type)))) return true;
   }
   return false;
+}
+
+/** 已用时文案：45s / 3m20s / 1h05m。startedAt 为毫秒时间戳。 */
+export function formatElapsed(startedAt, now = Date.now()) {
+  const start = Number(startedAt) || 0;
+  if (!start) return '';
+  const totalSec = Math.max(0, Math.floor((now - start) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const minutes = Math.floor(totalSec / 60);
+  if (minutes < 60) return `${minutes}m${String(totalSec % 60).padStart(2, '0')}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${String(minutes % 60).padStart(2, '0')}m`;
+}
+
+const TERMINAL_RUN_STATUSES = new Set([
+  'completed', 'failed', 'timeout', 'cancelled', 'interrupted'
+]);
+
+export function isTerminalRunStatus(status) {
+  return TERMINAL_RUN_STATUSES.has(str(status).toLowerCase());
+}
+
+/**
+ * GET /api/agent/runs/{id} 终态 → 可喂给 applyStreamEvent 的合成事件；
+ * 非终态返回 null。response 形状兼容
+ * { assistant_message: { content, id }, conversation_id } 与
+ * { assistantMessage: { content, id }, conversationId }。
+ */
+export function terminalRunEvent(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const status = str(payload.status).toLowerCase();
+  if (!isTerminalRunStatus(status)) return null;
+  const runId = str(payload.runId || payload.run_id);
+  const conversationId = str(payload.conversationId || payload.conversation_id);
+  if (status === 'completed' || status === 'cancelled') {
+    const response = asObject(payload.response) || {};
+    const assistant = asObject(response.assistant_message)
+      || asObject(response.assistantMessage) || {};
+    const content = str(assistant.content ?? response.content ?? response.text);
+    return {
+      type: status === 'cancelled' ? 'cancelled' : 'done',
+      message: content,
+      data: {
+        runId,
+        conversationId: conversationId
+          || str(response.conversation_id || response.conversationId),
+        messageId: str(assistant.id || response.messageId),
+        content
+      }
+    };
+  }
+  if (status === 'timeout') {
+    return {
+      type: 'timeout',
+      message: str(payload.error) || '执行超时',
+      data: { runId, conversationId }
+    };
+  }
+  return {
+    type: 'error',
+    message: str(payload.error) || '执行失败',
+    data: { runId, conversationId, error: str(payload.error) }
+  };
 }

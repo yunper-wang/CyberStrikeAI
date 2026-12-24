@@ -514,6 +514,26 @@ pub async fn get_external_mcp(
 
 static MCP_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Editing metadata must not change activation unless the request says so:
+/// omission of both fields preserves the previous state (a stopped server
+/// stays stopped), explicit `disabled: true` wins, and a brand-new server
+/// defaults to enabled.
+fn mcp_activation(
+    enable_present: Option<bool>,
+    disabled_present: Option<bool>,
+    previous: Option<&ExternalMcpServerConfig>,
+) -> bool {
+    if disabled_present == Some(true) {
+        false
+    } else if let Some(enabled) = enable_present {
+        enabled
+    } else if let Some(disabled) = disabled_present {
+        !disabled
+    } else {
+        previous.is_none_or(ExternalMcpServerConfig::enabled)
+    }
+}
+
 pub async fn upsert_external_mcp(
     State(state): State<AppState>,
     authenticated: Authenticated,
@@ -544,15 +564,7 @@ pub async fn upsert_external_mcp(
     expanded.validate().map_err(ApiError::BadRequest)?;
     let mut config = configured_servers(&state)?;
     let previous = config.servers.get(name);
-    cfg.external_mcp_enable = if disabled_present == Some(true) {
-        false
-    } else if let Some(enabled) = enable_present {
-        enabled
-    } else if let Some(disabled) = disabled_present {
-        !disabled
-    } else {
-        previous.is_none_or(ExternalMcpServerConfig::enabled)
-    };
+    cfg.external_mcp_enable = mcp_activation(enable_present, disabled_present, previous);
     cfg.disabled = !cfg.external_mcp_enable;
     let launch = cfg.clone();
     config.servers.insert(name.to_owned(), cfg);
@@ -861,4 +873,33 @@ pub async fn approve_external_mcp_trust(
         &tools,
         Some(&snapshot),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(enabled: bool) -> ExternalMcpServerConfig {
+        ExternalMcpServerConfig {
+            external_mcp_enable: enabled,
+            disabled: !enabled,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn editing_stopped_external_mcp_does_not_restart_it() {
+        // Shape emitted by the edit UI: enable fields omitted, metadata changed.
+        assert!(!mcp_activation(None, None, Some(&server(false))));
+        // Editing a running server likewise keeps it running.
+        assert!(mcp_activation(None, None, Some(&server(true))));
+        // Brand-new servers default to enabled.
+        assert!(mcp_activation(None, None, None));
+        // Explicit fields win over the previous state; disabled beats enable.
+        assert!(mcp_activation(Some(true), None, Some(&server(false))));
+        assert!(!mcp_activation(Some(false), None, Some(&server(true))));
+        assert!(!mcp_activation(None, Some(true), Some(&server(true))));
+        assert!(mcp_activation(None, Some(false), Some(&server(false))));
+        assert!(!mcp_activation(Some(true), Some(true), Some(&server(true))));
+    }
 }

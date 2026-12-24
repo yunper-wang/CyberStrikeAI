@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use crate::sse::{SseDecoder, SseItem};
 use crate::{
     ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, StreamDiagnostics,
-    ToolCallDelta, response_timeout, send_request, stream_idle_timeout, stream_request_headers,
+    ToolCallDelta, openai_chat_tools_need_none, openai_tools_require_responses, response_timeout,
+    send_request, stream_idle_timeout, stream_request_headers, supports_openai_reasoning_none,
     validated_tool_specs,
 };
 
@@ -402,6 +403,38 @@ fn build_request_body(request: &ModelRequest) -> Result<Value, ProviderError> {
         body.insert("temperature".into(), json!(temperature));
     }
     let tools = validated_tool_specs(&request.tools)?;
+    // Official-model reasoning rules key off the actual request model and
+    // endpoint, so per-call overrides cannot inherit another model's
+    // capabilities. A forced tool_choice must not erase an explicit
+    // reasoning_effort=none and restore server-side default reasoning.
+    let provider = request.model.provider.as_str();
+    let base_url = request.model.base_url.as_deref();
+    let model = request.model.model.as_str();
+    if supports_openai_reasoning_none(provider, base_url, model)
+        && body.get("reasoning_effort").and_then(Value::as_str) == Some("none")
+    {
+        for key in ["thinking", "output_config", "reasoning"] {
+            body.remove(key);
+        }
+        body.insert("reasoning_effort".into(), json!("none"));
+    }
+    if !tools.is_empty() && openai_tools_require_responses(provider, base_url, model) {
+        return Err(ProviderError::InvalidRequest(format!(
+            "OpenAI model {model:?} requires /v1/responses for function tools and does not \
+             support reasoning_effort=none; this backend uses /v1/chat/completions: select a \
+             compatible model"
+        )));
+    }
+    if !tools.is_empty()
+        && openai_chat_tools_need_none(provider, base_url, model)
+        && body.get("reasoning_effort").and_then(Value::as_str) != Some("none")
+    {
+        return Err(ProviderError::InvalidRequest(format!(
+            "OpenAI model {model:?} requires reasoning_effort=none for function tools in \
+             /v1/chat/completions: set reasoning mode to off; reasoning with function tools \
+             requires /v1/responses"
+        )));
+    }
     if !tools.is_empty() {
         body.insert(
             "tools".into(),
@@ -615,6 +648,54 @@ mod tests {
             body["messages"][0]["content"][1]["image_url"]["url"],
             "data:image/png;base64,YWJj"
         );
+    }
+
+    fn tool_request(model: ModelSpec) -> ModelRequest {
+        ModelRequest {
+            model,
+            system_prompt: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentPart::Text {
+                    text: "inspect".into(),
+                }],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+                is_error: None,
+            }],
+            tools: vec![ToolSpec {
+                name: "echo".into(),
+                description: "Echo".into(),
+                parameters: json!({ "type": "object" }),
+                output_schema: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn official_model_tools_require_explicit_reasoning_none() {
+        let mut model = ModelSpec::new("openai", "gpt-5.6-sol");
+        model.base_url = Some("https://api.openai.com/v1".into());
+        let error = build_request_body(&tool_request(model.clone()))
+            .expect_err("tools without none must fail");
+        assert!(error.to_string().contains("reasoning_effort=none"));
+
+        model.extra = Some(json!({
+            "reasoning_effort": "none",
+            "thinking": { "type": "enabled" },
+            "tool_choice": "required"
+        }));
+        let body = build_request_body(&tool_request(model)).expect("body");
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["tool_choice"], "required");
+
+        // Third-party gateway keeps its existing behavior.
+        let mut gateway = ModelSpec::new("openai", "gpt-5.6-sol");
+        gateway.base_url = Some("https://gateway.example.com/v1".into());
+        let body = build_request_body(&tool_request(gateway)).expect("body");
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test]

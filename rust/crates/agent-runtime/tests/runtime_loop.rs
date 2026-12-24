@@ -465,3 +465,126 @@ async fn memory_session_store_appends_history() {
     let loaded = store.load("conv").await.expect("load");
     assert_eq!(loaded, messages);
 }
+
+#[tokio::test]
+async fn tool_call_delta_announced_once_per_turn() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("echo".into()),
+                arguments_delta: "{\"text\":".into(),
+            }),
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments_delta: "\"ping\"}".into(),
+            }),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::ToolCalls,
+                usage: None,
+            },
+        ],
+        vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("echo", |_call: ToolCall, _ctx: ToolContext| async move {
+        Ok::<ToolResult, ToolError>(ToolResult::ok("pong"))
+    });
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new("run-delta", "conv-delta", model(), "go"));
+    let emitted = collect_events(events).await;
+    join.await.expect("task panicked").expect("run failed");
+    let announcements: Vec<&RunEvent> = emitted
+        .iter()
+        .filter(|event| matches!(event, RunEvent::ToolCallDeltaStarted { .. }))
+        .collect();
+    assert_eq!(announcements.len(), 1, "events: {emitted:?}");
+    assert!(matches!(
+        announcements[0],
+        RunEvent::ToolCallDeltaStarted { turn: 1, name: Some(name) } if name == "echo"
+    ));
+}
+
+#[tokio::test]
+async fn long_tool_emits_periodic_progress() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ModelStreamEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("call-slow".into()),
+                name: Some("slow".into()),
+                arguments_delta: "{}".into(),
+            }),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::ToolCalls,
+                usage: None,
+            },
+        ],
+        vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register_fn("slow", |_call: ToolCall, _ctx: ToolContext| async move {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        Ok::<ToolResult, ToolError>(ToolResult::ok("slow done"))
+    });
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(tools),
+        Arc::new(InMemorySessionStore::new()),
+    )
+    .with_tool_progress_interval(Duration::from_millis(50));
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new("run-slow", "conv-slow", model(), "go"));
+    let emitted = collect_events(events).await;
+    let outcome = join.await.expect("task panicked").expect("run failed");
+    assert_eq!(outcome.response, "done");
+    let progress: Vec<&RunEvent> = emitted
+        .iter()
+        .filter(|event| matches!(event, RunEvent::ToolProgress { .. }))
+        .collect();
+    assert!(
+        progress.len() >= 2,
+        "expected periodic progress, events: {emitted:?}"
+    );
+    assert!(progress.iter().all(|event| matches!(
+        event,
+        RunEvent::ToolProgress { tool_name, message, .. }
+            if tool_name == "slow" && message.contains("已用")
+    )));
+    // Progress stops once the tool finishes: last progress precedes finish.
+    let last_progress = emitted
+        .iter()
+        .rposition(|event| matches!(event, RunEvent::ToolProgress { .. }))
+        .unwrap();
+    let finished = emitted
+        .iter()
+        .position(|event| matches!(event, RunEvent::ToolExecutionFinished { .. }))
+        .unwrap();
+    assert!(last_progress < finished);
+}

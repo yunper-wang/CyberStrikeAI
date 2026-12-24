@@ -418,6 +418,10 @@ where
 fn subagent_progress_message(event: &RunEvent) -> Option<String> {
     match event {
         RunEvent::TurnStarted { turn } => Some(format!("subagent turn {turn}")),
+        RunEvent::ToolCallDeltaStarted { name, .. } => Some(match name {
+            Some(name) => format!("subagent generating tool call {name}"),
+            None => "subagent generating tool call".into(),
+        }),
         RunEvent::ToolCallRequested { call } => Some(format!("subagent requested {}", call.name)),
         RunEvent::ToolExecutionStarted { name, .. } => {
             Some(format!("subagent running {name}"))

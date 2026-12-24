@@ -36,6 +36,14 @@ pub enum RunEvent {
         turn: u32,
         text: String,
     },
+    /// First tool-call argument delta of a turn: the model has started
+    /// generating a tool call, which can take minutes for large arguments.
+    /// Emitted once per turn so UIs can show progress instead of silence.
+    ToolCallDeltaStarted {
+        turn: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     ToolCallRequested {
         call: ToolCall,
     },

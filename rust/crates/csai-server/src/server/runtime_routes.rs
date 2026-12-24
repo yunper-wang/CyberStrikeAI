@@ -1,4 +1,46 @@
+use std::time::Duration;
+
 use super::*;
+
+/// SSE keepalive cadence. Without it, long silent phases (model thinking,
+/// tool execution) leave the stream idle until the frontend's 90s idle
+/// timeout disconnects while the run keeps going in the background.
+pub(super) const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+pub(super) fn heartbeat_event() -> Value {
+    json!({
+        "type": "heartbeat",
+        "message": "",
+        "data": {},
+    })
+}
+
+pub(super) fn sse_heartbeat_frame() -> Vec<u8> {
+    sse_frame(&heartbeat_event())
+}
+
+/// Map raw run events to the stream-event shape the chat UI consumes, so
+/// run-status polling can replay progress after an SSE disconnect.
+pub(super) fn stream_events_from_history(history: &[agent_core::RunEvent]) -> Vec<Value> {
+    let mut accumulated = String::new();
+    history
+        .iter()
+        .map(|event| run_event_to_stream_event(event, &mut accumulated))
+        .collect()
+}
+
+/// Same mapping for persisted raw events (JSON values from the database).
+pub(super) fn stream_events_from_persisted(events: &[Value]) -> Vec<Value> {
+    let mut accumulated = String::new();
+    events
+        .iter()
+        .filter_map(|value| {
+            serde_json::from_value::<agent_core::RunEvent>(value.clone())
+                .ok()
+                .map(|event| run_event_to_stream_event(&event, &mut accumulated))
+        })
+        .collect()
+}
 
 pub(super) async fn runtime_run_status(
     State(state): State<AppState>,
@@ -22,6 +64,7 @@ pub(super) async fn runtime_run_status(
         "runId": run_id,
         "conversationId": entry.conversation_id(),
         "status": "running",
+        "streamEvents": stream_events_from_history(&events),
         "events": events,
     });
     if let Some(completion) = entry.completion() {
@@ -47,6 +90,7 @@ pub(super) fn persisted_run_response(record: &AgentRunRecord, events: Vec<Value>
         "runId": record.run_id,
         "conversationId": record.conversation_id,
         "status": record.status,
+        "streamEvents": stream_events_from_persisted(&events),
         "events": events,
     });
     match record.status.as_str() {
@@ -302,6 +346,43 @@ pub(super) fn sse_frame(value: &Value) -> Vec<u8> {
 
 pub(super) fn run_event_to_stream_event(event: &agent_core::RunEvent, accumulated: &mut String) -> Value {
     match event {
+        agent_core::RunEvent::RunStarted { run_id } => json!({
+            "type": "progress",
+            "message": "任务已开始，正在思考…",
+            "data": {"runId": run_id, "stage": "run_started"},
+        }),
+        agent_core::RunEvent::TurnStarted { turn } => json!({
+            "type": "progress",
+            "message": if *turn <= 1 {
+                "正在思考…".to_owned()
+            } else {
+                format!("第 {turn} 轮：正在思考…")
+            },
+            "data": {"turn": turn, "stage": "turn_started"},
+        }),
+        agent_core::RunEvent::ToolCallDeltaStarted { turn, name } => json!({
+            "type": "progress",
+            "message": match name {
+                Some(name) => format!("正在生成工具调用 {name}…"),
+                None => "正在生成工具调用…".to_owned(),
+            },
+            "data": {"turn": turn, "toolName": name, "stage": "tool_call_delta"},
+        }),
+        agent_core::RunEvent::SegmentWrapupStart { max_turns } => json!({
+            "type": "progress",
+            "message": "正在收尾汇总…",
+            "data": {"maxTurns": max_turns, "stage": "segment_wrapup"},
+        }),
+        agent_core::RunEvent::TurnFinished { turn, .. } => json!({
+            "type": "progress",
+            "message": "本轮执行完成，整理结果…",
+            "data": {"turn": turn, "stage": "turn_finished"},
+        }),
+        agent_core::RunEvent::RunFinished { stop_reason, .. } => json!({
+            "type": "progress",
+            "message": "正在整理回复…",
+            "data": {"stopReason": stop_reason, "stage": "run_finished"},
+        }),
         agent_core::RunEvent::TextDelta { text, .. } => {
             accumulated.push_str(text);
             json!({
@@ -464,11 +545,6 @@ pub(super) fn run_event_to_stream_event(event: &agent_core::RunEvent, accumulate
             "message": error,
             "data": {"error": error},
         }),
-        _ => json!({
-            "type": "progress",
-            "message": "",
-            "data": event,
-        }),
     }
 }
 
@@ -590,8 +666,29 @@ pub(super) async fn runtime_stream(
                 }
                 return;
             }
-            if sender.is_closed() || revision_receiver.changed().await.is_err() {
+            if sender.is_closed() {
                 return;
+            }
+            // Wait for the next event, but emit a heartbeat frame every
+            // SSE_HEARTBEAT_INTERVAL so silent phases neither look frozen
+            // nor trip the frontend idle timeout / proxy timeouts.
+            let mut heartbeat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            heartbeat.tick().await; // consume the immediate first tick
+            loop {
+                tokio::select! {
+                    changed = revision_receiver.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    _ = heartbeat.tick() => {
+                        if sender.send(Ok(sse_heartbeat_frame())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
             }
         }
     });
@@ -757,8 +854,31 @@ pub(super) async fn runtime_run_events(
                 let _ = sender.send(Ok(format!("{terminal}\n").into_bytes())).await;
                 return;
             }
-            if sender.is_closed() || revision_receiver.changed().await.is_err() {
+            if sender.is_closed() {
                 return;
+            }
+            let mut heartbeat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            heartbeat.tick().await; // consume the immediate first tick
+            loop {
+                tokio::select! {
+                    changed = revision_receiver.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    _ = heartbeat.tick() => {
+                        let line = json!({"type": "heartbeat", "run_id": run_id});
+                        if sender
+                            .send(Ok(format!("{line}\n").into_bytes()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
             }
         }
     });
@@ -864,3 +984,78 @@ pub(super) fn require(session: &Session, permission: &str) -> Result<(), ApiErro
     ensure_permission(session, permission)
 }
 
+#[cfg(test)]
+mod progress_stream_tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_frame_matches_frontend_shape() {
+        let frame = String::from_utf8(sse_heartbeat_frame()).unwrap();
+        assert!(frame.starts_with("data: "), "{frame}");
+        assert!(frame.ends_with("\n\n"), "{frame}");
+        let payload: Value =
+            serde_json::from_str(frame.trim_start_matches("data: ").trim()).unwrap();
+        assert_eq!(payload["type"], "heartbeat");
+        assert_eq!(SSE_HEARTBEAT_INTERVAL, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stage_events_have_progress_copy() {
+        let mut accumulated = String::new();
+        let started = run_event_to_stream_event(
+            &agent_core::RunEvent::RunStarted {
+                run_id: "run-1".into(),
+            },
+            &mut accumulated,
+        );
+        assert_eq!(started["type"], "progress");
+        assert!(started["message"].as_str().unwrap().contains("正在思考"));
+        assert_eq!(started["data"]["stage"], "run_started");
+
+        let turn = run_event_to_stream_event(
+            &agent_core::RunEvent::TurnStarted { turn: 3 },
+            &mut accumulated,
+        );
+        assert_eq!(turn["message"], "第 3 轮：正在思考…");
+        assert_eq!(turn["data"]["turn"], 3);
+
+        let delta = run_event_to_stream_event(
+            &agent_core::RunEvent::ToolCallDeltaStarted {
+                turn: 3,
+                name: Some("execute".into()),
+            },
+            &mut accumulated,
+        );
+        assert_eq!(delta["message"], "正在生成工具调用 execute…");
+        assert_eq!(delta["data"]["stage"], "tool_call_delta");
+    }
+
+    #[test]
+    fn stream_events_replay_from_history_and_persisted() {
+        let history = vec![
+            agent_core::RunEvent::TurnStarted { turn: 1 },
+            agent_core::RunEvent::TextDelta {
+                turn: 1,
+                text: "hi".into(),
+            },
+            agent_core::RunEvent::ToolProgress {
+                call_id: "call-1".into(),
+                execution_id: "exec-1".into(),
+                tool_name: "execute".into(),
+                message: "executing execute，已用 15s".into(),
+            },
+        ];
+        let mapped = stream_events_from_history(&history);
+        assert_eq!(mapped.len(), 3);
+        assert_eq!(mapped[1]["type"], "response_delta");
+        assert_eq!(mapped[1]["data"]["accumulated"], "hi");
+        assert_eq!(mapped[2]["message"], "executing execute，已用 15s");
+
+        let persisted: Vec<Value> = history
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect();
+        let remapped = stream_events_from_persisted(&persisted);
+        assert_eq!(remapped, mapped);
+    }
+}

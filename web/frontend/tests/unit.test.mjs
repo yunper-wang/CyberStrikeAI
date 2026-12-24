@@ -11,11 +11,14 @@ import {
   applyStreamEvent,
   blocksFromProcessDetails,
   createStreamState,
+  formatElapsed,
   isRunPersisted,
+  isTerminalRunStatus,
   normalizeEvent,
   normalizeEventType,
   prettyJson,
   reduceStreamEvents,
+  terminalRunEvent,
   truncateText
 } from '../src/pages/chat/stream.js';
 import { dumpYaml, parseYaml } from '../src/pages/settings/yaml.js';
@@ -930,5 +933,59 @@ describe('attack-tree: 任务树/实证门/执行纪律纯函数', () => {
     assert.match(ciGateText({
       result: 'incomplete', suggested_exit_code: 2, explanation: '评估未完成'
     }), /评估未完成/);
+  });
+});
+
+describe('stream: 进度显示与断线续看', () => {
+  test('conversation 事件捕获 runId 供断线轮询', () => {
+    const state = reduceStreamEvents([
+      { type: 'conversation', data: { conversationId: 'c1', runId: 'run-9' } },
+      { type: 'progress', message: '第 2 轮：正在思考…', data: { turn: 2, stage: 'turn_started' } }
+    ]);
+    assert.equal(state.runId, 'run-9');
+    assert.equal(state.statusText, '第 2 轮：正在思考…');
+  });
+
+  test('阶段/周期 progress 只更新状态行不成块，其余 progress 成块', () => {
+    const state = reduceStreamEvents([
+      { type: 'progress', message: '正在生成工具调用 execute…', data: { stage: 'tool_call_delta' } },
+      { type: 'progress', message: 'executing execute，已用 15s', data: { progress: true, toolName: 'execute' } },
+      { type: 'progress', message: 'executing execute，已用 30s', data: { progress: true, toolName: 'execute' } }
+    ]);
+    assert.equal(state.blocks.length, 0);
+    assert.equal(state.statusText, 'executing execute，已用 30s');
+    applyStreamEvent(state, { type: 'progress', message: 'model retry 1/5', data: {} });
+    assert.equal(state.blocks.filter(b => b.kind === 'note').length, 1);
+  });
+
+  test('formatElapsed 秒/分/时', () => {
+    const start = 1_000_000;
+    assert.equal(formatElapsed(start, start + 45_000), '45s');
+    assert.equal(formatElapsed(start, start + 200_000), '3m20s');
+    assert.equal(formatElapsed(start, start + 3_900_000), '1h05m');
+    assert.equal(formatElapsed(0, start), '');
+  });
+
+  test('terminalRunEvent 终态映射与非终态返回 null', () => {
+    assert.equal(isTerminalRunStatus('running'), false);
+    assert.equal(terminalRunEvent({ status: 'running' }), null);
+    assert.equal(terminalRunEvent(null), null);
+    const done = terminalRunEvent({
+      status: 'completed', runId: 'r1', conversationId: 'c1',
+      response: {
+        conversation_id: 'c1',
+        assistant_message: { id: 'm1', content: '最终回复' }
+      }
+    });
+    assert.equal(done.type, 'done');
+    const state = createStreamState({ conversationId: 'c1' });
+    applyStreamEvent(state, done);
+    assert.equal(state.status, 'done');
+    assert.equal(state.text, '最终回复');
+    assert.equal(state.messageId, 'm1');
+    const failed = terminalRunEvent({ status: 'failed', error: 'boom' });
+    assert.equal(failed.type, 'error');
+    assert.equal(failed.message, 'boom');
+    assert.equal(terminalRunEvent({ status: 'timeout' }).type, 'timeout');
   });
 });

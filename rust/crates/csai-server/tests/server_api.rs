@@ -5638,6 +5638,41 @@ async fn external_mcp_manages_lifecycle_and_trust_baseline() {
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["status"], "disabled");
 
+    // Editing a stopped server (enable fields omitted, as the UI sends)
+    // must not restart it.
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        "/api/external-mcp/mock",
+        Some(&token),
+        Some(json!({
+            "config": {
+                "type": "http",
+                "url": format!("http://{address}/mcp"),
+                "description": "Mock MCP edited while stopped",
+                "timeout": 5
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        "/api/external-mcp/mock",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["status"], "disabled", "{detail}");
+    assert_eq!(detail["config"]["external_mcp_enable"], false, "{detail}");
+    assert_eq!(
+        detail["config"]["description"], "Mock MCP edited while stopped",
+        "{detail}"
+    );
+
     let (status, deleted) = call(
         &app,
         Method::DELETE,

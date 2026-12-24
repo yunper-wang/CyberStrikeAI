@@ -42,6 +42,7 @@ pub struct AgentRuntime {
     sessions: Arc<dyn SessionStore>,
     approval_policy: Arc<dyn ToolApprovalPolicy>,
     approval_timeout: Option<Duration>,
+    tool_progress_interval: Duration,
     compactor: Option<Arc<dyn ContextCompactor>>,
     execution_store: Option<Arc<dyn ToolExecutionStore>>,
     evidence_store: Option<Arc<dyn EvidenceStore>>,
@@ -61,6 +62,7 @@ impl AgentRuntime {
             sessions,
             approval_policy: Arc::new(NoApprovalPolicy),
             approval_timeout: None,
+            tool_progress_interval: Duration::from_secs(15),
             compactor: None,
             execution_store: None,
             evidence_store: None,
@@ -90,6 +92,13 @@ impl AgentRuntime {
 
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
         self.approval_timeout = Some(timeout);
+        self
+    }
+
+    /// Interval for synthetic `ToolProgress` heartbeats while tools run
+    /// (default 15s). `Duration::ZERO` disables them.
+    pub fn with_tool_progress_interval(mut self, interval: Duration) -> Self {
+        self.tool_progress_interval = interval;
         self
     }
 
@@ -377,6 +386,7 @@ impl AgentRuntime {
             let mut accumulator = ToolCallAccumulator::default();
             let mut stop_reason = None;
             let mut interrupted = false;
+            let mut tool_delta_announced = false;
 
             'model_channel: loop {
                 let model = models
@@ -488,6 +498,17 @@ impl AgentRuntime {
                                             }
                                             Some(Ok(ModelStreamEvent::ToolCallDelta(delta))) => {
                                                 emitted_output = true;
+                                                if !tool_delta_announced {
+                                                    tool_delta_announced = true;
+                                                    self.emit(
+                                                        &events,
+                                                        RunEvent::ToolCallDeltaStarted {
+                                                            turn,
+                                                            name: delta.name.clone(),
+                                                        },
+                                                    )
+                                                    .await?;
+                                                }
                                                 accumulator.push(delta);
                                             }
                                             Some(Ok(ModelStreamEvent::Usage(current))) => {
@@ -1076,12 +1097,49 @@ impl AgentRuntime {
                 }
             });
             let executed_results = {
+                // Periodic progress so long-running tools are not silent:
+                // consumers (SSE, run-status polling) see elapsed time even
+                // when the tool itself never reports progress. Best-effort
+                // try_send: a full event channel drops heartbeats instead of
+                // stalling tool execution.
+                let executing: Vec<(String, String, String)> = to_execute
+                    .iter()
+                    .map(|(_, call, context, _)| {
+                        (
+                            call.id.clone(),
+                            context.execution_id.clone(),
+                            call.name.clone(),
+                        )
+                    })
+                    .collect();
+                let batch_started = Instant::now();
+                let progress_interval = self.tool_progress_interval;
+                let mut ticker = tokio::time::interval(if progress_interval.is_zero() {
+                    Duration::from_secs(3600)
+                } else {
+                    progress_interval
+                });
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await; // consume the immediate first tick
                 let batch = join_all(executions);
                 tokio::pin!(batch);
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => None,
-                    results = &mut batch => Some(results),
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break None,
+                        results = &mut batch => break Some(results),
+                        _ = ticker.tick(), if !progress_interval.is_zero() && !executing.is_empty() => {
+                            let elapsed = batch_started.elapsed().as_secs();
+                            for (call_id, execution_id, name) in &executing {
+                                let _ = events.try_send(RunEvent::ToolProgress {
+                                    call_id: call_id.clone(),
+                                    execution_id: execution_id.clone(),
+                                    tool_name: name.clone(),
+                                    message: format!("executing {name}，已用 {elapsed}s"),
+                                });
+                            }
+                        }
+                    }
                 }
             };
 

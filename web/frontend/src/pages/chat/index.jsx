@@ -12,7 +12,8 @@ import {
 } from '../../components/ui.jsx';
 import { Icon } from '../../components/icons.jsx';
 import {
-  applyStreamEvent, createStreamState, isRunPersisted
+  applyStreamEvent, createStreamState, formatElapsed, isRunPersisted,
+  terminalRunEvent
 } from './stream.js';
 import { BlocksView, HitlCard, MessageView } from './blocks.jsx';
 import AttackChainView from './attack-chain.jsx';
@@ -238,6 +239,16 @@ export default function ChatPage() {
   const [sessCollapsed, setSessCollapsed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const nearBottomRef = useRef(true);
+
+  // 已用时时钟：流式发送或断线续看期间每秒刷新，结束即停。
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const liveActive = Boolean(live && (sending || confirming));
+  useEffect(() => {
+    if (!liveActive) return undefined;
+    setNowTick(Date.now());
+    const timer = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [liveActive]);
 
   const runRef = useRef(null);
   const scrollRef = useRef(null);
@@ -587,11 +598,19 @@ export default function ChatPage() {
     const state = run.state;
     const seq = (run.confirmSeq = (run.confirmSeq || 0) + 1);
     const stillCurrent = () => run.confirmSeq === seq
-      && conversationRef.current === boundId;
+      && conversationRef.current === boundId
+      && runRef.current === run;
+    const disconnected = () => state.status === 'disconnected'
+      || state.status === 'streaming';
+    const canPoll = () => disconnected() && Boolean(state.runId);
     setConfirming(true);
-    setStreamNotice({ tone: 'info', text: '正在确认结果…' });
-    const delays = [800, 2000, 4000];
+    setStreamNotice({
+      tone: 'info',
+      text: canPoll() ? '连接已断开，正在向后端确认任务进度…' : '正在确认结果…'
+    });
     try {
+      // 断线续看路径只做一次即时对账，随后转轮询；正常终态保持原重试节奏。
+      const delays = canPoll() ? [] : [800, 2000, 4000];
       for (let attempt = 0; attempt <= delays.length; attempt += 1) {
         if (attempt > 0) {
           await new Promise(resolve => setTimeout(resolve, delays[attempt - 1]));
@@ -625,6 +644,74 @@ export default function ChatPage() {
           }
         }
       }
+      // SSE 断开但任务可能仍在后端执行：轮询 run 状态续看进度，
+      // 直到终态（上限 60 分钟，覆盖绝大多数长任务），不再 7 秒放弃。
+      if (canPoll()) {
+        const deadline = Date.now() + 60 * 60 * 1000;
+        let applied = 0;
+        let rebuilt = false;
+        let delay = 2000;
+        while (Date.now() < deadline) {
+          if (!stillCurrent()) return false;
+          let payload = null;
+          try {
+            payload = await api.get(
+              `/agent/runs/${encodeURIComponent(state.runId)}`);
+          } catch { /* 瞬时失败下一轮重试 */ }
+          if (!stillCurrent()) return false;
+          if (payload) {
+            const streamEvents = Array.isArray(payload.streamEvents)
+              ? payload.streamEvents : [];
+            if (!rebuilt && streamEvents.length) {
+              // 以后端事件历史重建本地状态，避免与已收到的 SSE 事件重复应用。
+              const fresh = createStreamState({ conversationId: boundId });
+              fresh.runId = state.runId;
+              fresh.userText = state.userText;
+              fresh.userMessageId = state.userMessageId;
+              fresh.startedAt = state.startedAt;
+              Object.assign(state, fresh);
+              rebuilt = true;
+              applied = 0;
+            }
+            for (; applied < streamEvents.length; applied += 1) {
+              applyStreamEvent(state, streamEvents[applied]);
+            }
+            const terminal = terminalRunEvent(payload);
+            if (terminal) {
+              applyStreamEvent(state, terminal);
+              setLive({ ...state });
+              const conv = await loadDetail(boundId);
+              if (!stillCurrent()) return false;
+              if (conv && isRunPersisted(conv, state)) {
+                setLive(null);
+                setStreamNotice(null);
+                recheckRef.current = null;
+                loadConversations(0, false);
+                return true;
+              }
+              loadConversations(0, false);
+              setStreamNotice(state.status === 'error'
+                ? {
+                  tone: 'error', retry: true,
+                  text: `执行失败：${state.error || state.notice || '未知错误'}`
+                }
+                : {
+                  tone: 'warning', retry: true,
+                  text: '任务已结束，本地结果保留在上方；可刷新确认是否已保存。'
+                });
+              return false;
+            }
+            if (!state.statusText) state.statusText = '后端执行中…';
+            setLive({ ...state });
+            setStreamNotice({
+              tone: 'info',
+              text: '连接已断开，任务仍在后端执行，正在续看进度…'
+            });
+          }
+          await new Promise(resolve => setTimeout(resolve, delay));
+          delay = Math.min(Math.round(delay * 1.5), 10000);
+        }
+      }
       loadConversations(0, false);
       const hasLocal = Boolean(state.text.trim() || state.blocks.length);
       if (state.status === 'error' && !state.text.trim()) {
@@ -633,7 +720,7 @@ export default function ChatPage() {
           tone: 'error', retry: true,
           text: `执行失败：${state.error || state.notice || '未知错误'}`
         });
-      } else if (state.status === 'disconnected' || state.status === 'streaming') {
+      } else if (disconnected()) {
         const lastType = state.events.length
           ? state.events[state.events.length - 1].type : '';
         setStreamNotice({
@@ -800,8 +887,14 @@ export default function ChatPage() {
       onError: err => {
         if (run.finished) return;
         if (!run.stopRequested) {
-          state.status = 'error';
-          state.error = errorMessage(err, '流式连接失败');
+          if (state.runId && state.status === 'streaming') {
+            // 已拿到 runId：任务可能仍在后端执行，转断线续看而非直接报错。
+            state.status = 'disconnected';
+            state.statusText = '连接已断开，正在续看后端进度…';
+          } else {
+            state.status = 'error';
+            state.error = errorMessage(err, '流式连接失败');
+          }
           setLive({ ...state });
         }
         finishRun(run);
@@ -1164,15 +1257,22 @@ export default function ChatPage() {
                             <Icon name="shield" size={13} strokeWidth={2.2} />
                           </span>
                           <span className="msg-agent-name">智能体</span>
-                          {sending && live.statusText
-                            ? <span className="msg-time">{live.statusText}</span> : null}
+                          {(sending || confirming)
+                            && (live.statusText || live.startedAt) ? (
+                              <span className="msg-time">
+                                {live.statusText}
+                                {live.startedAt
+                                  ? ` · 已用时 ${formatElapsed(live.startedAt, nowTick)}`
+                                  : ''}
+                              </span>
+                            ) : null}
                         </div>
                         <div className="msg-prose">
                           <BlocksView blocks={live.blocks} />
                           {live.text ? (
                             <MarkdownView source={live.text} />
                           ) : null}
-                          {sending && live.status === 'streaming' ? (
+                          {(sending || confirming) && live.status === 'streaming' ? (
                             <span aria-label="正在生成" className="chat-stream-cursor" />
                           ) : null}
                         </div>
@@ -1182,9 +1282,10 @@ export default function ChatPage() {
                             {' '}已生成内容保留在上方，未完成部分不会继续执行。
                           </p>
                         ) : null}
-                        {sending && !live.text && !live.blocks.length ? (
+                        {(sending || confirming) && !live.text && !live.blocks.length ? (
                           <p className="muted" style={{ marginTop: 6 }}>
-                            <Icon name="refresh" size={15} className="spin" /> 正在思考…
+                            <Icon name="refresh" size={15} className="spin" />
+                            {' '}{live.statusText || '正在思考…'}
                           </p>
                         ) : null}
                         {live.usage ? (

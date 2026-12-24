@@ -9,7 +9,7 @@ use agent_core::{
     ContentPart, Message as AgentMessage, ModelSpec, RunEvent, RunRequest, SpecialistSpec,
     StopReason, ToolCall, ToolSpec, Usage, deduplicate_tool_specs, validate_tool_name,
 };
-use agent_provider::RoutingProvider;
+use agent_provider::{RoutingProvider, supports_openai_reasoning_none};
 use agent_runtime::{
     AcceptanceCriterion, EvidenceRecord, EvidenceStore, JsonlEvidenceStore, JsonlMissionStore,
     Mission, MissionCheckpoint, MissionResult, MissionSpec, MissionStore, RunControl, RunHandle,
@@ -52,6 +52,9 @@ struct MultiAgentSettings {
     tool_search_include_builtins: bool,
     codemode_enable: bool,
     prompt_guard_tool_results: bool,
+    skills_disable: bool,
+    skills_filesystem_tools: bool,
+    skill_tool_name: String,
     sub_agents: Vec<ConfiguredSpecialist>,
 }
 
@@ -68,6 +71,11 @@ impl Default for MultiAgentSettings {
             tool_search_include_builtins: true,
             codemode_enable: false,
             prompt_guard_tool_results: false,
+            skills_disable: false,
+            // 仅解析保存：builtin 文件/Shell 工具由 agent.enable_shell 等开关
+            // 独立控制，暂不与 skills.filesystem_tools 联动。
+            skills_filesystem_tools: true,
+            skill_tool_name: "skill".into(),
             sub_agents: Vec::new(),
         }
     }
@@ -81,6 +89,31 @@ struct ConfiguredSpecialist {
     tools: Vec<String>,
     bind_role: String,
     max_iterations: u32,
+}
+
+/// 解析 multi_agent.skills 配置段：(disable, filesystem_tools, skill_tool_name)。
+fn parse_skills_settings(
+    multi_agent: Option<&serde_yaml::Value>,
+) -> (bool, bool, String) {
+    let skills = multi_agent.and_then(|section| section.get("skills"));
+    let boolean = |key: &str, default: bool| {
+        skills
+            .and_then(|section| section.get(key))
+            .and_then(serde_yaml::Value::as_bool)
+            .unwrap_or(default)
+    };
+    let tool_name = skills
+        .and_then(|section| section.get("skill_tool_name"))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && validate_tool_name(name).is_ok())
+        .unwrap_or("skill")
+        .to_owned();
+    (
+        boolean("disable", false),
+        boolean("filesystem_tools", true),
+        tool_name,
+    )
 }
 
 #[derive(Clone)]
@@ -481,6 +514,26 @@ impl RuntimeService {
             .chain(base_specs.iter())
             .map(|spec| spec.name.clone())
             .collect::<HashSet<_>>();
+        // skill 渐进式披露工具：名称先占位，对同名 recipe 工具优先；
+        // 与 builtin/base 工具重名时跳过注册并告警（可用 skill_tool_name 改名）。
+        let (skills_disable, _skills_filesystem_tools, skill_tool_name) = {
+            let document = config_document
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            parse_skills_settings(document.get("multi_agent"))
+        };
+        let skill_tool_registered = if skills_disable {
+            false
+        } else if reserved_names.contains(&skill_tool_name) {
+            eprintln!(
+                "csai-server: skill tool name '{skill_tool_name}' conflicts with a builtin tool; \
+                 skill tool not registered (rename via multi_agent.skills.skill_tool_name)"
+            );
+            false
+        } else {
+            reserved_names.insert(skill_tool_name.clone());
+            true
+        };
         tool_specs.extend(
             recipes
                 .specs()
@@ -488,6 +541,9 @@ impl RuntimeService {
                 .filter(|spec| reserved_names.insert(spec.name.clone())),
         );
         tool_specs.extend(base_specs);
+        if skill_tool_registered {
+            tool_specs.push(crate::skills::skill_tool_spec(&skill_tool_name));
+        }
         tool_specs = deduplicate_tool_specs(tool_specs);
         if let Some(invalid) = tool_specs
             .iter()
@@ -527,6 +583,16 @@ impl RuntimeService {
             Some(shared),
         );
         let mut tool_registry = agent_tools::ToolRegistry::new();
+        if skill_tool_registered {
+            tool_registry.register(
+                skill_tool_name.clone(),
+                Arc::new(crate::skills::SkillTool::new(
+                    config_document.clone(),
+                    config_directory.to_path_buf(),
+                    db.clone(),
+                )),
+            );
+        }
         tool_registry.register(agent_runtime::SUBAGENT_TOOL_NAME, subagent.clone());
         tool_registry.register(agent_runtime::TASK_TOOL_NAME, subagent.clone());
         let plan_board_tool: Arc<dyn agent_tools::ToolExecutor> =
@@ -819,6 +885,11 @@ impl RuntimeService {
             without_write_todos: boolean(&["without_write_todos"], false),
             ..MultiAgentSettings::default()
         };
+        let (skills_disable, skills_filesystem_tools, skill_tool_name) =
+            parse_skills_settings(Some(section));
+        settings.skills_disable = skills_disable;
+        settings.skills_filesystem_tools = skills_filesystem_tools;
+        settings.skill_tool_name = skill_tool_name;
         if let Some(runtime) = section.get("runtime") {
             let runtime_boolean = |keys: &[&str], default: bool| {
                 keys.iter()
@@ -1072,40 +1143,25 @@ impl RuntimeService {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let mut model = if let Some(channel_id) = requested_channel {
+        let (mut model, reasoning) = if let Some(channel_id) = requested_channel {
             let configured = self
                 .channels
                 .get(channel_id)
                 .ok_or_else(|| RuntimeServiceError::UnknownChannel(channel_id.to_owned()))?;
-            let mut model = configured.model.clone();
-            apply_reasoning_settings(
-                &mut model,
-                &configured.reasoning,
-                request.reasoning.as_ref(),
-            )?;
-            model
+            (configured.model.clone(), configured.reasoning.clone())
         } else if let Some((_, configured)) = self.default_channel.as_ref() {
-            let mut model = configured.model.clone();
-            apply_reasoning_settings(
-                &mut model,
-                &configured.reasoning,
-                request.reasoning.as_ref(),
-            )?;
-            model
+            (configured.model.clone(), configured.reasoning.clone())
         } else {
-            let mut model = self.model.clone();
-            apply_reasoning_settings(
-                &mut model,
-                &AiReasoningConfig::default(),
-                request.reasoning.as_ref(),
-            )?;
-            model
+            (self.model.clone(), AiReasoningConfig::default())
         };
+        // Apply the per-call model override first so model-specific
+        // reasoning rules evaluate the model actually being called.
         if let Some(requested) = request.model.as_deref().map(str::trim)
             && !requested.is_empty()
         {
             model.model = requested.to_owned();
         }
+        apply_reasoning_settings(&mut model, &reasoning, request.reasoning.as_ref())?;
         Ok(model)
     }
 
@@ -1436,6 +1492,24 @@ impl RuntimeService {
                 "Delegate concrete objectives with `task` or `transfer` using the exact specialist id. Each child receives only the tools permitted for it and this conversation.",
             );
         }
+        if !multi_agent_settings.skills_disable {
+            let skills_root = {
+                let document = self
+                    .config_document
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                crate::skills::resolve_skills_directory(&document, &self.config_directory)
+            };
+            if let Some(catalog) = crate::skills::skill_catalog_prompt(
+                &skills_root,
+                &multi_agent_settings.skill_tool_name,
+            ) {
+                if !system_prompt.is_empty() {
+                    system_prompt.push_str("\n\n");
+                }
+                system_prompt.push_str(&catalog);
+            }
+        }
         if let Some(project_id) = effective_project_id.as_deref() {
             let (project_enabled, fact_index_max_runes) = {
                 let document = self.config_document.read().map_err(|_| {
@@ -1516,6 +1590,11 @@ impl RuntimeService {
             }
         }
         apply_role_tool_allowlist(&mut tools, role_config.tools.as_ref());
+        let skill_tool_registered = self
+            .tools
+            .iter()
+            .any(|spec| spec.name == multi_agent_settings.skill_tool_name);
+        ensure_skill_tool_visibility(&mut tools, &multi_agent_settings, skill_tool_registered);
         add_orchestration_tools(
             &mut tools,
             orchestration_mode.as_deref(),
@@ -2740,7 +2819,7 @@ fn apply_reasoning_settings(
             let requested_effort = requested_effort.trim().to_ascii_lowercase();
             if !matches!(
                 requested_effort.as_str(),
-                "" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
             ) {
                 return Err(RuntimeServiceError::InvalidRequest(format!(
                     "invalid reasoning.effort: {}",
@@ -2755,20 +2834,11 @@ fn apply_reasoning_settings(
             "invalid configured reasoning.mode: {mode}"
         )));
     }
-    if mode == "off" {
-        effort.clear();
-    }
-    model.reasoning = match mode.as_str() {
-        "on" => Some(true),
-        "off" => Some(false),
-        _ if !effort.is_empty() => Some(true),
-        _ => None,
-    };
-
     let profile = configured.profile.trim().to_ascii_lowercase();
     if !matches!(
         profile.as_str(),
         "" | "auto"
+            | "openai"
             | "deepseek_compat"
             | "openai_compat"
             | "qwen_compat"
@@ -2785,11 +2855,37 @@ fn apply_reasoning_settings(
         )));
     }
 
+    // Explicit reasoning_effort=none is only for known official OpenAI
+    // models on the native endpoint with a non-compat profile. DeepSeek
+    // keeps thinking.type=disabled; other gateways omit reasoning fields.
+    let supports_none = matches!(profile.as_str(), "" | "auto" | "openai" | "openai_compat")
+        && supports_openai_reasoning_none(&model.provider, model.base_url.as_deref(), &model.model);
+    if effort == "none" {
+        if supports_none {
+            mode = "off".into();
+        }
+        effort.clear();
+    }
+    if mode == "off" {
+        effort.clear();
+    }
+    model.reasoning = match mode.as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ if !effort.is_empty() => Some(true),
+        _ => None,
+    };
+
     let mut extra = model
         .extra
         .take()
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
+    if mode == "off" {
+        for key in ["thinking", "reasoning_effort", "output_config", "reasoning"] {
+            extra.remove(key);
+        }
+    }
     match profile.as_str() {
         "deepseek_compat" => {
             model.provider = "deepseek".into();
@@ -2830,21 +2926,29 @@ fn apply_reasoning_settings(
         _ => {
             if !effort.is_empty() {
                 extra.insert("reasoning_effort".into(), serde_json::json!(effort));
-            } else if mode == "off"
-                && model.provider == "openai"
-                && model.model.to_ascii_lowercase().starts_with("gpt-5")
-            {
+            } else if mode == "off" && supports_none {
                 extra.insert("reasoning_effort".into(), serde_json::json!("none"));
             }
         }
     }
     for (key, value) in &configured.extra_request_fields {
-        if !matches!(
+        if matches!(
             key.as_str(),
             "model" | "messages" | "stream" | "stream_options" | "tools"
         ) {
-            extra.insert(key.clone(), value.clone());
+            continue;
         }
+        // Reasoning off must not be undone by stale extra fields; the
+        // explicit none/disabled marker above is authoritative.
+        if mode == "off"
+            && matches!(
+                key.as_str(),
+                "thinking" | "reasoning_effort" | "output_config" | "reasoning"
+            )
+        {
+            continue;
+        }
+        extra.insert(key.clone(), value.clone());
     }
     model.extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
     Ok(())
@@ -2884,6 +2988,26 @@ fn orchestration_prompt(mode: Option<&str>) -> Result<Option<&'static str>, Runt
 fn apply_role_tool_allowlist(tools: &mut Vec<ToolSpec>, allowed: Option<&HashSet<String>>) {
     if let Some(allowed) = allowed {
         tools.retain(|spec| allowed.contains(&spec.name));
+    }
+}
+
+/// skill 工具默认可见：角色 allowlist 不应把它过滤掉（与 tool_search 的
+/// always-visible 同理）；disable 时则确保不出现在工具列表。
+/// `registered` 表示启动时已注册执行器（disable 或重名冲突时为 false）。
+fn ensure_skill_tool_visibility(
+    tools: &mut Vec<ToolSpec>,
+    settings: &MultiAgentSettings,
+    registered: bool,
+) {
+    if settings.skills_disable || !registered {
+        tools.retain(|spec| spec.name != settings.skill_tool_name);
+        return;
+    }
+    if !tools
+        .iter()
+        .any(|spec| spec.name == settings.skill_tool_name)
+    {
+        tools.push(crate::skills::skill_tool_spec(&settings.skill_tool_name));
     }
 }
 
@@ -2976,6 +3100,9 @@ fn tool_search_always_visible(tools: &[ToolSpec], settings: &MultiAgentSettings)
     ];
     for name in core_tools {
         push_visible(&mut visible, &available, name);
+    }
+    if !settings.skills_disable {
+        push_visible(&mut visible, &available, &settings.skill_tool_name);
     }
     if settings.tool_search_include_builtins {
         for &name in crate::business_tools::names() {
@@ -3121,9 +3248,9 @@ mod tests {
     use super::{
         ChatAttachment, ChatReasoningRequest, ChatRequest, MultiAgentSettings,
         RuntimeTurnState, VULNERABILITY_PERSISTENCE_PROTOCOL, add_orchestration_tools,
-        apply_reasoning_settings, apply_role_tool_allowlist, message_with_attachments,
-        normalized_orchestration_mode, orchestration_prompt, persist_runtime_tool_event,
-        tool_search_always_visible,
+        apply_reasoning_settings, apply_role_tool_allowlist, ensure_skill_tool_visibility,
+        message_with_attachments, normalized_orchestration_mode, orchestration_prompt,
+        parse_skills_settings, persist_runtime_tool_event, tool_search_always_visible,
     };
     use crate::config::AiReasoningConfig;
     use crate::db::Database;
@@ -3230,6 +3357,103 @@ mod tests {
     }
 
     #[test]
+    fn official_openai_reasoning_off_sends_explicit_none() {
+        let off = AiReasoningConfig {
+            mode: "off".into(),
+            ..Default::default()
+        };
+        let mut model = ModelSpec {
+            base_url: Some("https://api.openai.com/v1".into()),
+            ..ModelSpec::new("openai", "gpt-5.6-sol")
+        };
+        apply_reasoning_settings(&mut model, &off, None).expect("apply reasoning");
+        assert_eq!(model.reasoning, Some(false));
+        assert_eq!(
+            model
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("reasoning_effort")),
+            Some(&json!("none"))
+        );
+
+        // Third-party gateway: omit reasoning fields entirely.
+        let mut gateway = ModelSpec {
+            base_url: Some("https://gateway.example.com/v1".into()),
+            ..ModelSpec::new("openai", "gpt-5.6-sol")
+        };
+        apply_reasoning_settings(&mut gateway, &off, None).expect("apply reasoning");
+        assert_eq!(gateway.reasoning, Some(false));
+        assert!(
+            gateway
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("reasoning_effort"))
+                .is_none()
+        );
+
+        // Unknown official model: not assumed to support none.
+        let mut unknown = ModelSpec {
+            base_url: Some("https://api.openai.com/v1".into()),
+            ..ModelSpec::new("openai", "gpt-5.9")
+        };
+        apply_reasoning_settings(&mut unknown, &off, None).expect("apply reasoning");
+        assert!(
+            unknown
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("reasoning_effort"))
+                .is_none()
+        );
+
+        // effort=none is accepted and means off for known official models.
+        let mut effort_none = ModelSpec {
+            base_url: Some("https://api.openai.com/v1".into()),
+            ..ModelSpec::new("openai", "gpt-5.5")
+        };
+        apply_reasoning_settings(
+            &mut effort_none,
+            &AiReasoningConfig {
+                mode: "auto".into(),
+                effort: "none".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("apply reasoning");
+        assert_eq!(effort_none.reasoning, Some(false));
+        assert_eq!(
+            effort_none
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("reasoning_effort")),
+            Some(&json!("none"))
+        );
+
+        // Reasoning on: behavior unchanged, no none marker.
+        let mut on = ModelSpec {
+            base_url: Some("https://api.openai.com/v1".into()),
+            ..ModelSpec::new("openai", "gpt-5.6-sol")
+        };
+        apply_reasoning_settings(
+            &mut on,
+            &AiReasoningConfig {
+                mode: "on".into(),
+                effort: "high".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("apply reasoning");
+        assert_eq!(on.reasoning, Some(true));
+        assert_eq!(
+            on.extra
+                .as_ref()
+                .and_then(|extra| extra.get("reasoning_effort")),
+            Some(&json!("high"))
+        );
+    }
+
+    #[test]
     fn attachment_metadata_is_structured_and_control_characters_are_rejected() {
         let message = message_with_attachments(
             "inspect this",
@@ -3289,6 +3513,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["read_file"]
         );
+    }
+
+    #[test]
+    fn skills_settings_are_parsed_with_defaults() {
+        assert_eq!(parse_skills_settings(None), (false, true, "skill".into()));
+        let document: serde_yaml::Value = serde_yaml::from_str(
+            "skills:\n  disable: true\n  filesystem_tools: false\n  skill_tool_name: load_skill\n",
+        )
+        .expect("yaml");
+        assert_eq!(
+            parse_skills_settings(Some(&document)),
+            (true, false, "load_skill".into())
+        );
+        let invalid: serde_yaml::Value =
+            serde_yaml::from_str("skills:\n  skill_tool_name: 'bad name!'\n").expect("yaml");
+        assert_eq!(parse_skills_settings(Some(&invalid)).2, "skill");
+    }
+
+    #[test]
+    fn skill_tool_survives_role_allowlist_and_disable_removes_it() {
+        let spec = |name: &str| ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({ "type": "object" }),
+            output_schema: None,
+        };
+        let settings = MultiAgentSettings::default();
+        // 角色 allowlist 过滤后，skill 工具被补回（默认可见）。
+        let mut tools = vec![spec("read_file"), spec("skill")];
+        apply_role_tool_allowlist(&mut tools, Some(&HashSet::from(["read_file".into()])));
+        ensure_skill_tool_visibility(&mut tools, &settings, true);
+        assert!(tools.iter().any(|tool| tool.name == "skill"));
+        // disable 时移除，且目录注入在组装处同步跳过。
+        let disabled = MultiAgentSettings {
+            skills_disable: true,
+            ..MultiAgentSettings::default()
+        };
+        ensure_skill_tool_visibility(&mut tools, &disabled, true);
+        assert!(!tools.iter().any(|tool| tool.name == "skill"));
+        // 未注册（重名冲突）时不虚构工具。
+        ensure_skill_tool_visibility(&mut tools, &settings, false);
+        assert!(!tools.iter().any(|tool| tool.name == "skill"));
     }
 
     #[test]
