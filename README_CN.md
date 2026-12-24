@@ -148,13 +148,22 @@ npm run build
 
 ### Docker Compose
 
+预构建镜像已发布到 GHCR，无需本地构建，直接拉取即可：
+
 ```bash
+git clone https://github.com/yunper-wang/CyberStrikeAI.git
+cd CyberStrikeAI
 cp .env.example .env
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose logs -f cyberstrike-ai
 ```
 
-compose 配置支持本地 `slim` 构建，以及预装更多安全工具的 `kali` 目标。若使用预构建镜像，请在 `.env` 中将 `CSAI_IMAGE` 设置为可信镜像后执行 `docker compose pull && docker compose up -d`。默认数据持久化在 `./docker-data/`；由反向代理终止 TLS 时设置 `CYBERSTRIKE_HTTP=true`。
+然后访问 <https://127.0.0.1:8080/>（自签名证书，浏览器提示时继续即可）。首次启动日志会打印随机生成的 `admin` 密码。
+
+默认镜像为 `ghcr.io/yunper-wang/cyberstrikeai:slim`，含 `nmap` 等核心工具。如需全工具版 Kali 镜像，在 `.env` 中将 `CSAI_IMAGE` 改为 `ghcr.io/yunper-wang/cyberstrikeai:kali-kali`，再执行 `docker compose pull && docker compose up -d`。
+
+如需从源码本地构建，执行 `docker compose up -d --build`（默认 `slim` 目标；在 `.env` 中设置 `CSAI_DOCKER_TARGET=kali` 可构建 Kali 目标）。默认数据持久化在 `./docker-data/`；由反向代理终止 TLS 时设置 `CYBERSTRIKE_HTTP=true`。
 
 ## 配置说明
 

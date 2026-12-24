@@ -148,13 +148,22 @@ The build writes static assets to `web/static/app`, which `csai-server` serves d
 
 ### Docker Compose
 
+Prebuilt images are published to GHCR, so no local build is needed:
+
 ```bash
+git clone https://github.com/yunper-wang/CyberStrikeAI.git
+cd CyberStrikeAI
 cp .env.example .env
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose logs -f cyberstrike-ai
 ```
 
-The compose file supports a local `slim` build and a `kali` target with additional security tools. To use a prebuilt image, set `CSAI_IMAGE` in `.env` to an image you trust and run `docker compose pull && docker compose up -d`. Persistent data is stored under `./docker-data/` by default. Set `CYBERSTRIKE_HTTP=true` when TLS is terminated by a reverse proxy.
+Then open <https://127.0.0.1:8080/> (the certificate is self-signed, so continue past the browser warning). The first-startup logs print the randomly generated `admin` password.
+
+The default image is `ghcr.io/yunper-wang/cyberstrikeai:slim`, which includes core tools such as `nmap`. For the full-tools Kali image, set `CSAI_IMAGE=ghcr.io/yunper-wang/cyberstrikeai:kali-kali` in `.env`, then run `docker compose pull && docker compose up -d` again.
+
+To build locally from source instead, run `docker compose up -d --build` (the `slim` target by default; set `CSAI_DOCKER_TARGET=kali` in `.env` for the Kali target). Persistent data is stored under `./docker-data/` by default. Set `CYBERSTRIKE_HTTP=true` when TLS is terminated by a reverse proxy.
 
 ## Configuration
 
