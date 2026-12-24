@@ -34,6 +34,11 @@ pub struct ExternalMcpServerConfig {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub disabled: bool,
+    /// Accepted alias on input (`enabled: false` means disabled); never
+    /// persisted or echoed back — activation is normalized into
+    /// `external_mcp_enable` / `disabled` on save.
+    #[serde(rename = "enabled", default, skip_serializing)]
+    pub enabled_alias: Option<bool>,
     #[serde(rename = "autoApprove")]
     pub auto_approve: Vec<String>,
     pub max_retries: i64,
@@ -62,7 +67,7 @@ impl ExternalMcpServerConfig {
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.external_mcp_enable && !self.disabled
+        self.external_mcp_enable && !self.disabled && self.enabled_alias != Some(false)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -515,18 +520,33 @@ pub async fn get_external_mcp(
 static MCP_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Editing metadata must not change activation unless the request says so:
-/// omission of both fields preserves the previous state (a stopped server
-/// stays stopped), explicit `disabled: true` wins, and a brand-new server
-/// defaults to enabled.
+/// omission of every activation field preserves the previous state (a
+/// stopped server stays stopped) and a brand-new server defaults to
+/// enabled.
+///
+/// `enabled` is accepted as an alias of `external_mcp_enable`, so
+/// `enabled: false` disables just like `disabled: true`. When fields
+/// conflict, an explicit request to stop always wins over a request to
+/// start, in this order:
+/// 1. `disabled: true` — highest priority, stops the server;
+/// 2. `enabled: false` or `external_mcp_enable: false` — also stops it,
+///    even if the other enable field (or `disabled: false`) says start;
+/// 3. `enabled: true` or `external_mcp_enable: true` — starts it;
+/// 4. `disabled: false` alone — starts it;
+/// 5. no activation field — preserve the previous state (new: enabled).
 fn mcp_activation(
+    enabled_present: Option<bool>,
     enable_present: Option<bool>,
     disabled_present: Option<bool>,
     previous: Option<&ExternalMcpServerConfig>,
 ) -> bool {
-    if disabled_present == Some(true) {
+    if disabled_present == Some(true)
+        || enabled_present == Some(false)
+        || enable_present == Some(false)
+    {
         false
-    } else if let Some(enabled) = enable_present {
-        enabled
+    } else if enabled_present == Some(true) || enable_present == Some(true) {
+        true
     } else if let Some(disabled) = disabled_present {
         !disabled
     } else {
@@ -552,6 +572,7 @@ pub async fn upsert_external_mcp(
         .get("config")
         .cloned()
         .ok_or_else(|| ApiError::BadRequest("config is required".into()))?;
+    let enabled_present = raw_config.get("enabled").and_then(Value::as_bool);
     let enable_present = raw_config
         .get("external_mcp_enable")
         .and_then(Value::as_bool);
@@ -564,8 +585,15 @@ pub async fn upsert_external_mcp(
     expanded.validate().map_err(ApiError::BadRequest)?;
     let mut config = configured_servers(&state)?;
     let previous = config.servers.get(name);
-    cfg.external_mcp_enable = mcp_activation(enable_present, disabled_present, previous);
+    cfg.external_mcp_enable = mcp_activation(
+        enabled_present,
+        enable_present,
+        disabled_present,
+        previous,
+    );
     cfg.disabled = !cfg.external_mcp_enable;
+    // Normalized into the two fields above; do not carry the alias along.
+    cfg.enabled_alias = None;
     let launch = cfg.clone();
     config.servers.insert(name.to_owned(), cfg);
     persist_servers(&state, &config.servers)?;
@@ -890,16 +918,70 @@ mod tests {
     #[test]
     fn editing_stopped_external_mcp_does_not_restart_it() {
         // Shape emitted by the edit UI: enable fields omitted, metadata changed.
-        assert!(!mcp_activation(None, None, Some(&server(false))));
+        assert!(!mcp_activation(None, None, None, Some(&server(false))));
         // Editing a running server likewise keeps it running.
-        assert!(mcp_activation(None, None, Some(&server(true))));
+        assert!(mcp_activation(None, None, None, Some(&server(true))));
         // Brand-new servers default to enabled.
-        assert!(mcp_activation(None, None, None));
+        assert!(mcp_activation(None, None, None, None));
         // Explicit fields win over the previous state; disabled beats enable.
-        assert!(mcp_activation(Some(true), None, Some(&server(false))));
-        assert!(!mcp_activation(Some(false), None, Some(&server(true))));
-        assert!(!mcp_activation(None, Some(true), Some(&server(true))));
-        assert!(mcp_activation(None, Some(false), Some(&server(false))));
-        assert!(!mcp_activation(Some(true), Some(true), Some(&server(true))));
+        assert!(mcp_activation(None, Some(true), None, Some(&server(false))));
+        assert!(!mcp_activation(None, Some(false), None, Some(&server(true))));
+        assert!(!mcp_activation(None, None, Some(true), Some(&server(true))));
+        assert!(mcp_activation(None, None, Some(false), Some(&server(false))));
+        assert!(!mcp_activation(
+            None,
+            Some(true),
+            Some(true),
+            Some(&server(true))
+        ));
+    }
+
+    #[test]
+    fn enabled_false_disables_external_mcp_like_disabled_true() {
+        // Creating with `enabled: false` must not fall through to the
+        // new-server default of enabled (and must not try to connect).
+        assert!(!mcp_activation(Some(false), None, None, None));
+        // `enabled: true` starts a stopped server / keeps a new one enabled.
+        assert!(mcp_activation(Some(true), None, None, Some(&server(false))));
+        assert!(mcp_activation(Some(true), None, None, None));
+        // Stopping a running server via the alias.
+        assert!(!mcp_activation(Some(false), None, None, Some(&server(true))));
+    }
+
+    #[test]
+    fn conflicting_activation_fields_prefer_stopped() {
+        // disabled: true is the highest priority.
+        assert!(!mcp_activation(Some(true), Some(true), Some(true), None));
+        // enabled: false beats external_mcp_enable: true and disabled: false.
+        assert!(!mcp_activation(Some(false), Some(true), None, None));
+        assert!(!mcp_activation(Some(false), None, Some(false), None));
+        // external_mcp_enable: false beats enabled: true and disabled: false.
+        assert!(!mcp_activation(Some(true), Some(false), None, None));
+        assert!(!mcp_activation(None, Some(false), Some(false), None));
+        // Agreeing start fields start the server.
+        assert!(mcp_activation(Some(true), Some(true), Some(false), None));
+        assert!(mcp_activation(
+            Some(true),
+            None,
+            Some(false),
+            Some(&server(false))
+        ));
+    }
+
+    #[test]
+    fn enabled_alias_in_stored_config_disables_without_being_persisted() {
+        // Hand-written/imported config carrying only `enabled: false`
+        // (plus a stale enable flag) must read as disabled, e.g. so the
+        // background reconciler does not connect to it.
+        let cfg: ExternalMcpServerConfig = serde_json::from_value(json!({
+            "type": "http",
+            "url": "http://127.0.0.1:9/mcp",
+            "external_mcp_enable": true,
+            "enabled": false
+        }))
+        .expect("parse config with enabled alias");
+        assert!(!cfg.enabled());
+        let stored = serde_json::to_value(&cfg).expect("serialize config");
+        assert!(stored.get("enabled").is_none(), "{stored}");
     }
 }

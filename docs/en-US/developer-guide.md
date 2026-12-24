@@ -86,7 +86,7 @@ Tools requiring internal state or structured protocols should implement `ToolExe
 
 Async Runs create a row in `agent_async_runs` and append events to `agent_run_events`:
 
-- `Idempotency-Key` replays identical requests and returns `409` for a reused key with a different request.
+- `Idempotency-Key` is required (1–200 bytes; missing or invalid keys return `400`); it replays identical requests and returns `409` for a reused key with a different request.
 - Startup marks stale `accepted/running/waiting` rows as `interrupted`.
 - Status and event APIs replay persisted data after eviction or restart.
 - Terminal states are `completed`, `cancelled`, `failed`, `timeout`, and `interrupted`.

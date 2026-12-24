@@ -89,7 +89,7 @@ Runtime 位于 `rust/crates/agent-runtime`：
 
 异步 Run 在创建时写入 `agent_async_runs`，事件写入 `agent_run_events`：
 
-- 请求可带 `Idempotency-Key`；同键同请求返回原 Run，同键不同请求返回 `409`。
+- 请求必须带 `Idempotency-Key`（1–200 字节，缺失或无效返回 `400`）；同键同请求返回原 Run，同键不同请求返回 `409`。
 - 服务启动时把遗留的 `accepted/running/waiting` 状态改为 `interrupted`。
 - 内存 Run 被淘汰或进程重启后，状态与事件接口从 SQLite 回放。
 - 最终状态保存为 `completed`、`cancelled`、`failed`、`timeout` 或 `interrupted`。

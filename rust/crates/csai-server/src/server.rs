@@ -42,7 +42,12 @@ use crate::vulnerabilities::{Vulnerability, VulnerabilityFilter, VulnerabilityUp
 #[derive(Clone)]
 pub struct AppState {
     pub shared: Arc<SharedState>,
-    pub runtime: RuntimeService,
+    // Arc: axum clones the state for every route when layers/with_state are
+    // applied and again per request (middleware + handler extractors).
+    // RuntimeService owns the full tool-spec catalog (~0.7MB deep clone);
+    // holding it by value made router() construction allocate ~1GB and
+    // retain a copy per route. Cloning AppState must stay O(1).
+    pub runtime: Arc<RuntimeService>,
 }
 
 #[derive(Clone)]
@@ -64,7 +69,7 @@ pub struct SharedState {
     pub plugin_runtime: Arc<crate::plugin::PluginRuntimeState>,
     pub robot_runtime: Arc<crate::robot::RobotRuntime>,
     pub system_update_runtime: Arc<crate::system_update_api::SystemUpdateRuntimeState>,
-    pub runtime: Arc<OnceLock<RuntimeService>>,
+    pub runtime: Arc<OnceLock<Arc<RuntimeService>>>,
 }
 
 impl Deref for AppState {
@@ -169,16 +174,18 @@ impl AppState {
             ),
             runtime: Arc::new(OnceLock::new()),
         });
-        let runtime = RuntimeService::new(
-            &shared.config,
-            shared.db.clone(),
-            shared.config_document.clone(),
-            shared.tool_guard.clone(),
-            shared.web_search.clone(),
-            shared.external_mcp.clone(),
-            shared.clone(),
-        )
-        .await?;
+        let runtime = Arc::new(
+            RuntimeService::new(
+                &shared.config,
+                shared.db.clone(),
+                shared.config_document.clone(),
+                shared.tool_guard.clone(),
+                shared.web_search.clone(),
+                shared.external_mcp.clone(),
+                shared.clone(),
+            )
+            .await?,
+        );
         let _ = shared.runtime.set(runtime.clone());
         let state = Self { shared, runtime };
         crate::deep_assessment_runtime::resume_running_tasks(state.clone());
@@ -2470,6 +2477,39 @@ mod runtime_path_migration_tests {
             fs::read_to_string(legacy_plantask.join("conflict.json")).unwrap(),
             "legacy"
         );
+    }
+
+    #[tokio::test]
+    async fn app_state_clones_share_runtime_service() {
+        // Regression guard for the ~1GB router() blowup: axum clones the
+        // state per route (layers/with_state) and per request, so cloning
+        // AppState must share, not deep-copy, the runtime/tool catalog.
+        let temporary = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.database.path = temporary
+            .path()
+            .join("conversations.db")
+            .to_string_lossy()
+            .into_owned();
+        config.agent.workspace_root_dir = temporary
+            .path()
+            .join("workspace")
+            .to_string_lossy()
+            .into_owned();
+        config.security.tools_dir = temporary
+            .path()
+            .join("tools")
+            .to_string_lossy()
+            .into_owned();
+        let state = AppState::new(config).await.unwrap();
+        let clones: Vec<AppState> = (0..64).map(|_| state.clone()).collect();
+        for clone in &clones {
+            assert!(Arc::ptr_eq(&clone.shared, &state.shared));
+            assert!(Arc::ptr_eq(&clone.runtime, &state.runtime));
+        }
+        // Building the full router must not retain a state copy per route
+        // beyond the shared Arcs.
+        let _router = router(state);
     }
 
     #[test]

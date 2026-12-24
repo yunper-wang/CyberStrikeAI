@@ -1467,6 +1467,15 @@ impl AgentRuntime {
                 .conversation_locks
                 .lock()
                 .expect("conversation lock mutex poisoned");
+            // Reclaim locks nobody holds or waits on (strong count 1 means
+            // only this map references them; holders/waiters clone the Arc
+            // before awaiting). Without this the map grew by one entry per
+            // conversation for the life of the process.
+            if locks.len() > 1024 {
+                locks.retain(|id, lock| {
+                    id == conversation_id || Arc::strong_count(lock) > 1
+                });
+            }
             locks
                 .entry(conversation_id.to_owned())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))

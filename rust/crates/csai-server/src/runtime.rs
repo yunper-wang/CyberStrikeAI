@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::config::{
-    AiChannelConfig, AiReasoningConfig, AppConfig, LongTermMemoryConfig, OpenAiConfig,
+    AiChannelConfig, AiConfig, AiReasoningConfig, AppConfig, LongTermMemoryConfig, OpenAiConfig,
 };
 use crate::db::{AgentRunRecord, Database, DatabaseError};
 
@@ -127,7 +127,10 @@ pub struct RuntimeService {
     memory_config: LongTermMemoryConfig,
     config_directory: PathBuf,
     workspace_root: PathBuf,
-    tools: Vec<ToolSpec>,
+    // Arc slice: the catalog is immutable after construction and ~0.7MB
+    // deep; cloning RuntimeService (per route at router build, per
+    // request via AppState, per business-tool call) must not copy it.
+    tools: Arc<[ToolSpec]>,
     timeout: Option<Duration>,
     max_turns: u32,
     evidence_store: Arc<JsonlEvidenceStore>,
@@ -657,7 +660,7 @@ impl RuntimeService {
             memory_config: config.memory.clone(),
             config_directory: config_directory.to_path_buf(),
             workspace_root,
-            tools: tool_specs,
+            tools: tool_specs.into(),
             timeout,
             max_turns: config.agent.max_iterations.max(1),
             evidence_store,
@@ -1143,16 +1146,30 @@ impl RuntimeService {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
+        // Channels are resolved from the live configuration document (the
+        // same shared document PUT /api/config and POST /api/config/apply
+        // replace), so adding, editing, deleting or re-defaulting a
+        // channel takes effect on the next conversation without a
+        // restart. The startup snapshot below is only a fallback for a
+        // document whose ai/openai sections no longer parse.
+        let live = self.live_channel_selection();
+        let (channels, default_channel, fallback_model) = match &live {
+            Some(live) => (
+                &live.channels,
+                live.default_channel.as_ref(),
+                &live.fallback_model,
+            ),
+            None => (&self.channels, self.default_channel.as_ref(), &self.model),
+        };
         let (mut model, reasoning) = if let Some(channel_id) = requested_channel {
-            let configured = self
-                .channels
+            let configured = channels
                 .get(channel_id)
                 .ok_or_else(|| RuntimeServiceError::UnknownChannel(channel_id.to_owned()))?;
             (configured.model.clone(), configured.reasoning.clone())
-        } else if let Some((_, configured)) = self.default_channel.as_ref() {
+        } else if let Some((_, configured)) = default_channel {
             (configured.model.clone(), configured.reasoning.clone())
         } else {
-            (self.model.clone(), AiReasoningConfig::default())
+            (fallback_model.clone(), AiReasoningConfig::default())
         };
         // Apply the per-call model override first so model-specific
         // reasoning rules evaluate the model actually being called.
@@ -1163,6 +1180,21 @@ impl RuntimeService {
         }
         apply_reasoning_settings(&mut model, &reasoning, request.reasoning.as_ref())?;
         Ok(model)
+    }
+
+    /// Channel table derived from the current configuration document, or
+    /// `None` when its ai/openai sections do not parse (callers then fall
+    /// back to the startup snapshot). Only those two sections are cloned
+    /// out of the shared document, never the whole document.
+    fn live_channel_selection(&self) -> Option<LiveChannelSelection> {
+        let (ai, openai) = {
+            let document = self.config_document.read().ok()?;
+            (
+                document.get("ai").cloned(),
+                document.get("openai").cloned(),
+            )
+        };
+        channel_selection_from_sections(ai, openai)
     }
 
     pub async fn chat(
@@ -1213,7 +1245,7 @@ impl RuntimeService {
             .collect::<Vec<_>>();
         let spec = MissionSpec::new(mission_id, request.objective, self.model.clone())
             .with_criteria(criteria)
-            .with_tools(self.tools.clone())
+            .with_tools(self.tools.iter().cloned().collect())
             .with_max_turns(request.max_turns.unwrap_or(self.max_turns))
             .with_max_repair_rounds(request.max_repair_rounds.unwrap_or(2))
             .with_max_review_attempts(request.max_review_attempts.unwrap_or(2));
@@ -2232,10 +2264,13 @@ impl RuntimeService {
         project_id: Option<&str>,
         conversation_id: &str,
     ) -> Result<agent_core::ToolResult, String> {
-        let mut specs = self.tools.clone();
-        specs.extend(self.runtime_tools.external_specs().await);
-        let spec = specs
+        // Borrow the catalog instead of cloning ~0.7MB of specs per call;
+        // search order (internal first, then external) is unchanged.
+        let external_specs = self.runtime_tools.external_specs().await;
+        let spec = self
+            .tools
             .iter()
+            .chain(external_specs.iter())
             .find(|spec| spec.name == name)
             .ok_or_else(|| format!("unknown tool: {name}"))?;
         agent_tools::validate_arguments(spec, &arguments).map_err(|error| error.to_string())?;
@@ -2730,10 +2765,50 @@ fn request_fingerprint(request: &ChatRequest) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+struct LiveChannelSelection {
+    channels: BTreeMap<String, ConfiguredChannel>,
+    default_channel: Option<(String, ConfiguredChannel)>,
+    fallback_model: ModelSpec,
+}
+
+/// Build the channel table from the document's `ai` / `openai` sections.
+/// A missing section means "no channels configured" (so a channel deleted
+/// via config apply stops resolving); a section that fails to parse
+/// returns `None` so the caller can fall back to the startup snapshot
+/// instead of failing every conversation.
+fn channel_selection_from_sections(
+    ai: Option<serde_yaml::Value>,
+    openai: Option<serde_yaml::Value>,
+) -> Option<LiveChannelSelection> {
+    let ai: AiConfig = match ai {
+        Some(value) => serde_yaml::from_value(value).ok()?,
+        None => AiConfig::default(),
+    };
+    let openai: OpenAiConfig = match openai {
+        Some(value) => serde_yaml::from_value(value).ok()?,
+        None => OpenAiConfig::default(),
+    };
+    let channels = configured_channels_from_ai(&ai);
+    let default_channel = default_channel_from_ai(&ai, &channels);
+    let fallback_model =
+        if !openai.api_key.trim().is_empty() || !openai.model.trim().is_empty() {
+            model_from_openai(&openai)
+        } else {
+            ModelSpec::new("echo", "echo")
+        };
+    Some(LiveChannelSelection {
+        channels,
+        default_channel,
+        fallback_model,
+    })
+}
+
 fn configured_channels(config: &AppConfig) -> BTreeMap<String, ConfiguredChannel> {
-    config
-        .ai
-        .channels
+    configured_channels_from_ai(&config.ai)
+}
+
+fn configured_channels_from_ai(ai: &AiConfig) -> BTreeMap<String, ConfiguredChannel> {
+    ai.channels
         .iter()
         .map(|(id, channel)| {
             (
@@ -2751,7 +2826,14 @@ fn default_channel(
     config: &AppConfig,
     channels: &BTreeMap<String, ConfiguredChannel>,
 ) -> Option<(String, ConfiguredChannel)> {
-    let preferred = config.ai.default_channel.trim();
+    default_channel_from_ai(&config.ai, channels)
+}
+
+fn default_channel_from_ai(
+    ai: &AiConfig,
+    channels: &BTreeMap<String, ConfiguredChannel>,
+) -> Option<(String, ConfiguredChannel)> {
+    let preferred = ai.default_channel.trim();
     if !preferred.is_empty()
         && let Some(channel) = channels.get(preferred)
     {
@@ -3248,13 +3330,72 @@ mod tests {
     use super::{
         ChatAttachment, ChatReasoningRequest, ChatRequest, MultiAgentSettings,
         RuntimeTurnState, VULNERABILITY_PERSISTENCE_PROTOCOL, add_orchestration_tools,
-        apply_reasoning_settings, apply_role_tool_allowlist, ensure_skill_tool_visibility,
-        message_with_attachments, normalized_orchestration_mode, orchestration_prompt,
-        parse_skills_settings, persist_runtime_tool_event, tool_search_always_visible,
+        apply_reasoning_settings, apply_role_tool_allowlist, channel_selection_from_sections,
+        ensure_skill_tool_visibility, message_with_attachments, normalized_orchestration_mode,
+        orchestration_prompt, parse_skills_settings, persist_runtime_tool_event,
+        tool_search_always_visible,
     };
     use crate::config::AiReasoningConfig;
     use crate::db::Database;
     use agent_core::ModelSpec;
+
+    #[test]
+    fn live_channel_selection_reflects_config_add_edit_delete_and_default() {
+        let section = |yaml: &str| {
+            Some(serde_yaml::from_str::<serde_yaml::Value>(yaml).expect("yaml section"))
+        };
+        // A channel added after startup resolves immediately.
+        let selection = channel_selection_from_sections(
+            section(
+                "default_channel: primary\nchannels:\n  primary:\n    provider: echo\n    model: echo\n  hot:\n    provider: echo\n    model: hot-model\n",
+            ),
+            None,
+        )
+        .expect("selection");
+        assert_eq!(selection.channels["hot"].model.model, "hot-model");
+        assert_eq!(
+            selection.default_channel.as_ref().map(|(id, _)| id.as_str()),
+            Some("primary")
+        );
+        // Editing the model and re-defaulting is picked up on re-read.
+        let selection = channel_selection_from_sections(
+            section(
+                "default_channel: hot\nchannels:\n  primary:\n    provider: echo\n    model: echo\n  hot:\n    provider: echo\n    model: edited-model\n",
+            ),
+            None,
+        )
+        .expect("selection");
+        assert_eq!(selection.channels["hot"].model.model, "edited-model");
+        assert_eq!(
+            selection
+                .default_channel
+                .as_ref()
+                .map(|(_, channel)| channel.model.model.as_str()),
+            Some("edited-model")
+        );
+        // Deleting a channel stops it resolving; no channels at all falls
+        // back to the legacy openai section, then to echo.
+        let selection = channel_selection_from_sections(
+            section("default_channel: primary\nchannels:\n  primary:\n    provider: echo\n    model: echo\n"),
+            None,
+        )
+        .expect("selection");
+        assert!(!selection.channels.contains_key("hot"));
+        let selection = channel_selection_from_sections(
+            None,
+            section("provider: echo\nmodel: legacy-model\n"),
+        )
+        .expect("selection");
+        assert!(selection.channels.is_empty());
+        assert_eq!(selection.fallback_model.model, "legacy-model");
+        let selection = channel_selection_from_sections(None, None).expect("selection");
+        assert_eq!(selection.fallback_model.provider, "echo");
+        // An unparsable section signals fallback to the startup snapshot.
+        assert!(
+            channel_selection_from_sections(section("channels: [not, a, mapping]\n"), None)
+                .is_none()
+        );
+    }
 
     #[test]
     fn chat_request_accepts_the_frontend_camel_case_contract() {

@@ -721,27 +721,34 @@ pub(super) async fn start_runtime_run(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     require(&authenticated.0, "agent:execute")?;
     require(&authenticated.0, "chat:write")?;
+    // Required by the async conversation API contract (docs and the Go
+    // implementation both reject a missing key): without it a retried
+    // submission cannot be recognized as a replay.
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .map(|value| {
+            value
+                .to_str()
+                .map(|value| value.trim().to_owned())
+                .map_err(|_| ApiError::BadRequest("Idempotency-Key must be valid UTF-8".into()))
+        })
+        .transpose()?
+        .filter(|key| !key.is_empty() && key.len() <= 200)
+        .ok_or_else(|| {
+            ApiError::BadRequest("Idempotency-Key must contain 1-200 bytes".into())
+        })?;
     if let Some(conversation_id) = payload.conversation_id.as_deref()
         && !conversation_id.is_empty()
     {
         ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
     }
     prepare_runtime_chat_request(&state, &authenticated, &mut payload).await?;
-    let idempotency_key = headers
-        .get("idempotency-key")
-        .map(|value| {
-            value
-                .to_str()
-                .map(str::to_owned)
-                .map_err(|_| ApiError::BadRequest("Idempotency-Key must be valid UTF-8".into()))
-        })
-        .transpose()?;
     match state
         .runtime
         .start_chat_idempotent(
             &authenticated.0.user.id,
             payload,
-            idempotency_key.as_deref(),
+            Some(idempotency_key.as_str()),
         )
         .await?
     {

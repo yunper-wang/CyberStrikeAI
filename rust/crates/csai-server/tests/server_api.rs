@@ -1172,12 +1172,13 @@ async fn async_run_streams_events_and_lists_real_tools() {
     assert!(names.contains(&"grep"));
     assert!(!names.contains(&"shell"));
 
-    let (status, started) = call(
+    let (status, _, started) = call_with_headers(
         &app,
         Method::POST,
         "/api/runtime/runs",
-        Some(&token),
+        &token,
         Some(json!({ "message": "异步运行" })),
+        &[("Idempotency-Key", "async-run-stream-test")],
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
@@ -1238,6 +1239,36 @@ async fn rust_runtime_executes_yaml_tool_recipes() {
 async fn runtime_runs_are_idempotent_and_recover_interrupted_receipts() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
+
+    // The key is required on every async submission alias: missing,
+    // blank, or overlong keys are rejected with 400 and create no run.
+    for uri in ["/api/agent/runs", "/api/multi-agent/runs", "/api/runtime/runs"] {
+        let (status, error) = call(
+            &app,
+            Method::POST,
+            uri,
+            Some(&token),
+            Some(json!({ "message": "缺少幂等键" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {error}");
+        assert!(error.to_string().contains("Idempotency-Key"), "{error}");
+    }
+    let overlong = "k".repeat(201);
+    for bad_key in ["   ", overlong.as_str()] {
+        let (status, _, error) = call_with_headers(
+            &app,
+            Method::POST,
+            "/api/agent/runs",
+            &token,
+            Some(json!({ "message": "无效幂等键" })),
+            &[("Idempotency-Key", bad_key)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("Idempotency-Key"), "{error}");
+    }
+
     let key = uuid::Uuid::new_v4().to_string();
     let payload = json!({ "message": "持久化幂等运行" });
     let (status, _, started) = call_with_headers(
@@ -3085,6 +3116,113 @@ async fn config_ai_channel_create_edit_delete_persists_without_dropping_secrets(
     let stored = std::fs::read_to_string(config_path).expect("stored config");
     assert!(stored.contains("manual-model"));
     assert!(stored.contains("fixture-backup-key"));
+}
+
+#[tokio::test]
+async fn config_ai_channel_hot_update_applies_to_chat_without_restart() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    // Add a channel after startup, then apply: the very next conversation
+    // must resolve it instead of failing with "channel was not found".
+    let (status, created) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai_channel": {
+                "create": true,
+                "channel_id": "hot",
+                "name": "热更新通道",
+                "provider": "echo",
+                "model": "echo"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, applied) = call(
+        &app,
+        Method::POST,
+        "/api/config/apply",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    let (status, chat) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/chat",
+        Some(&token),
+        Some(json!({ "message": "hot channel", "aiChannelId": "hot" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    assert_eq!(chat["assistantMessage"]["content"], "hot channel");
+
+    // Editing the channel and making it the default also applies live:
+    // a conversation without an explicit channel uses it.
+    let (status, edited) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai_channel": {
+                "channel_id": "hot",
+                "model": "echo-edited",
+                "make_default": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let (status, chat) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/chat",
+        Some(&token),
+        Some(json!({ "message": "default hot channel" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    assert_eq!(chat["assistantMessage"]["content"], "default hot channel");
+
+    // Deleting the channel (after restoring the default) stops it
+    // resolving, again without a restart.
+    let (status, restored) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({"ai_channel": {"channel_id": "primary", "make_default": true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    let (status, deleted) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({"ai_channel": {"channel_id": "hot", "delete": true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let (status, error) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/chat",
+        Some(&token),
+        Some(json!({ "message": "deleted channel", "aiChannelId": "hot" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error.to_string().contains("requested model channel was not found: hot"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -5682,6 +5820,107 @@ async fn external_mcp_manages_lifecycle_and_trust_baseline() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    // Creating with `enabled: false` must land disabled (not enabled and
+    // connecting), exactly like `disabled: true`.
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        "/api/external-mcp/disabled-one",
+        Some(&token),
+        Some(json!({
+            "config": {
+                "type": "http",
+                "url": format!("http://{address}/mcp"),
+                "description": "Created disabled via enabled alias",
+                "enabled": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        "/api/external-mcp/disabled-one",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["status"], "disabled", "{detail}");
+    assert_eq!(detail["config"]["external_mcp_enable"], false, "{detail}");
+    assert_eq!(detail["config"]["disabled"], true, "{detail}");
+    assert!(detail["config"].get("enabled").is_none(), "{detail}");
+
+    // Conflicting fields prefer stopped: enabled:false beats
+    // external_mcp_enable:true, and disabled:true beats enabled:true.
+    for config in [
+        json!({
+            "type": "http",
+            "url": format!("http://{address}/mcp"),
+            "enabled": false,
+            "external_mcp_enable": true
+        }),
+        json!({
+            "type": "http",
+            "url": format!("http://{address}/mcp"),
+            "enabled": true,
+            "disabled": true
+        }),
+    ] {
+        let (status, body) = call(
+            &app,
+            Method::PUT,
+            "/api/external-mcp/disabled-one",
+            Some(&token),
+            Some(json!({ "config": config })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, detail) = call(
+            &app,
+            Method::GET,
+            "/api/external-mcp/disabled-one",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["status"], "disabled", "{detail}");
+    }
+
+    // Editing the stopped server without activation fields keeps it stopped.
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        "/api/external-mcp/disabled-one",
+        Some(&token),
+        Some(json!({
+            "config": {
+                "type": "http",
+                "url": format!("http://{address}/mcp"),
+                "description": "Edited while disabled via alias"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        "/api/external-mcp/disabled-one",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["status"], "disabled", "{detail}");
+    assert_eq!(
+        detail["config"]["description"], "Edited while disabled via alias",
+        "{detail}"
+    );
     server.abort();
 }
 
