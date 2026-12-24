@@ -2,7 +2,7 @@
 # or build locally from source (docker compose up -d --build).
 services:
   cyberstrike-ai:
-    image: ${CSAI_IMAGE:-ghcr.io/yunper-wang/cyberstrikeai:latest}
+    image: ${CSAI_IMAGE:-ghcr.io/yunper-wang/cyberstrikeai:slim}
     build:
       context: .
       dockerfile: Dockerfile
