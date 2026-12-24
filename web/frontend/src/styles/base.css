@@ -1240,3 +1240,21 @@ button.row-line:active, .chat-sess:active, .tab:active,
     scroll-behavior: auto !important;
   }
 }
+
+/* 移动端命中区：窄屏下交互控件至少 44px（WCAG 2.5.8 / 平台 HIG）。
+   桌面密度（28–36px）在手机上点不准，mobile-tap-audit 实测全站 tiny。
+   只放大命中盒，不改字号；表格行内小按钮同样适用，避免误触相邻行。 */
+@media (max-width: 900px) {
+  button[class], [role='button'], [role='tab'], [role='menuitem'],
+  select, input:not([type='checkbox']):not([type='radio']):not([type='hidden']) {
+    min-height: 44px !important;
+  }
+  .icon-btn, .bell-btn, .user-chip, .topbar-search,
+  .chat-attach-btn, .chat-send-btn, .dt-page-btn {
+    min-width: 44px !important;
+  }
+  .nav-item, .settings-nav-item, .palette-item, .cap-row, .tab {
+    min-height: 44px !important;
+  }
+  .switch-wrap, .collapse-btn, .user-chip { min-height: 44px !important; }
+}

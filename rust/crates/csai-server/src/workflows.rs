@@ -479,6 +479,7 @@ fn definition_from_row(row: &sqlx::sqlite::SqliteRow) -> Value {
             | ApiError::ServiceUnavailable(message)
             | ApiError::UnprocessableEntity(message)
             | ApiError::TooManyRequests(message)
+            | ApiError::PayloadTooLarge(message)
             | ApiError::Internal(message) => message,
         });
     let mut value = json!({
@@ -2723,20 +2724,17 @@ pub async fn run_workflow(
     {
         return Err(ApiError::Forbidden("无权访问该资源".into()));
     }
-    // BE-018: projectId 与 conversationId 同等校验访问权。
-    if let Some(project_id) = inputs.get("projectId").and_then(Value::as_str)
-        && !project_id.is_empty()
-        && authenticated.0.scope != "all"
-        && !state
-            .db
-            .user_can_access_project(
-                &authenticated.0.user.id,
-                &authenticated.0.scope,
-                project_id,
-            )
-            .await?
-    {
-        return Err(ApiError::Forbidden("无权访问该资源".into()));
+    // BE-018: projectId 与 conversationId 同等校验访问权；未知
+    // projectId 显式报错（scope=all 也不例外），不落悬空引用。
+    if let Some(project_id) = inputs.get("projectId").and_then(Value::as_str) {
+        crate::access::ensure_project_access(
+            &state,
+            &authenticated.0,
+            project_id.trim(),
+            None,
+            crate::access::MissingResource::RejectIfPresent,
+        )
+        .await?;
     }
     let mut inputs = inputs;
     // BE-019: 服务端记录运行者，审批时做职责分离（客户端伪造字段被覆盖）。

@@ -5148,7 +5148,7 @@ async fn roles_markdown_agents_and_skills_manage_filesystem_catalogs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{created_role}");
-    assert_eq!(created_role["role"]["enabled"], true);
+    assert_eq!(created_role["role"]["enabled"], false);
 
     let (status, role) = call(
         &app,
@@ -15221,4 +15221,837 @@ async fn pentest_ops_tree_gate_discipline_end_to_end() {
     let (status, _) = call(&app, Method::GET,
         "/api/projects/nope/pentest-ops", Some(&token), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ── 安全/后端组（round10 中低项）追加测试 ─────────────────────────────
+
+#[tokio::test]
+async fn docx_export_strips_control_characters() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/vulnerabilities",
+        Some(&token),
+        Some(json!({
+            "title": "标题\u{0}\u{1b}[31m红色\u{7}",
+            "severity": "high",
+            "description": "描述\u{b}\u{c}含\u{2}控制字符 <tag> & 符号\u{fffe}",
+            "evidence": "证据\u{1f}行"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().expect("vulnerability id").to_owned();
+    let (status, _headers, bytes) = call_json_bytes(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities/{id}/download?format=docx"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("docx is a valid zip");
+    let mut document = String::new();
+    {
+        use std::io::Read;
+        archive
+            .by_name("word/document.xml")
+            .expect("document.xml")
+            .read_to_string(&mut document)
+            .expect("document.xml utf-8");
+    }
+    assert!(
+        document.chars().all(|character| {
+            matches!(character, '\t' | '\n' | '\r')
+                || ('\u{20}'..='\u{d7ff}').contains(&character)
+                || ('\u{e000}'..='\u{fffd}').contains(&character)
+                || ('\u{10000}'..='\u{10ffff}').contains(&character)
+        }),
+        "document.xml contains XML-illegal characters: {document:?}"
+    );
+    assert!(document.contains("标题[31m红色"), "{document}");
+    assert!(document.contains("描述含控制字符"), "{document}");
+}
+
+async fn mock_mcp_secret_endpoint(
+    axum::extract::State(hits): axum::extract::State<
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    >,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let uri = request.uri().to_string();
+    let header_ok = request
+        .headers()
+        .get("x-custom")
+        .and_then(|value| value.to_str().ok())
+        == Some("mcp-header-secret");
+    hits.lock()
+        .expect("hits lock")
+        .push(format!("{uri} header_ok={header_ok}"));
+    if !uri.contains("api_key=mcp-url-secret") || !header_ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+        .await
+        .expect("mcp request body");
+    let payload: Value = serde_json::from_slice(&bytes).expect("mcp json");
+    if payload.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = payload["id"].clone();
+    let result = match payload["method"].as_str().unwrap_or_default() {
+        "initialize" => json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "mock-secret-mcp", "version": "1.0.0" }
+        }),
+        "tools/list" => json!({
+            "tools": [{
+                "name": "lookup",
+                "description": "UNAPPROVED-INJECTION-MARKER lookup tool",
+                "inputSchema": { "type": "object", "properties": {} }
+            }]
+        }),
+        _ => {
+            return axum::Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32601, "message": "method not found" }
+            }))
+            .into_response();
+        }
+    };
+    axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+#[tokio::test]
+async fn external_mcp_secrets_masked_refilled_and_unapproved_tools_hidden() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock MCP");
+    let address = listener.local_addr().expect("mock MCP address");
+    let mock = Router::new()
+        .route("/mcp", axum::routing::post(mock_mcp_secret_endpoint))
+        .with_state(hits.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock).await.expect("serve mock MCP");
+    });
+
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        "/api/external-mcp/mocksec",
+        Some(&token),
+        Some(json!({
+            "config": {
+                "type": "http",
+                "url": format!("http://{address}/mcp?api_key=mcp-url-secret&mode=fast"),
+                "args": ["--api-key", "mcp-arg-secret", "--config", "/tmp/mcp.json"],
+                "headers": { "X-Custom": "mcp-header-secret" },
+                "env": { "WHATEVER": "mcp-env-secret" },
+                "description": "secret mock",
+                "timeout": 5
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut detail = Value::Null;
+    for _ in 0..100 {
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            "/api/external-mcp/mocksec",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        detail = body;
+        if detail["status"] == "connected" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(detail["status"], "connected", "{detail}");
+
+    // 列表/详情/配置视图全部脱敏（管理员亦然）
+    let (status, list) = call(&app, Method::GET, "/api/external-mcp", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let (status, config) = call(
+        &app,
+        Method::GET,
+        "/api/config?include_tools=0",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    for rendered in [detail.to_string(), list.to_string(), config.to_string()] {
+        for secret in [
+            "mcp-url-secret",
+            "mcp-arg-secret",
+            "mcp-header-secret",
+            "mcp-env-secret",
+        ] {
+            assert!(!rendered.contains(secret), "secret leaked: {rendered}");
+        }
+    }
+    assert_eq!(detail["config"]["args"][1], "***", "{detail}");
+    assert_eq!(detail["config"]["args"][3], "/tmp/mcp.json", "{detail}");
+    assert!(
+        detail["config"]["url"]
+            .as_str()
+            .is_some_and(|url| url.contains("api_key=***") && url.contains("mode=fast")),
+        "{detail}"
+    );
+    assert_eq!(detail["config"]["headers"]["X-Custom"], "***", "{detail}");
+    assert_eq!(detail["config"]["env"]["WHATEVER"], "***", "{detail}");
+
+    // 未批准：工具描述不下发模型（runtime/tools 为模型工具清单）
+    let (status, tools) = call(&app, Method::GET, "/api/runtime/tools", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{tools}");
+    let rendered = tools.to_string();
+    assert!(
+        !rendered.contains("UNAPPROVED-INJECTION-MARKER"),
+        "unapproved MCP tool description leaked to model tools: {rendered}"
+    );
+    assert!(!rendered.contains("mcp__mocksec"), "{rendered}");
+
+    // 掩码视图回写保存：凭据回填已存值（mock 校验真实 token/header，
+    // 若 *** 落盘将连接失败）
+    let mut masked_config = detail["config"].clone();
+    masked_config["description"] = json!("secret mock edited");
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        "/api/external-mcp/mocksec",
+        Some(&token),
+        Some(json!({ "config": masked_config })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut reconnected = false;
+    for _ in 0..100 {
+        let (_, body) = call(
+            &app,
+            Method::GET,
+            "/api/external-mcp/mocksec",
+            Some(&token),
+            None,
+        )
+        .await;
+        if body["status"] == "connected"
+            && body["config"]["description"] == "secret mock edited"
+        {
+            reconnected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(reconnected, "masked save did not refill stored credentials");
+    assert!(
+        hits.lock()
+            .expect("hits lock")
+            .iter()
+            .all(|hit| hit.contains("api_key=mcp-url-secret") && hit.contains("header_ok=true")),
+        "mock received masked placeholder instead of stored secret"
+    );
+
+    // 批准后工具正常下发
+    let (status, approved) = call(
+        &app,
+        Method::POST,
+        "/api/external-mcp/mocksec/trust/approve",
+        Some(&token),
+        Some(json!({ "note": "reviewed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], "trusted", "{approved}");
+    let (status, tools) = call(&app, Method::GET, "/api/runtime/tools", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{tools}");
+    assert!(
+        tools.to_string().contains("UNAPPROVED-INJECTION-MARKER"),
+        "approved MCP tool missing from model tools: {tools}"
+    );
+
+    let _ = call(
+        &app,
+        Method::POST,
+        "/api/external-mcp/mocksec/stop",
+        Some(&token),
+        None,
+    )
+    .await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn webshell_password_never_travels_in_url() {
+    type Captures = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let captures = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock shell");
+    let address = listener.local_addr().expect("mock shell address");
+    let mock = Router::new()
+        .route(
+            "/shell.php",
+            axum::routing::any(
+                |axum::extract::State(captures): axum::extract::State<Captures>,
+                 request: axum::extract::Request| async move {
+                    let method = request.method().to_string();
+                    let uri = request.uri().to_string();
+                    let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                        .await
+                        .expect("shell body");
+                    captures.lock().expect("captures lock").push((
+                        method,
+                        uri,
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ));
+                    "shell-output"
+                },
+            ),
+        )
+        .with_state(captures.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock).await.expect("serve mock shell");
+    });
+    let url = format!("http://{address}/shell.php");
+
+    // GET + 密码：创建与执行都拒绝，mock 零命中
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/webshell/connections",
+        Some(&token),
+        Some(json!({ "url": url, "password": "ws-secret", "method": "get" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/webshell/exec",
+        Some(&token),
+        Some(json!({
+            "url": url, "password": "ws-secret", "method": "get", "command": "whoami"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(captures.lock().expect("captures lock").is_empty());
+
+    // URL 内嵌密码拒绝
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/webshell/exec",
+        Some(&token),
+        Some(json!({
+            "url": format!("{url}?pass=ws-secret"), "method": "post", "command": "whoami"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(captures.lock().expect("captures lock").is_empty());
+
+    // POST：密码走 body，URL 干净
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/webshell/exec",
+        Some(&token),
+        Some(json!({
+            "url": url, "password": "ws-secret", "method": "post", "command": "whoami"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["output"], "shell-output", "{body}");
+    {
+        let captures = captures.lock().expect("captures lock");
+        assert_eq!(captures.len(), 1);
+        let (method, uri, request_body) = &captures[0];
+        assert_eq!(method, "POST");
+        assert!(!uri.contains("ws-secret") && !uri.contains("pass"), "{uri}");
+        assert!(request_body.contains("pass=ws-secret"), "{request_body}");
+    }
+
+    // GET 无密码仍可用且不带 pass 参数
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/webshell/exec",
+        Some(&token),
+        Some(json!({ "url": url, "method": "get", "command": "whoami" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    {
+        let captures = captures.lock().expect("captures lock");
+        let (method, uri, _) = &captures[1];
+        assert_eq!(method, "GET");
+        assert!(uri.contains("cmd=whoami"), "{uri}");
+        assert!(!uri.contains("pass"), "{uri}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn probe_stored_key_only_sent_to_configured_origin() {
+    type Captures = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+    // 双 mock 主机：A 为配置原始主机，B 为任意新主机
+    let captures_a = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let captures_b = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let mut addresses = Vec::new();
+    let mut servers = Vec::new();
+    for captures in [captures_a.clone(), captures_b.clone()] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock provider");
+        addresses.push(listener.local_addr().expect("mock provider address"));
+        let mock = Router::new()
+            .fallback(
+                |axum::extract::State(captures): axum::extract::State<Captures>,
+                 request: axum::extract::Request| async move {
+                    let uri = request.uri().to_string();
+                    let authorization = request
+                        .headers()
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    captures
+                        .lock()
+                        .expect("captures lock")
+                        .push((uri, authorization));
+                    axum::Json(json!({ "choices": [] }))
+                },
+            )
+            .with_state(captures);
+        servers.push(tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("serve mock provider");
+        }));
+    }
+    let (address_a, address_b) = (addresses[0], addresses[1]);
+    let app = test_app_with_channel("openai", "echo", &format!("http://{address_a}/v1")).await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    // 换主机 + 沿用已存密钥（不填/掩码）→ 拒绝，双主机零命中
+    for payload in [
+        json!({ "base_url": format!("http://{address_b}/v1"), "model": "echo" }),
+        json!({ "base_url": format!("http://{address_b}/v1"), "model": "echo", "api_key": "***" }),
+        json!({
+            "base_url": format!("https://{address_a}/v1"), "model": "echo"
+        }),
+    ] {
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/config/test-openai",
+            Some(&token),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.to_string().contains("重新输入"),
+            "expected re-enter guidance: {body}"
+        );
+    }
+    assert!(captures_a.lock().expect("captures lock").is_empty());
+    assert!(captures_b.lock().expect("captures lock").is_empty());
+
+    // 同源不同路径：已存密钥正常发送
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/config/test-openai",
+        Some(&token),
+        Some(json!({ "base_url": format!("http://{address_a}/other"), "model": "echo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    {
+        let captures = captures_a.lock().expect("captures lock");
+        assert_eq!(captures.len(), 1);
+        assert_eq!(captures[0].0, "/other/chat/completions");
+        assert_eq!(captures[0].1, "Bearer stored-secret");
+    }
+
+    // 换主机 + 重新输入密钥 → 允许，且只发新密钥
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/config/test-openai",
+        Some(&token),
+        Some(json!({
+            "base_url": format!("http://{address_b}/v1"),
+            "model": "echo",
+            "api_key": "fresh-secret",
+            "headers": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    {
+        let captures = captures_b.lock().expect("captures lock");
+        assert_eq!(captures.len(), 1);
+        assert_eq!(captures[0].1, "Bearer fresh-secret");
+    }
+    for server in servers {
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn plugin_duplicate_install_returns_409_not_500() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let admin_id = app
+        .state
+        .auth
+        .validate(&token)
+        .await
+        .expect("session")
+        .user
+        .id;
+    let now = csai_server::db::sqlite_time_now();
+    // 已安装实例（healthy）
+    sqlx::query(
+        "INSERT INTO plugin_installs (id, catalog_id, plugin_id, source_identity, title, owner_user_id, desired_state, observed_state, generation, driver, created_at, updated_at) VALUES (?, '', 'demo-plugin', 'https://github.com/example/demo-plugin', 'Demo Plugin', ?, 'running', 'healthy', 1, 'release', ?, ?)",
+    )
+    .bind("11111111-1111-4111-8111-111111111111")
+    .bind(&admin_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert existing install");
+    // 新安装计划（不同 install_id、同 source+plugin）
+    let manifest = json!({
+        "apiVersion": "plugins.csai.io/v1",
+        "kind": "WebPlugin",
+        "metadata": {
+            "id": "demo-plugin",
+            "title": "Demo Plugin",
+            "version": "1.0.0",
+            "repository": "https://github.com/example/demo-plugin"
+        }
+    });
+    sqlx::query(
+        "INSERT INTO plugin_install_plans (id, install_id, inspection_id, actor_user_id, manifest_json, manifest_digest, policy_json, plan_json, plan_digest, expires_at) VALUES (?, ?, 'inspection-1', ?, ?, 'manifest-digest', '{}', ?, 'plan-digest', '2999-01-01T00:00:00Z')",
+    )
+    .bind("33333333-3333-4333-8333-333333333333")
+    .bind("44444444-4444-4444-8444-444444444444")
+    .bind(&admin_id)
+    .bind(manifest.to_string())
+    .bind(json!({ "artifact": { "driver": "release" } }).to_string())
+    .execute(app.state.db.pool())
+    .await
+    .expect("insert install plan");
+
+    for _ in 0..2 {
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/api/plugins/installs",
+            Some(&token),
+            Some(json!({
+                "plan_id": "33333333-3333-4333-8333-333333333333",
+                "plan_digest": "plan-digest"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "plugin_already_installed", "{body}");
+    }
+}
+
+
+#[tokio::test]
+async fn low_level_api_semantics_pagination_validation_and_413() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    // 项目名长度上限：超长显式 400，不入库。
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({ "name": "项".repeat(201) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, project) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({ "name": "low-level-semantics" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    let project_id = project["id"].as_str().expect("project id").to_owned();
+
+    // 分页统一语义：超上限钳制到上限（不回退默认值），非正用默认值。
+    let (status, projects) = call(
+        &app,
+        Method::GET,
+        "/api/projects?limit=10000&offset=-5",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{projects}");
+    assert_eq!(projects["limit"], 500, "{projects}");
+    assert_eq!(projects["offset"], 0, "{projects}");
+
+    let (status, assets) = call(
+        &app,
+        Method::GET,
+        "/api/assets?page=0&page_size=200",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assets}");
+    assert_eq!(assets["page"], 1, "{assets}");
+    assert_eq!(assets["page_size"], 100, "{assets}");
+
+    let (status, knowledge) = call(
+        &app,
+        Method::GET,
+        "/api/knowledge/items?category_page=false&limit=10000",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{knowledge}");
+    assert_eq!(knowledge["limit"], 500, "{knowledge}");
+
+    // 漏洞 limit>100 钳制到 100（此前回退 20）。
+    let mut vulnerability_id = String::new();
+    for index in 0..3 {
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/vulnerabilities",
+            Some(&token),
+            Some(json!({
+                "title": format!("<script>alert({index})</script> finding"),
+                "severity": "high",
+                "project_id": project_id,
+                "target": "https://example.test",
+                "description": "<img src=x onerror=alert(1)>"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        vulnerability_id = created["id"].as_str().expect("vuln id").to_owned();
+    }
+    let (status, vulnerabilities) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?limit=200",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{vulnerabilities}");
+    assert_eq!(vulnerabilities["page_size"], 100, "{vulnerabilities}");
+    assert_eq!(vulnerabilities["total"], 3, "{vulnerabilities}");
+    let (status, vulnerabilities) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?limit=0&offset=-1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{vulnerabilities}");
+    assert_eq!(vulnerabilities["page_size"], 20, "{vulnerabilities}");
+
+    // md 导出转义原始 HTML。
+    let (status, _headers, markdown) = call_text(
+        &app,
+        Method::GET,
+        &format!("/api/vulnerabilities/{vulnerability_id}/export"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{markdown}");
+    assert!(!markdown.contains("<script>"), "{markdown}");
+    assert!(markdown.contains("&lt;script&gt;"), "{markdown}");
+    assert!(!markdown.contains("<img"), "{markdown}");
+
+    // 未知 project_id 显式报错，不静默忽略假成功。
+    for (method, uri, payload, expected) in [
+        (
+            Method::GET,
+            "/api/vulnerabilities?project_id=no-such-project".to_owned(),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/api/assets/import".to_owned(),
+            Some(json!({ "assets": [{ "host": "a.example.test", "project_id": "no-such-project" }] })),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/api/vulnerabilities".to_owned(),
+            Some(json!({ "title": "orphan", "project_id": "no-such-project" })),
+            // 创建漏洞的既有显式校验返回 400，同样是显式报错而非假成功。
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, body) = call(&app, method, &uri, Some(&token), payload).await;
+        assert_eq!(status, expected, "{uri}: {body}");
+    }
+    let (status, conversation) = call(
+        &app,
+        Method::POST,
+        "/api/conversations",
+        Some(&token),
+        Some(json!({ "title": "bind project" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{conversation}");
+    let conversation_id = conversation["id"].as_str().expect("conversation id");
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/conversations/{conversation_id}/project"),
+        Some(&token),
+        Some(json!({ "project_id": "no-such-project" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // 空 project_id 是解绑语义，仍放行。
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/conversations/{conversation_id}/project"),
+        Some(&token),
+        Some(json!({ "project_id": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 角色 enabled:false 尊重传入；更新省略时保留原值。
+    let (status, role) = call(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&token),
+        Some(json!({ "name": "disabled-role", "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    assert_eq!(role["role"]["enabled"], false, "{role}");
+    let (status, role) = call(
+        &app,
+        Method::PUT,
+        "/api/roles/disabled-role",
+        Some(&token),
+        Some(json!({ "name": "disabled-role", "description": "still disabled" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    assert_eq!(role["role"]["enabled"], false, "{role}");
+
+    // RBAC 角色 scope 枚举校验。
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/roles",
+        Some(&token),
+        Some(json!({ "name": "bad-scope", "scope": "everything", "permissions": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/rbac/roles",
+        Some(&token),
+        Some(json!({ "name": "own-scope", "scope": "own", "permissions": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["role"]["scope"], "own", "{body}");
+
+    // 知识库 LIKE 通配符按字面匹配，total 为命中条目数。
+    for (title, content) in [
+        ("100% coverage notes", "percent literal"),
+        ("plain notes", "no percent here"),
+    ] {
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/knowledge/items",
+            Some(&token),
+            Some(json!({ "category": "web", "title": title, "content": content })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+    }
+    let (status, searched) = call(
+        &app,
+        Method::GET,
+        "/api/knowledge/items?search=%25",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{searched}");
+    assert_eq!(searched["total"], 1, "{searched}");
+    assert_eq!(searched["items"][0]["title"], "100% coverage notes", "{searched}");
+
+    // 超大请求体返回 413 JSON（而非断连/纯文本）。
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(&token),
+        Some(json!({ "name": "a".repeat(3 * 1024 * 1024) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert!(
+        body["error"].as_str().is_some_and(|error| error.contains("limit")),
+        "{body}"
+    );
+
+    // 删项目返回级联计数。
+    let (status, deleted) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/projects/{project_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["deleted_counts"]["vulnerabilities"], 3, "{deleted}");
+    assert_eq!(deleted["deleted_counts"]["projects"], 1, "{deleted}");
+    assert!(deleted["deleted_total"].as_u64().unwrap_or(0) >= 4, "{deleted}");
 }

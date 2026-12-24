@@ -135,6 +135,354 @@ fn expand_env(input: &str) -> String {
     output
 }
 
+/// 掩码占位符：列表/详情/配置视图统一用 `***` 代替凭据值（与渠道
+/// headers 同级策略），保存时回填已存值，绝不把 `***` 落盘。
+pub(crate) const MASKED_SECRET: &str = "***";
+
+pub(crate) fn is_masked_secret(value: &str) -> bool {
+    matches!(value.trim(), "***" | "********" | "[REDACTED]")
+        || value.trim().starts_with("••••")
+}
+
+/// 参数名/查询键是否疑似凭据。按词段匹配避免 `author`、`monkey`
+/// 这类包含子串的误报，同时覆盖 api-key / access_token / X-Api-Key。
+pub(crate) fn is_sensitive_name(name: &str) -> bool {
+    let normalized = name.trim().trim_start_matches('-').to_ascii_lowercase();
+    let compact: String = normalized
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect();
+    if [
+        "apikey",
+        "accesskey",
+        "secretkey",
+        "privatekey",
+        "sessionkey",
+        "authkey",
+        "accesstoken",
+        "refreshtoken",
+        "clientsecret",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+        "secret",
+        "token",
+    ]
+    .iter()
+    .any(|needle| compact.contains(needle))
+    {
+        return true;
+    }
+    normalized
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|part| {
+            matches!(
+                part,
+                "key" | "auth" | "pwd" | "pass" | "sig" | "signature" | "session" | "bearer"
+            )
+        })
+}
+
+/// 裸参数值本身是否疑似密钥（已知前缀，或长随机串）。
+/// 路径（含 `/`、`.`）与普通标识符不误伤。
+fn looks_like_secret_value(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || is_masked_secret(value) {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("bearer ")
+        || [
+            "sk-",
+            "sk_live_",
+            "sk_test_",
+            "ghp_",
+            "gho_",
+            "github_pat_",
+            "xoxb-",
+            "xoxp-",
+            "xoxa-",
+            "xoxr-",
+            "xoxs-",
+            "akia",
+            "AIza",
+            "glpat-",
+        ]
+        .iter()
+        .any(|prefix| value.starts_with(prefix) || lower.starts_with(prefix))
+    {
+        return true;
+    }
+    // 长随机串：>=32 字符、仅 [A-Za-z0-9+_=-]、字母数字混合。
+    value.len() >= 32
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '_' | '=' | '-'))
+        && value.chars().any(|character| character.is_ascii_digit())
+        && value.chars().any(|character| character.is_ascii_alphabetic())
+        && value.chars().filter(|character| character.is_ascii_digit()).count() >= 4
+}
+
+/// 掩码 URL 中的 userinfo 密码与敏感查询参数值，其余原样保留
+/// （手工拼接，避免 URL 规范化改写用户配置）。
+pub(crate) fn mask_url_secrets(url: &str) -> String {
+    let (before_fragment, fragment) = match url.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (url, None),
+    };
+    let (head, query) = match before_fragment.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (before_fragment, None),
+    };
+    let mut masked_head = head.to_owned();
+    if let Some(scheme_end) = head.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = head[authority_start..]
+            .find('/')
+            .map(|offset| authority_start + offset)
+            .unwrap_or(head.len());
+        let authority = &head[authority_start..authority_end];
+        if let Some(at) = authority.rfind('@')
+            && let Some(colon) = authority[..at].find(':')
+        {
+            masked_head = format!(
+                "{}{}:{}@{}",
+                &head[..authority_start],
+                &authority[..colon],
+                MASKED_SECRET,
+                &head[authority_start + at + 1..]
+            );
+        }
+    }
+    let mut output = masked_head;
+    if let Some(query) = query {
+        output.push('?');
+        let pairs = query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((name, _)) if is_sensitive_name(name) => {
+                    format!("{name}={MASKED_SECRET}")
+                }
+                _ => pair.to_owned(),
+            })
+            .collect::<Vec<_>>();
+        output.push_str(&pairs.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        output.push('#');
+        output.push_str(fragment);
+    }
+    output
+}
+
+/// 保存时把 URL 里敏感参数的 `***` 回填为已存值（同名参数/userinfo
+/// 密码）；无已存值可回填时报错，绝不把 `***` 落盘。主机等其余部分
+/// 以提交值为准，改主机不被旧 URL 覆盖。
+pub(crate) fn refill_url_secrets(submitted: &str, previous: Option<&str>) -> Result<String, String> {
+    if !submitted.contains(MASKED_SECRET) {
+        return Ok(submitted.to_owned());
+    }
+    let previous = previous.unwrap_or_default();
+    let previous_query = previous
+        .split_once('?')
+        .map(|(_, query)| query.split('#').next().unwrap_or_default())
+        .unwrap_or_default();
+    let previous_param = |name: &str| {
+        previous_query.split('&').find_map(|pair| {
+            pair.split_once('=')
+                .filter(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_owned())
+        })
+    };
+    let previous_password = previous
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .and_then(|authority| authority.rsplit_once('@').map(|(userinfo, _)| userinfo))
+        .and_then(|userinfo| userinfo.split_once(':').map(|(_, password)| password.to_owned()));
+
+    let (before_fragment, fragment) = match submitted.split_once('#') {
+        Some((head, tail)) => (head.to_owned(), Some(tail.to_owned())),
+        None => (submitted.to_owned(), None),
+    };
+    let (head, query) = match before_fragment.split_once('?') {
+        Some((head, query)) => (head.to_owned(), Some(query.to_owned())),
+        None => (before_fragment, None),
+    };
+    let mut head = head;
+    if let Some(scheme_end) = head.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = head[authority_start..]
+            .find('/')
+            .map(|offset| authority_start + offset)
+            .unwrap_or(head.len());
+        let authority = head[authority_start..authority_end].to_owned();
+        if let Some(at) = authority.rfind('@')
+            && authority[..at].ends_with(&format!(":{MASKED_SECRET}"))
+        {
+            let password = previous_password.ok_or_else(|| {
+                "url 中的密码是掩码占位符，但没有已保存的值可沿用，请填写真实值".to_owned()
+            })?;
+            head = format!(
+                "{}{}:{}@{}",
+                &head[..authority_start],
+                &authority[..authority[..at].len() - MASKED_SECRET.len() - 1],
+                password,
+                &head[authority_start + at + 1..]
+            );
+        }
+    }
+    let mut output = head;
+    if let Some(query) = query {
+        output.push('?');
+        let mut pairs = Vec::new();
+        for pair in query.split('&') {
+            match pair.split_once('=') {
+                Some((name, value)) if is_sensitive_name(name) && is_masked_secret(value) => {
+                    let stored = previous_param(name).ok_or_else(|| {
+                        format!(
+                            "url 查询参数 {name} 是掩码占位符，但没有已保存的值可沿用，请填写真实值"
+                        )
+                    })?;
+                    pairs.push(format!("{name}={stored}"));
+                }
+                _ => pairs.push(pair.to_owned()),
+            }
+        }
+        output.push_str(&pairs.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        output.push('#');
+        output.push_str(&fragment);
+    }
+    Ok(output)
+}
+
+/// 掩码 args 中的疑似凭据：
+/// - `--api-key=VALUE` / `TOKEN=VALUE`（键名敏感）→ 值换 `***`
+/// - `--api-key VALUE`（敏感 flag 的下一个参数）→ `***`
+/// - URL 型参数 → 查询参数脱敏
+/// - 裸疑似密钥值 → `***`
+pub(crate) fn mask_args(args: &[String]) -> Vec<String> {
+    let mut masked = Vec::with_capacity(args.len());
+    let mut mask_next = false;
+    for arg in args {
+        if mask_next {
+            masked.push(MASKED_SECRET.to_owned());
+            mask_next = false;
+            continue;
+        }
+        if let Some((name, _)) = arg.split_once('=')
+            && !name.contains("://")
+            && is_sensitive_name(name)
+        {
+            masked.push(format!("{name}={MASKED_SECRET}"));
+            continue;
+        }
+        if arg.starts_with('-') && is_sensitive_name(arg) && !arg.contains('=') {
+            masked.push(arg.clone());
+            mask_next = true;
+            continue;
+        }
+        if arg.contains("://") {
+            masked.push(mask_url_secrets(arg));
+            continue;
+        }
+        if looks_like_secret_value(arg) {
+            masked.push(MASKED_SECRET.to_owned());
+            continue;
+        }
+        masked.push(arg.clone());
+    }
+    masked
+}
+
+/// 保存时回填 args 掩码：提交值与已存值的掩码形态逐项相同（或裸
+/// `***` 位于已存参数位置）时恢复已存值；敏感键的 `=***` 无已存
+/// 对应项时报错，不落盘占位符。
+pub(crate) fn refill_args(
+    submitted: &[String],
+    previous: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let previous = previous.unwrap_or_default();
+    let masked_previous = mask_args(previous);
+    let mut output = Vec::with_capacity(submitted.len());
+    for (index, arg) in submitted.iter().enumerate() {
+        if let Some(stored) = previous.get(index)
+            && (masked_previous.get(index) == Some(arg) && arg != stored
+                || (is_masked_secret(arg) && !is_masked_secret(stored)))
+        {
+            output.push(stored.clone());
+            continue;
+        }
+        if let Some((name, value)) = arg.split_once('=')
+            && !name.contains("://")
+            && is_sensitive_name(name)
+            && is_masked_secret(value)
+        {
+            // 同名已存参数（位置变了也能回填）
+            if let Some(stored) = previous.iter().find(|candidate| {
+                candidate
+                    .split_once('=')
+                    .is_some_and(|(stored_name, _)| stored_name == name)
+            }) {
+                output.push(stored.clone());
+                continue;
+            }
+            return Err(format!(
+                "args 中的 {name} 是掩码占位符，但没有已保存的值可沿用，请填写真实值"
+            ));
+        }
+        if arg.contains("://") && arg.contains(MASKED_SECRET) {
+            let stored_url = previous
+                .get(index)
+                .filter(|candidate| candidate.contains("://"))
+                .map(String::as_str);
+            output.push(refill_url_secrets(arg, stored_url)?);
+            continue;
+        }
+        output.push(arg.clone());
+    }
+    Ok(output)
+}
+
+/// headers/env 掩码回填：`***` 沿用已存同名值（headers 大小写不敏感），
+/// 无已存值报错。
+fn refill_masked_map(
+    submitted: &mut BTreeMap<String, String>,
+    previous: Option<&BTreeMap<String, String>>,
+    label: &str,
+    case_insensitive: bool,
+) -> Result<(), String> {
+    for (name, value) in submitted.iter_mut() {
+        if !is_masked_secret(value) {
+            continue;
+        }
+        let stored = previous.and_then(|map| {
+            map.iter()
+                .find(|(stored_name, _)| {
+                    if case_insensitive {
+                        stored_name.eq_ignore_ascii_case(name)
+                    } else {
+                        *stored_name == name
+                    }
+                })
+                .map(|(_, stored_value)| stored_value.clone())
+        });
+        match stored {
+            Some(stored) => *value = stored,
+            None => {
+                return Err(format!(
+                    "{label}.{name} 是掩码占位符，但没有已保存的值可沿用，请填写真实值"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpTool {
     pub name: String,
@@ -354,6 +702,51 @@ pub async fn call_connected_tool(
     Ok(tool_result)
 }
 
+/// 只保留已批准（trust 快照指纹一致）的外部 MCP 工具。
+///
+/// 未批准/已漂移工具的描述与 schema 不得进入模型上下文——工具描述
+/// 是提示注入面，批准前只能出现在管理端 trust 审查界面。调用侧
+/// `call_connected_tool` 本就校验指纹，这里把注册/下发侧对齐：
+/// 未批准即不注册。快照读取失败时 fail-closed（全部不下发）。
+pub(crate) async fn filter_approved_tools(
+    db: &crate::db::Database,
+    entries: Vec<(String, McpTool)>,
+) -> Vec<(String, McpTool)> {
+    if entries.is_empty() {
+        return entries;
+    }
+    let rows = match sqlx::query(
+        "SELECT server_name, tools_json FROM external_mcp_trust_snapshots",
+    )
+    .fetch_all(db.pool())
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+    let mut approved: BTreeMap<String, Vec<ToolFingerprint>> = BTreeMap::new();
+    for row in rows {
+        let server: String = row.get("server_name");
+        let tools_json: String = row.get("tools_json");
+        approved.insert(
+            server,
+            serde_json::from_str(&tools_json).unwrap_or_default(),
+        );
+    }
+    entries
+        .into_iter()
+        .filter(|(server, tool)| {
+            let current = fingerprint_tool(tool);
+            approved.get(server).is_some_and(|fingerprints| {
+                fingerprints.iter().any(|candidate| {
+                    candidate.name == current.name
+                        && candidate.combined_sha256 == current.combined_sha256
+                })
+            })
+        })
+        .collect()
+}
+
 fn mcp_text_content(result: &Value) -> String {
     let parts = result
         .get("content")
@@ -420,20 +813,24 @@ fn persist_servers(
     crate::server::config::persist_config_document(state, &document)
 }
 
-fn response_config(cfg: &ExternalMcpServerConfig, writable: bool) -> Value {
+/// 列表/详情统一脱敏（与渠道 headers 同级，不分读写权限）：
+/// headers/env 全部值、args 疑似凭据、url 敏感查询参数与 userinfo
+/// 密码。保存时掩码回填已存值（见 upsert_external_mcp），故编辑
+/// 界面拿到掩码视图也能安全回写。
+fn response_config(cfg: &ExternalMcpServerConfig) -> Value {
     let mut value = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
-    if !writable {
-        if let Some(headers) = value.get_mut("headers").and_then(Value::as_object_mut) {
-            for value in headers.values_mut() {
-                *value = json!("***");
-            }
-        }
-        if let Some(environment) = value.get_mut("env").and_then(Value::as_object_mut) {
-            for value in environment.values_mut() {
-                *value = json!("***");
-            }
+    if let Some(headers) = value.get_mut("headers").and_then(Value::as_object_mut) {
+        for value in headers.values_mut() {
+            *value = json!(MASKED_SECRET);
         }
     }
+    if let Some(environment) = value.get_mut("env").and_then(Value::as_object_mut) {
+        for value in environment.values_mut() {
+            *value = json!(MASKED_SECRET);
+        }
+    }
+    value["args"] = json!(mask_args(&cfg.args));
+    value["url"] = json!(mask_url_secrets(&cfg.url));
     value
 }
 
@@ -456,10 +853,9 @@ fn status_for(
 
 pub async fn list_external_mcps(
     State(state): State<AppState>,
-    authenticated: Authenticated,
+    _authenticated: Authenticated,
 ) -> Result<Json<Value>, ApiError> {
     let config = configured_servers(&state)?;
-    let writable = authenticated.0.has_permission("mcp:write");
     let mut servers = serde_json::Map::new();
     let (mut enabled, mut disabled, mut connected) = (0_usize, 0_usize, 0_usize);
     for (name, cfg) in &config.servers {
@@ -474,7 +870,7 @@ pub async fn list_external_mcps(
             connected += 1;
         }
         let mut item = json!({
-            "config": response_config(cfg, writable),
+            "config": response_config(cfg),
             "status": status,
             "tool_count": tool_count,
         });
@@ -496,7 +892,7 @@ pub async fn list_external_mcps(
 
 pub async fn get_external_mcp(
     State(state): State<AppState>,
-    authenticated: Authenticated,
+    _authenticated: Authenticated,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let config = configured_servers(&state)?;
@@ -507,7 +903,7 @@ pub async fn get_external_mcp(
     let runtime = state.external_mcp.get(&name).await;
     let (status, error, tool_count) = status_for(cfg, runtime.as_ref());
     let mut response = json!({
-        "config": response_config(cfg, authenticated.0.has_permission("mcp:write")),
+        "config": response_config(cfg),
         "status": status,
         "tool_count": tool_count,
     });
@@ -579,12 +975,33 @@ pub async fn upsert_external_mcp(
     let disabled_present = raw_config.get("disabled").and_then(Value::as_bool);
     let mut cfg: ExternalMcpServerConfig = serde_json::from_value(raw_config)
         .map_err(|error| ApiError::BadRequest(format!("invalid external MCP config: {error}")))?;
+    let mut config = configured_servers(&state)?;
+    let previous = config.servers.get(name).cloned();
+    // 掩码回填：列表/详情返回的 *** 保存回写时沿用已存凭据
+    // （headers/env/args/url），无已存值则拒绝，绝不把 *** 落盘。
+    refill_masked_map(
+        &mut cfg.headers,
+        previous.as_ref().map(|cfg| &cfg.headers),
+        "headers",
+        true,
+    )
+    .map_err(ApiError::BadRequest)?;
+    refill_masked_map(
+        &mut cfg.env,
+        previous.as_ref().map(|cfg| &cfg.env),
+        "env",
+        false,
+    )
+    .map_err(ApiError::BadRequest)?;
+    cfg.args = refill_args(&cfg.args, previous.as_ref().map(|cfg| cfg.args.as_slice()))
+        .map_err(ApiError::BadRequest)?;
+    cfg.url = refill_url_secrets(&cfg.url, previous.as_ref().map(|cfg| cfg.url.as_str()))
+        .map_err(ApiError::BadRequest)?;
     // BE-036: 落盘保留 ${VAR} 占位符，展开只用于校验与启动，避免密钥明文落盘
     let mut expanded = cfg.clone();
     expanded.expand_environment();
     expanded.validate().map_err(ApiError::BadRequest)?;
-    let mut config = configured_servers(&state)?;
-    let previous = config.servers.get(name);
+    let previous = previous.as_ref();
     cfg.external_mcp_enable = mcp_activation(
         enabled_present,
         enable_present,
@@ -983,5 +1400,97 @@ mod tests {
         assert!(!cfg.enabled());
         let stored = serde_json::to_value(&cfg).expect("serialize config");
         assert!(stored.get("enabled").is_none(), "{stored}");
+    }
+
+    #[test]
+    fn masks_args_and_url_credentials() {
+        let args = vec![
+            "--api-key".to_owned(),
+            "arg-secret-1".to_owned(),
+            "--config".to_owned(),
+            "/tmp/mcp.json".to_owned(),
+            "TOKEN=arg-secret-2".to_owned(),
+            "--endpoint=https://example.com/mcp?api_key=arg-secret-3&mode=fast".to_owned(),
+            "sk-1234567890abcdef".to_owned(),
+            "plain-positional".to_owned(),
+        ];
+        let masked = mask_args(&args);
+        assert_eq!(
+            masked,
+            vec![
+                "--api-key",
+                "***",
+                "--config",
+                "/tmp/mcp.json",
+                "TOKEN=***",
+                "--endpoint=https://example.com/mcp?api_key=***&mode=fast",
+                "***",
+                "plain-positional",
+            ]
+        );
+        assert_eq!(
+            mask_url_secrets(
+                "https://user:url-secret@example.com:8443/mcp?token=url-secret-2&x=1&session_id=abc#frag"
+            ),
+            "https://user:***@example.com:8443/mcp?token=***&x=1&session_id=***#frag"
+        );
+        // 非敏感参数与普通路径不误伤
+        assert_eq!(
+            mask_url_secrets("https://example.com/mcp?author=me&monkey=see"),
+            "https://example.com/mcp?author=me&monkey=see"
+        );
+    }
+
+    #[test]
+    fn masked_args_and_url_refill_stored_values_on_save() {
+        let stored_args = vec![
+            "--api-key".to_owned(),
+            "arg-secret-1".to_owned(),
+            "TOKEN=arg-secret-2".to_owned(),
+        ];
+        let submitted = mask_args(&stored_args);
+        assert_eq!(
+            refill_args(&submitted, Some(&stored_args)).expect("refill args"),
+            stored_args
+        );
+        // 无已存值时掩码占位符拒绝落盘
+        assert!(refill_args(&submitted, None).is_err());
+        assert!(refill_args(&["TOKEN=***".to_owned()], Some(&[])).is_err());
+
+        let stored_url = "https://user:url-secret@example.com/mcp?token=url-secret-2&x=1";
+        assert_eq!(
+            refill_url_secrets(&mask_url_secrets(stored_url), Some(stored_url))
+                .expect("refill url"),
+            stored_url
+        );
+        // 改主机保留新主机、回填旧凭据
+        assert_eq!(
+            refill_url_secrets(
+                "https://user:***@other.example.com/mcp?token=***&x=2",
+                Some(stored_url)
+            )
+            .expect("refill moved url"),
+            "https://user:url-secret@other.example.com/mcp?token=url-secret-2&x=2"
+        );
+        assert!(refill_url_secrets("https://example.com/mcp?token=***", None).is_err());
+    }
+
+    #[test]
+    fn response_config_masks_every_credential_field() {
+        let cfg = ExternalMcpServerConfig {
+            args: vec!["--token".into(), "arg-secret".into()],
+            url: "https://example.com/mcp?api_key=url-secret".into(),
+            headers: BTreeMap::from([("X-Custom".into(), "header-secret".into())]),
+            env: BTreeMap::from([("WHATEVER".into(), "env-secret".into())]),
+            ..Default::default()
+        };
+        let value = response_config(&cfg);
+        let rendered = value.to_string();
+        for secret in ["arg-secret", "url-secret", "header-secret", "env-secret"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        assert_eq!(value["args"][1], "***");
+        assert_eq!(value["headers"]["X-Custom"], "***");
+        assert_eq!(value["env"]["WHATEVER"], "***");
     }
 }

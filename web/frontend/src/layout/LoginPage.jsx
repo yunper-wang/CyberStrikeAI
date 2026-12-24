@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../lib/auth.jsx';
 import { errorMessage } from '../lib/http.js';
 import { THEME_OPTIONS, useTheme } from '../lib/theme.js';
+import { useI18n } from '../lib/i18n.js';
 import { Icon } from '../components/icons.jsx';
 import { Alert, Button, Field, Input } from '../components/ui.jsx';
 
@@ -26,6 +27,7 @@ const LOGIN_POINTS = [
  * 把 DOM 自动填充值同步回 state，避免重渲染把填充值冲掉。
  */
 export default function LoginPage() {
+  const { t } = useI18n();
   const { login } = useAuth();
   const { preference, setPreference } = useTheme();
   const [username, setUsername] = useState('');
@@ -128,12 +130,12 @@ export default function LoginPage() {
         </div>
         <form className="login-card" method="post" autoComplete="on"
           onSubmit={submit} aria-labelledby="login-title">
-          <h2 id="login-title">登录</h2>
-          <p className="login-sub">使用平台账号继续</p>
+          <h2 id="login-title">{t('login.titlePrefix', '登录')}</h2>
+          <p className="login-sub">{t('login.subtitle', '使用平台账号继续')}</p>
           {error ? (
             <div id="login-error"><Alert tone="error">{error}</Alert></div>
           ) : null}
-          <Field label="用户名" required inputId="login-username">
+          <Field label={t('login.usernameLabel', '用户名')} required inputId="login-username">
             <Input ref={usernameRef} id="login-username" name="username"
               value={username} autoFocus autoComplete="username"
               placeholder="请输入用户名"
@@ -144,7 +146,7 @@ export default function LoginPage() {
               onFocus={syncFromDom} onBlur={syncFromDom}
               onAnimationStart={syncFromDom} />
           </Field>
-          <Field label="密码" required inputId="login-password">
+          <Field label={t('login.passwordLabel', '密码')} required inputId="login-password">
             <div className="login-password">
               <Input ref={passwordRef} id="login-password" name="password"
                 type={showPassword ? 'text' : 'password'} value={password}
@@ -168,7 +170,7 @@ export default function LoginPage() {
               空值由 submit 校验并给出字段错误。 */}
           <Button variant="primary" type="submit" loading={loading}
             disabled={loading}>
-            {loading ? '登录中…' : '登录'}
+            {loading ? '登录中…' : t('login.submit', '登录')}
           </Button>
         </form>
       </section>

@@ -59,9 +59,31 @@ impl RuntimeToolset {
     }
 
     pub async fn external_specs(&self) -> Vec<ToolSpec> {
-        agent_core::deduplicate_tool_specs(self.external_mcp.connected_specs().await)
+        // 未批准的外部 MCP 工具不注册：描述/schema 不进模型上下文。
+        let specs = self
+            .approved_external_entries()
+            .await
+            .into_iter()
+            .map(|(server, tool)| {
+                crate::external_mcp::connected_tool_spec(&server, &tool)
+            })
+            .collect();
+        agent_core::deduplicate_tool_specs(specs)
     }
 
+    /// 已批准（trust 指纹一致）的外部工具——模型下发唯一入口。
+    pub(crate) async fn approved_external_entries(
+        &self,
+    ) -> Vec<(String, crate::external_mcp::McpTool)> {
+        crate::external_mcp::filter_approved_tools(
+            &self.db,
+            self.external_mcp.connected_entries().await,
+        )
+        .await
+    }
+
+    /// 全部已连接外部工具（含未批准）——仅供管理端列举/审查，
+    /// 不得下发模型。
     pub(crate) async fn external_entries(&self) -> Vec<(String, crate::external_mcp::McpTool)> {
         self.external_mcp.connected_entries().await
     }

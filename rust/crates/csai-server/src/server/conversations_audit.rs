@@ -396,10 +396,13 @@ pub(super) async fn list_conversations(
     Query(query): Query<ListConversationsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "chat:read")?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 1000);
-    let offset = query.offset.unwrap_or(0).max(0);
+    let limit = normalize_limit(query.limit, 50, 1000);
+    let offset = normalize_offset(query.offset);
     let search = query.search.unwrap_or_default();
     let project = query.project_id.unwrap_or_default();
+    if !project.trim().is_empty() {
+        ensure_project_access(&state, &authenticated.0, project.trim()).await?;
+    }
     let project_unassigned = query.project_unassigned.unwrap_or(false);
     let sort_by = query.sort_by.unwrap_or_default();
     let grouped = query.group_by_project.as_deref() == Some("1");
@@ -580,6 +583,12 @@ pub(super) async fn global_token_usage(
     Query(query): Query<TokenUsageQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "dashboard:read")?;
+    if let Some(project_id) = query.project_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        ensure_project_access(&state, &authenticated.0, project_id).await?;
+    }
+    if let Some(conversation_id) = query.conversation_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        ensure_conversation_access(&state, &authenticated.0, conversation_id).await?;
+    }
     let (days, limit) = token_usage_window(&query);
     Ok(Json(
         state
@@ -604,6 +613,9 @@ pub(super) async fn conversation_token_usage(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "chat:read")?;
     ensure_conversation_access(&state, &authenticated.0, &id).await?;
+    if let Some(project_id) = query.project_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        ensure_project_access(&state, &authenticated.0, project_id).await?;
+    }
     let (days, limit) = token_usage_window(&query);
     Ok(Json(
         state
@@ -622,8 +634,8 @@ pub(super) async fn conversation_token_usage(
 
 pub(super) fn token_usage_window(query: &TokenUsageQuery) -> (i64, i64) {
     (
-        query.days.unwrap_or(7).clamp(1, 365),
-        query.limit.unwrap_or(10).clamp(1, 500),
+        normalize_limit(query.days, 7, 365),
+        normalize_limit(query.limit, 10, 500),
     )
 }
 
@@ -642,8 +654,8 @@ pub(super) async fn message_process_details(
             .map_err(DatabaseError::from)?
             .ok_or_else(|| ApiError::NotFound("message not found".into()))?;
     ensure_conversation_access(&state, &authenticated.0, &conversation_id).await?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 500);
-    let offset = query.offset.unwrap_or(0).max(0);
+    let limit = normalize_limit(query.limit, 50, 500);
+    let offset = normalize_offset(query.offset);
     let (details, total) = state
         .db
         .message_process_details(&message_id, limit, offset)
@@ -678,8 +690,8 @@ pub(super) async fn monitor(
     Query(query): Query<MonitorQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "monitor:read")?;
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let page = normalize_page(query.page);
+    let page_size = normalize_limit(query.page_size, 20, 100);
     let (executions, total) = state
         .db
         .list_tool_executions(
@@ -688,7 +700,7 @@ pub(super) async fn monitor(
             query.status.as_deref().unwrap_or("").trim(),
             query.tool.as_deref().unwrap_or("").trim(),
             page_size,
-            (page - 1) * page_size,
+            page_offset(page, page_size),
         )
         .await?;
     let (summary, top_tools) = state
@@ -829,11 +841,11 @@ pub(super) async fn list_audit_logs(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "audit:read")?;
     let filter = audit_filter_from_query(&query, &authenticated.0);
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let page = normalize_page(query.page);
+    let page_size = normalize_limit(query.page_size, 20, 100);
     let (logs, total) = state
         .db
-        .list_audit_logs(&filter, page_size, (page - 1) * page_size)
+        .list_audit_logs(&filter, page_size, page_offset(page, page_size))
         .await?;
     Ok(Json(json!({
         "logs": logs,

@@ -1053,13 +1053,13 @@ pub(super) async fn list_batch_queues(
     Query(query): Query<BatchQueueQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "tasks:read")?;
-    let mut limit = query.limit.unwrap_or(10).clamp(1, 100);
-    let mut offset = query.offset.unwrap_or(0).clamp(0, 100_000);
-    if let Some(page) = query.page.filter(|page| *page > 0) {
-        offset = (page - 1).saturating_mul(limit);
+    let mut limit = normalize_limit(query.limit, 10, 100);
+    if query.page_size.is_some() {
+        limit = normalize_limit(query.page_size, 10, 100);
     }
-    if let Some(requested) = query.page_size {
-        limit = requested.clamp(1, 100);
+    let mut offset = normalize_offset(query.offset).min(100_000);
+    if query.page.is_some() {
+        offset = page_offset(normalize_page(query.page), limit);
     }
     let filter = BatchQueueFilter {
         status: query.status.unwrap_or_else(|| "all".into()),

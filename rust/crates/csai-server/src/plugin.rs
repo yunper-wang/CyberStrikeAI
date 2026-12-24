@@ -1833,6 +1833,19 @@ fn operation_row(row: &sqlx::sqlite::SqliteRow) -> Value {
     })
 }
 
+/// 唯一约束冲突（并发重复安装/重复操作）映射为 409 友好错误，
+/// 其余数据库错误保持原样。
+fn map_plugin_unique_conflict(error: sqlx::Error, code: &'static str) -> ApiError {
+    if error
+        .as_database_error()
+        .is_some_and(|database_error| database_error.is_unique_violation())
+    {
+        ApiError::Conflict(code.into())
+    } else {
+        DatabaseError::from(error).into()
+    }
+}
+
 fn valid_idempotency_key(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1947,14 +1960,21 @@ async fn queue_plugin_operation(
             .unwrap_or_default()
             .to_owned();
         if kind == "install" {
-            let existing =
-                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM plugin_installs WHERE id = ?")
-                    .bind(install_id)
-                    .fetch_one(state.db.pool())
-                    .await
-                    .map_err(DatabaseError::from)?;
+            // 重复安装同一插件（同 install_id，或同 source+plugin_id
+            // 已有未移除实例）返回明确 409，而不是撞唯一索引 500。
+            // 升级走 upgrade 操作，不走 install。
+            let existing = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM plugin_installs WHERE id = ? \
+                 OR (source_identity = ? AND plugin_id = ? AND observed_state <> 'removed')",
+            )
+            .bind(install_id)
+            .bind(&repository)
+            .bind(&manifest_id)
+            .fetch_one(state.db.pool())
+            .await
+            .map_err(DatabaseError::from)?;
             if existing > 0 {
-                return Err(ApiError::Conflict("plugin_operation_conflict".into()));
+                return Err(ApiError::Conflict("plugin_already_installed".into()));
             }
             let policy: Value = serde_json::from_str(&plan_row.get::<String, _>("policy_json"))
                 .unwrap_or_else(|_| json!({}));
@@ -1972,7 +1992,7 @@ async fn queue_plugin_operation(
             .bind(&now)
             .execute(state.db.pool())
             .await
-            .map_err(DatabaseError::from)?;
+            .map_err(|error| map_plugin_unique_conflict(error, "plugin_already_installed"))?;
         } else {
             let existing = sqlx::query(
                 "SELECT plugin_id, source_identity, observed_state, active_version_id FROM plugin_installs WHERE id = ?",
@@ -2069,7 +2089,7 @@ async fn queue_plugin_operation(
     .bind(&now)
     .execute(state.db.pool())
     .await
-    .map_err(DatabaseError::from)?;
+    .map_err(|error| map_plugin_unique_conflict(error, "plugin_operation_conflict"))?;
     append_plugin_log(state, install_id, &format!("Queued {kind} operation"))
         .await
         .ok();

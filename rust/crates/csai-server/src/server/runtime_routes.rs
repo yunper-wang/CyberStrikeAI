@@ -21,23 +21,36 @@ pub(super) fn sse_heartbeat_frame() -> Vec<u8> {
 
 /// Map raw run events to the stream-event shape the chat UI consumes, so
 /// run-status polling can replay progress after an SSE disconnect.
+/// Stateful RunEvent -> stream-event mapper. Tool results only carry a
+/// call id in `RunEvent`, so the mapper remembers call id -> tool name
+/// from `tool_call`/`tool_execution_started` events; without it live
+/// `tool_result` events reached the UI with no `toolName`.
+#[derive(Default)]
+pub(super) struct StreamEventMapper {
+    accumulated: String,
+    tool_names: std::collections::HashMap<String, String>,
+}
+
+impl StreamEventMapper {
+    pub(super) fn map(&mut self, event: &agent_core::RunEvent) -> Value {
+        run_event_to_stream_event_mapped(event, &mut self.accumulated, &mut self.tool_names)
+    }
+}
+
 pub(super) fn stream_events_from_history(history: &[agent_core::RunEvent]) -> Vec<Value> {
-    let mut accumulated = String::new();
-    history
-        .iter()
-        .map(|event| run_event_to_stream_event(event, &mut accumulated))
-        .collect()
+    let mut mapper = StreamEventMapper::default();
+    history.iter().map(|event| mapper.map(event)).collect()
 }
 
 /// Same mapping for persisted raw events (JSON values from the database).
 pub(super) fn stream_events_from_persisted(events: &[Value]) -> Vec<Value> {
-    let mut accumulated = String::new();
+    let mut mapper = StreamEventMapper::default();
     events
         .iter()
         .filter_map(|value| {
             serde_json::from_value::<agent_core::RunEvent>(value.clone())
                 .ok()
-                .map(|event| run_event_to_stream_event(&event, &mut accumulated))
+                .map(|event| mapper.map(&event))
         })
         .collect()
 }
@@ -70,7 +83,15 @@ pub(super) async fn runtime_run_status(
     if let Some(completion) = entry.completion() {
         match completion {
             RunCompletion::Completed(completed) => {
-                response["status"] = json!("completed");
+                // A cancelled run finishes with a (partial) response but
+                // must not report status=completed.
+                response["status"] = json!(if completed.stop_reason
+                    == agent_core::StopReason::Cancelled
+                {
+                    "cancelled"
+                } else {
+                    "completed"
+                });
                 response["response"] = json!(&*completed);
             }
             RunCompletion::Failed(error) => {
@@ -114,8 +135,13 @@ pub(super) fn persisted_run_response(record: &AgentRunRecord, events: Vec<Value>
 
 pub(super) fn persisted_terminal_event(record: &AgentRunRecord) -> Value {
     match record.status.as_str() {
-        "completed" | "cancelled" => json!({
+        "completed" => json!({
             "type": "completed",
+            "run_id": record.run_id,
+            "response": record.result.get("response").cloned().unwrap_or(Value::Null),
+        }),
+        "cancelled" => json!({
+            "type": "cancelled",
             "run_id": record.run_id,
             "response": record.result.get("response").cloned().unwrap_or(Value::Null),
         }),
@@ -344,9 +370,19 @@ pub(super) fn sse_frame(value: &Value) -> Vec<u8> {
     format!("data: {payload}\n\n").into_bytes()
 }
 
+#[cfg(test)]
+#[cfg(test)]
 pub(super) fn run_event_to_stream_event(
     event: &agent_core::RunEvent,
     accumulated: &mut String,
+) -> Value {
+    run_event_to_stream_event_mapped(event, accumulated, &mut std::collections::HashMap::new())
+}
+
+fn run_event_to_stream_event_mapped(
+    event: &agent_core::RunEvent,
+    accumulated: &mut String,
+    tool_names: &mut std::collections::HashMap<String, String>,
 ) -> Value {
     match event {
         agent_core::RunEvent::RunStarted { run_id } => json!({
@@ -399,16 +435,20 @@ pub(super) fn run_event_to_stream_event(
             "message": text,
             "data": {"text": text},
         }),
-        agent_core::RunEvent::ToolCallRequested { call } => json!({
+        agent_core::RunEvent::ToolCallRequested { call } => {
+            tool_names.insert(call.id.clone(), call.name.clone());
+            json!({
             "type": "tool_call",
             "message": format!("calling {}", call.name),
             "data": {
                 "toolName": call.name,
                 "arguments": call.arguments,
                 "toolCallId": call.id,
-            },
-        }),
-        agent_core::RunEvent::ToolApprovalRequested { execution_id, call } => json!({
+            }})
+        }
+        agent_core::RunEvent::ToolApprovalRequested { execution_id, call } => {
+            tool_names.insert(call.id.clone(), call.name.clone());
+            json!({
             "type": "hitl_interrupt",
             "message": format!("approval required for {}", call.name),
             "data": {
@@ -416,8 +456,8 @@ pub(super) fn run_event_to_stream_event(
                 "toolName": call.name,
                 "arguments": call.arguments,
                 "toolCallId": call.id,
-            },
-        }),
+            }})
+        }
         agent_core::RunEvent::ToolApprovalResolved {
             execution_id,
             approved,
@@ -431,15 +471,17 @@ pub(super) fn run_event_to_stream_event(
             call_id,
             execution_id,
             name,
-        } => json!({
+        } => {
+            tool_names.insert(call_id.clone(), name.clone());
+            json!({
             "type": "progress",
             "message": format!("executing {name}"),
             "data": {
                 "toolName": name,
                 "toolCallId": call_id,
                 "executionId": execution_id,
-            },
-        }),
+            }})
+        }
         agent_core::RunEvent::ToolProgress {
             call_id,
             execution_id,
@@ -459,6 +501,7 @@ pub(super) fn run_event_to_stream_event(
             "type": "tool_result",
             "message": result.content,
             "data": {
+                "toolName": tool_names.get(call_id).cloned().unwrap_or_default(),
                 "toolCallId": call_id,
                 "isError": result.is_error,
                 "reused": true,
@@ -468,6 +511,7 @@ pub(super) fn run_event_to_stream_event(
             "type": "tool_result",
             "message": result.content,
             "data": {
+                "toolName": tool_names.get(call_id).cloned().unwrap_or_default(),
                 "toolCallId": call_id,
                 "isError": result.is_error,
                 "reused": false,
@@ -585,12 +629,12 @@ pub(super) async fn runtime_stream(
             }))))
             .await;
         let mut sent = 0usize;
-        let mut accumulated = String::new();
+        let mut mapper = StreamEventMapper::default();
         loop {
             revision_receiver.borrow_and_update();
             let (history, total) = entry.history_from(sent);
             for event in &history {
-                let stream_event = run_event_to_stream_event(event, &mut accumulated);
+                let stream_event = mapper.map(event);
                 if sender.send(Ok(sse_frame(&stream_event))).await.is_err() {
                     return;
                 }
@@ -599,6 +643,7 @@ pub(super) async fn runtime_stream(
             if let Some(completion) = entry.completion() {
                 match completion {
                     RunCompletion::Completed(response) => {
+                        let cancelled = response.stop_reason == agent_core::StopReason::Cancelled;
                         let response_event = json!({
                             "type": "response",
                             "message": response.assistant_message.content,
@@ -613,13 +658,27 @@ pub(super) async fn runtime_stream(
                             },
                         });
                         let _ = sender.send(Ok(sse_frame(&response_event))).await;
+                        if cancelled {
+                            let cancelled_event = json!({
+                                "type": "cancelled",
+                                "message": "已停止生成",
+                                "data": {
+                                    "conversationId": response.conversation_id,
+                                    "runId": response.run_id,
+                                    "messageId": response.assistant_message.id,
+                                    "content": response.assistant_message.content,
+                                    "status": "cancelled",
+                                },
+                            });
+                            let _ = sender.send(Ok(sse_frame(&cancelled_event))).await;
+                        }
                         let done = json!({
                             "type": "done",
                             "message": "",
                             "data": {
                                 "conversationId": response.conversation_id,
                                 "runId": response.run_id,
-                                "status": "completed",
+                                "status": if cancelled { "cancelled" } else { "completed" },
                             },
                         });
                         let _ = sender.send(Ok(sse_frame(&done))).await;
@@ -647,7 +706,7 @@ pub(super) async fn runtime_stream(
                     }
                     RunCompletion::TimedOut => {
                         let error_event = json!({
-                            "type": "error",
+                            "type": "timeout",
                             "message": "runtime timed out",
                             "data": {
                                 "conversationId": conversation_id,
@@ -661,7 +720,7 @@ pub(super) async fn runtime_stream(
                             "data": {
                                 "conversationId": conversation_id,
                                 "runId": run_id,
-                                "status": "failed",
+                                "status": "timeout",
                             },
                         });
                         let _ = sender.send(Ok(sse_frame(&done))).await;
@@ -845,7 +904,13 @@ pub(super) async fn runtime_run_events(
             if let Some(completion) = entry.completion() {
                 let terminal = match completion {
                     RunCompletion::Completed(response) => json!({
-                        "type": "completed",
+                        "type": if response.stop_reason
+                            == agent_core::StopReason::Cancelled
+                        {
+                            "cancelled"
+                        } else {
+                            "completed"
+                        },
                         "run_id": run_id,
                         "response": response,
                     }),
@@ -983,7 +1048,7 @@ pub(super) async fn ensure_project_access(
         session,
         project_id,
         None,
-        crate::access::MissingResource::Allow,
+        crate::access::MissingResource::RejectIfPresent,
     )
     .await
 }
@@ -1065,5 +1130,53 @@ mod progress_stream_tests {
             .collect();
         let remapped = stream_events_from_persisted(&persisted);
         assert_eq!(remapped, mapped);
+    }
+}
+
+#[cfg(test)]
+mod cancelled_terminal_tests {
+    use super::*;
+
+    #[test]
+    fn tool_result_carries_tool_name_from_call() {
+        let history = vec![
+            agent_core::RunEvent::ToolCallRequested {
+                call: agent_core::ToolCall {
+                    id: "call-1".into(),
+                    name: "echo".into(),
+                    arguments: json!({}),
+                    provider_id: None,
+                },
+            },
+            agent_core::RunEvent::ToolExecutionFinished {
+                call_id: "call-1".into(),
+                result: agent_core::ToolResult::ok("hi"),
+            },
+        ];
+        let mapped = stream_events_from_history(&history);
+        assert_eq!(mapped[1]["type"], "tool_result");
+        assert_eq!(mapped[1]["data"]["toolName"], "echo");
+        assert_eq!(mapped[1]["data"]["toolCallId"], "call-1");
+    }
+
+    #[test]
+    fn persisted_cancelled_run_reports_cancelled_not_completed() {
+        let record = AgentRunRecord {
+            run_id: "run-1".into(),
+            user_id: "u1".into(),
+            idempotency_key: String::new(),
+            fingerprint: String::new(),
+            conversation_id: "conv-1".into(),
+            assistant_message_id: "msg-1".into(),
+            status: "cancelled".into(),
+            result: json!({ "response": { "assistant_message": { "content": "partial" } } }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let terminal = persisted_terminal_event(&record);
+        assert_eq!(terminal["type"], "cancelled");
+        let response = persisted_run_response(&record, Vec::new());
+        assert_eq!(response["status"], "cancelled");
+        assert!(response.get("response").is_some());
     }
 }

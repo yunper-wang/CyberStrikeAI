@@ -389,8 +389,8 @@ pub(super) async fn rbac_list_resources(
     Query(query): Query<RbacResourcesQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "rbac:read")?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 50);
-    let offset = query.offset.unwrap_or(0).max(0);
+    let limit = normalize_limit(query.limit, 50, 50);
+    let offset = normalize_offset(query.offset);
     let (mut resources, total) = state
         .db
         .list_rbac_resources(

@@ -52,8 +52,8 @@ pub(super) async fn knowledge_items(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "knowledge:read")?;
     require_knowledge_enabled(&state)?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 500);
-    let offset = query.offset.unwrap_or(0).max(0);
+    let limit = normalize_limit(query.limit, 50, 500);
+    let offset = normalize_offset(query.offset);
     if let Some(search) = query
         .search
         .as_deref()
@@ -66,6 +66,16 @@ pub(super) async fn knowledge_items(
             query.category.as_deref().unwrap_or("").trim(),
         )
         .await?;
+        // total 口径与非搜索分支一致：命中条目数（不是分类数）；
+        // limit/offset 同样生效，而不是整表返回。
+        let total = items.len() as i64;
+        let items = items
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect::<Vec<_>>();
+        let flat_items = serde_json::to_value(&items)
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
         let mut grouped: std::collections::BTreeMap<String, Vec<_>> =
             std::collections::BTreeMap::new();
         for item in items {
@@ -90,7 +100,10 @@ pub(super) async fn knowledge_items(
             .collect::<Vec<_>>();
         return Ok(Json(json!({
             "categories": categories,
-            "total": categories.len(),
+            "items": flat_items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
             "search": search,
             "is_search": true,
             "enabled": true,
@@ -103,7 +116,7 @@ pub(super) async fn knowledge_items(
             crate::knowledge::list_knowledge_categories(&state.db, limit, offset).await?
         } else {
             let items =
-                crate::knowledge::list_knowledge_items(&state.db, category, 0, 0, false).await?;
+                crate::knowledge::list_knowledge_items(&state.db, category, -1, 0, false).await?;
             (
                 vec![json!({
                     "category": category,
@@ -281,7 +294,7 @@ pub(super) async fn knowledge_retrieval_logs(
         &state.db,
         query.conversation_id.as_deref().unwrap_or(""),
         query.message_id.as_deref().unwrap_or(""),
-        query.limit.unwrap_or(50),
+        normalize_limit(query.limit, 50, 500),
     )
     .await?;
     Ok(Json(json!({ "logs": logs, "enabled": true })))
@@ -308,11 +321,12 @@ pub(super) async fn search_knowledge(
     if payload.query.trim().is_empty() {
         return Err(ApiError::BadRequest("query is required".into()));
     }
+    let limit = normalize_limit(payload.limit, 10, 100);
     let mut results = crate::knowledge::search_knowledge_semantic_with_config(
         &state.db,
         payload.query.trim(),
         payload.risk_type.as_deref().unwrap_or("").trim(),
-        payload.limit.unwrap_or(10),
+        limit,
         &settings,
     )
     .await?;
@@ -324,6 +338,7 @@ pub(super) async fn search_knowledge(
         )
         .await?
         .into_iter()
+        .take(limit as usize)
         .map(|item| json!({ "item": item, "similarity": 0.0, "score": 0.0 }))
         .collect();
     }
@@ -381,8 +396,8 @@ pub(super) async fn list_hitl_pending(
     Query(query): Query<HitlQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "hitl:read")?;
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 200);
+    let page = normalize_page(query.page);
+    let page_size = normalize_limit(query.page_size, 20, 200);
     let (items, total) = state
         .db
         .list_hitl_interrupts(
@@ -391,7 +406,7 @@ pub(super) async fn list_hitl_pending(
             &authenticated.0.user.id,
             &authenticated.0.scope,
             page_size,
-            (page - 1) * page_size,
+            page_offset(page, page_size),
         )
         .await?;
     Ok(Json(json!({
@@ -408,8 +423,8 @@ pub(super) async fn list_hitl_logs(
     Query(query): Query<HitlQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "hitl:read")?;
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 200);
+    let page = normalize_page(query.page);
+    let page_size = normalize_limit(query.page_size, 20, 200);
     let (items, total) = state
         .db
         .list_hitl_interrupts(
@@ -418,7 +433,7 @@ pub(super) async fn list_hitl_logs(
             &authenticated.0.user.id,
             &authenticated.0.scope,
             page_size,
-            (page - 1) * page_size,
+            page_offset(page, page_size),
         )
         .await?;
     Ok(Json(json!({

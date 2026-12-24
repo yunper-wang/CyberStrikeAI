@@ -123,7 +123,11 @@ npm run --prefix web/frontend build
 node --test web/frontend/tests/*.test.mjs
 ```
 
-构建产物必须同步到 `web/static/app/`。后端从 `server.static_dir` 托管静态资源并提供 SPA fallback。
+构建产物必须同步到 `web/static/app/`（`vite.config.mjs` 的 `outDir` 即 `../static/app`，`base=/static/app/`）。后端从 `server.static_dir` 托管静态资源并提供 SPA fallback。改完前端源码后必须重新 `npm run build` 并把 `web/static/app/` 的产物变更一并提交，否则线上仍是旧 UI；Docker 镜像默认使用仓库内预构建产物，只有 `--build-arg BUILD_FRONTEND=true` 时才在镜像内重编前端。
+
+i18n 语言包在 `web/static/i18n/{zh-CN,en-US,ru-RU,ar-SA}.json`，前端经 `/static/i18n/` 加载（`web/frontend/src/lib/i18n.js`，语言存 `localStorage cyberstrike-language`，缺省按浏览器语言）。当前接入面为侧栏导航与登录页文案，页面内部文案仍以中文硬编码为主，逐页用 `t('section.key', fallback)` 迁移；缺键回退中文。
+
+移动端校验脚本：`node scripts/mobile-shot.mjs --state=login|plain|drawer|chat` 与 `node scripts/mobile-tap-audit.mjs`（凭据经 `CSAI_AUDIT_USER/CSAI_AUDIT_PASS` 或 `--cookie`，Chrome 经 `CHROME_PATH` 或 Playwright 缓存发现）。两者针对当前 React UI，指向旧构建会以退出码 3 报 INCOMPATIBLE UI，不会假通过。
 
 ## 验证要求
 

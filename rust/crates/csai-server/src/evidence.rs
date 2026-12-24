@@ -238,7 +238,7 @@ async fn ensure_conversation_access(
         session,
         conversation_id,
         Some(&scope),
-        crate::access::MissingResource::Allow,
+        crate::access::MissingResource::RejectIfPresent,
     )
     .await
 }
@@ -254,7 +254,7 @@ async fn ensure_project_access(
         session,
         project_id,
         Some(&scope),
-        crate::access::MissingResource::Allow,
+        crate::access::MissingResource::RejectIfPresent,
     )
     .await
 }
@@ -1032,7 +1032,7 @@ async fn resolve_identity(
     conversation_id: Option<&str>,
     project_id: Option<&str>,
 ) -> Result<(String, String), ApiError> {
-    let mut conversation = conversation_id.unwrap_or_default().trim().to_owned();
+    let conversation = conversation_id.unwrap_or_default().trim().to_owned();
     let mut project = project_id.unwrap_or_default().trim().to_owned();
     if !conversation.is_empty() {
         ensure_conversation_access(state, session, &conversation).await?;
@@ -1050,9 +1050,9 @@ async fn resolve_identity(
             if project.is_empty() {
                 project = owner_project;
             }
-        } else {
-            conversation.clear();
         }
+        // 未知 conversation_id 已在 ensure_conversation_access 显式报错，
+        // 不再静默清空后假成功。
     }
     if !project.is_empty() {
         ensure_project_access(state, session, &project).await?;

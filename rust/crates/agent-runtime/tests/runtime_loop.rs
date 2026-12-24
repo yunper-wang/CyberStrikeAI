@@ -588,3 +588,171 @@ async fn long_tool_emits_periodic_progress() {
         .unwrap();
     assert!(last_progress < finished);
 }
+
+#[tokio::test]
+async fn empty_model_stream_retries_instead_of_silent_success() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelStreamEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+        }],
+        vec![
+            ModelStreamEvent::TextDelta("recovered".into()),
+            ModelStreamEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+        ],
+    ]));
+    let runtime = AgentRuntime::new(
+        provider.clone(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new("run-empty", "conv-empty", model(), "hi"));
+    let _ = collect_events(events).await;
+    let outcome = join.await.expect("task panicked").expect("run failed");
+    assert_eq!(outcome.response, "recovered");
+    assert_eq!(provider.calls(), 2);
+}
+
+#[tokio::test]
+async fn persistently_empty_model_stream_fails() {
+    let empty = || {
+        vec![ModelStreamEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+        }]
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![empty(), empty()]));
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime
+        .start(RunRequest::new("run-empty2", "conv-empty2", model(), "hi").with_retry_policy(1, 1));
+    let _ = collect_events(events).await;
+    let error = join
+        .await
+        .expect("task panicked")
+        .expect_err("empty stream must not succeed");
+    assert!(error.to_string().contains("empty response"), "{error}");
+}
+
+struct SlowProvider {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl ModelProvider for SlowProvider {
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+        _cancel: CancellationToken,
+    ) -> Result<ModelStream, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(Box::pin(stream::empty()))
+    }
+}
+
+#[tokio::test]
+async fn attempt_budget_caps_total_retry_time() {
+    // Scaled-down budget: a provider that never returns headers would
+    // otherwise burn per-attempt timeout x (retries + 1).
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = Arc::new(SlowProvider {
+        calls: calls.clone(),
+    });
+    let runtime = AgentRuntime::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let started = std::time::Instant::now();
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(
+        RunRequest::new("run-budget", "conv-budget", model(), "hi")
+            .with_model_attempt_budget_ms(300),
+    );
+    let _ = collect_events(events).await;
+    let error = join
+        .await
+        .expect("task panicked")
+        .expect_err("slow provider must fail");
+    let elapsed = started.elapsed();
+    assert!(error.to_string().contains("attempt budget"), "{error}");
+    assert!(elapsed < Duration::from_secs(3), "elapsed {elapsed:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn slow_http_mock_errors_within_scaled_budget_not_retry_product() {
+    // Real HTTP mock on 127.0.0.1 that never sends response headers.
+    // Scaled config: responseTimeoutMs=200 -> total budget defaults to
+    // 1.5x = 300ms, instead of 200ms x (4 retries + 1) + backoff.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock");
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(socket);
+            });
+        }
+    });
+    let mut spec = ModelSpec::new("openai", "mock-slow");
+    spec.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+    spec.api_key = Some("mock-key".into());
+    spec.extra = Some(serde_json::json!({ "responseTimeoutMs": 200 }));
+    let runtime = AgentRuntime::new(
+        Arc::new(agent_provider::RoutingProvider::new()),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(InMemorySessionStore::new()),
+    );
+    let started = std::time::Instant::now();
+    let RunHandle {
+        events,
+        control: _,
+        join,
+    } = runtime.start(RunRequest::new(
+        "run-slow-http",
+        "conv-slow-http",
+        spec,
+        "hi",
+    ));
+    let _ = collect_events(events).await;
+    let error = join
+        .await
+        .expect("task panicked")
+        .expect_err("slow mock must fail");
+    let elapsed = started.elapsed();
+    server.abort();
+    assert!(error.to_string().contains("attempt budget"), "{error}");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "elapsed {elapsed:?} should be ~300ms budget, not retry product"
+    );
+    eprintln!(
+        "slow-http mock elapsed={elapsed:?} accepts={}",
+        accepts.load(Ordering::SeqCst)
+    );
+    assert!(accepts.load(Ordering::SeqCst) >= 1);
+}

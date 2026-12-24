@@ -36,7 +36,7 @@ async fn memory_context(
             &authenticated.0,
             project_id,
             None,
-            crate::access::MissingResource::Allow,
+            crate::access::MissingResource::RejectIfPresent,
         )
         .await?;
     }

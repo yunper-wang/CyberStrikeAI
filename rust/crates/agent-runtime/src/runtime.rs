@@ -388,6 +388,18 @@ impl AgentRuntime {
             let mut interrupted = false;
             let mut tool_delta_announced = false;
 
+            // Total budget for this turn's model attempts (retries +
+            // failover) until first output. A per-attempt response
+            // timeout alone multiplies: default 120s x (4 retries + 1)
+            // + backoff ~= 10.4 minutes before the user sees an error.
+            // Default budget = 1.5x the single-attempt response timeout
+            // (120s -> 180s): one full slow attempt plus a shorter
+            // retry, or several fast failures with backoff. Once output
+            // is flowing the budget stops applying; the provider's
+            // stream-idle timeout governs long generations instead.
+            let attempt_budget = model_attempt_budget(&request, &models[active_model_index]);
+            let attempt_deadline = tokio::time::Instant::now() + attempt_budget;
+            let mut budget_exceeded = false;
             'model_channel: loop {
                 let model = models
                     .get(active_model_index)
@@ -421,6 +433,13 @@ impl AgentRuntime {
                                 interrupted = true;
                                 break 'model_channel;
                             }
+                            _ = tokio::time::sleep_until(attempt_deadline) => {
+                                budget_exceeded = true;
+                                Err(ProviderError::Transport(format!(
+                                    "model attempt budget of {} ms exceeded before first output",
+                                    attempt_budget.as_millis()
+                                )))
+                            }
                             result = &mut future => result,
                         }
                     };
@@ -441,6 +460,14 @@ impl AgentRuntime {
                                     biased;
                                     _ = cancel.cancelled() => {
                                         interrupted = true;
+                                        break;
+                                    }
+                                    _ = tokio::time::sleep_until(attempt_deadline), if !emitted_output => {
+                                        budget_exceeded = true;
+                                        stream_failure = Some(ProviderError::Transport(format!(
+                                            "model attempt budget of {} ms exceeded before first output",
+                                            attempt_budget.as_millis()
+                                        )));
                                         break;
                                     }
                                     command = commands.recv(), if commands_open => {
@@ -541,16 +568,45 @@ impl AgentRuntime {
                             "model stream ended before a finish event".into(),
                         ));
                     }
+                    // An empty stream ([DONE] with no text/thinking/tool
+                    // calls) is a provider failure, not a silent success:
+                    // route it through retry/failover like other
+                    // protocol errors instead of finishing with "".
+                    if stream_failure.is_none()
+                        && stop_reason.is_some()
+                        && text.is_empty()
+                        && thinking.is_empty()
+                        && thinking_signature.is_empty()
+                        && accumulator.slots.is_empty()
+                    {
+                        stream_failure = Some(ProviderError::Protocol(
+                            "model returned an empty response (no text, thinking, or tool calls)"
+                                .into(),
+                        ));
+                    }
 
                     let Some(failure) = stream_failure else {
                         break 'model_channel;
                     };
                     let retryable = !emitted_output && provider_error_is_retryable(&failure);
                     let error_text = failure.to_string();
+                    if !emitted_output
+                        && !matches!(&failure, ProviderError::Cancelled)
+                        && (budget_exceeded || tokio::time::Instant::now() >= attempt_deadline)
+                    {
+                        return Err(RuntimeError::Provider(format!(
+                            "model attempt budget of {} ms exceeded before first output; last error: {error_text}",
+                            attempt_budget.as_millis()
+                        )));
+                    }
                     if retryable && retry_attempt < max_retries {
                         retry_attempt += 1;
+                        let remaining_ms = attempt_deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .as_millis() as u64;
                         let delay_ms =
-                            retry_delay_ms(retry_attempt - 1, request.retry_max_delay_ms);
+                            retry_delay_ms(retry_attempt - 1, request.retry_max_delay_ms)
+                                .min(remaining_ms);
                         self.emit(
                             &events,
                             RunEvent::ModelRetry {
@@ -1801,6 +1857,34 @@ fn incomplete_workflow_prompt(completion_tool: &str) -> String {
 
 fn provider_error_is_retryable(error: &ProviderError) -> bool {
     error.is_retryable()
+}
+
+/// Default single-attempt response timeout in agent-provider; kept in
+/// sync so the total budget scales with a channel's configured
+/// `responseTimeoutMs` extra field instead of silently overriding it.
+const DEFAULT_RESPONSE_TIMEOUT_MS: u64 = 120_000;
+const MAX_MODEL_ATTEMPT_BUDGET_MS: u64 = 30 * 60 * 1_000;
+
+fn model_attempt_budget(request: &RunRequest, model: &agent_core::ModelSpec) -> Duration {
+    if request.model_attempt_budget_ms > 0 {
+        return Duration::from_millis(
+            request
+                .model_attempt_budget_ms
+                .clamp(1, MAX_MODEL_ATTEMPT_BUDGET_MS),
+        );
+    }
+    let single_ms = model
+        .extra
+        .as_ref()
+        .and_then(|extra| {
+            extra
+                .get("responseTimeoutMs")
+                .or_else(|| extra.get("response_timeout_ms"))
+        })
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(DEFAULT_RESPONSE_TIMEOUT_MS)
+        .clamp(1, 10 * 60 * 1_000);
+    Duration::from_millis((single_ms.saturating_mul(3) / 2).max(single_ms))
 }
 
 fn retry_delay_ms(retry_index: u32, configured_max_delay_ms: u64) -> u64 {

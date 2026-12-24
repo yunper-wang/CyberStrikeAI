@@ -45,7 +45,8 @@ function formFromRecord(record) {
     // 后端返回的口令可能是掩码常量：原样回写表示不改口令，故编辑时预填原值不动。
     password: record.password || '',
     type: record.type || 'php',
-    method: String(record.method || 'post').toLowerCase(),
+    // 旧 GET 连接打开编辑即映射为 POST，避免密码进 URL（后端拒绝 GET+密码）
+    method: 'post',
     cmd_param: record.cmdParam || record.cmd_param || '',
     encoding: record.encoding || 'auto',
     os: record.os || 'auto',
@@ -223,7 +224,7 @@ export default function WebshellPage() {
       url,
       password: values.password || '',
       type: values.type || 'php',
-      method: values.method || 'post',
+      method: 'post',
       cmd_param: String(values.cmd_param || '').trim(),
       encoding: values.encoding || 'auto',
       os: values.os || 'auto',
@@ -452,7 +453,7 @@ export default function WebshellPage() {
                 <Select options={TYPE_OPTIONS} value={form.values.type}
                   onChange={e => setField('type', e.target.value)} />
               </Field>
-              <Field label="请求方法">
+              <Field label="请求方法" hint="密码走 POST 请求体，不进 URL/日志">
                 <Select options={METHOD_OPTIONS} value={form.values.method}
                   onChange={e => setField('method', e.target.value)} />
               </Field>

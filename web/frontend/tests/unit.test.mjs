@@ -1017,3 +1017,111 @@ describe('failoverConfig: 两个历史配置位置', () => {
     assert.deepEqual(failoverConfig(undefined), { list: [], retries: '0' });
   });
 });
+
+/* ---------------- usage / 终态吸收 / blocks 上限（round10 低级组） ---------------- */
+import { MAX_BLOCKS } from '../src/pages/chat/stream.js';
+
+describe('stream: usage 事件', () => {
+  test('usage 静默更新用量，不成未识别块、不进原始事件', () => {
+    const state = reduceStreamEvents([
+      { type: 'response_delta', data: { delta: 'hi' } },
+      { type: 'usage', data: { input_tokens: 10, output_tokens: 5 } },
+      { type: 'usage', data: { input_tokens: 20, output_tokens: 9 } },
+      { type: 'done', data: { status: 'completed' } }
+    ]);
+    assert.equal(KNOWN_EVENT_TYPES.has('usage'), true);
+    assert.deepEqual(state.usage, { input_tokens: 20, output_tokens: 9 });
+    assert.equal(state.blocks.filter(b => b.kind === 'unknown').length, 0);
+    assert.equal(state.events.some(e => e.type === 'usage'), false);
+    assert.equal(state.status, 'done');
+  });
+});
+
+describe('stream: 终态吸收与终态正文优先', () => {
+  test('error 后 done 不翻转、不重复终态 note', () => {
+    const state = reduceStreamEvents([
+      { type: 'response_delta', data: { delta: 'partial' } },
+      { type: 'error', message: 'boom', data: {} },
+      { type: 'done', data: { status: 'failed' } },
+      { type: 'done', data: { status: 'completed' } }
+    ]);
+    assert.equal(state.status, 'error');
+    assert.equal(state.blocks.filter(b => b.title === '执行出错').length, 1);
+  });
+
+  test('cancelled 后 done(status=cancelled) 保持 cancelled 且只一条 note', () => {
+    const state = reduceStreamEvents([
+      { type: 'cancelled', message: '已停止生成', data: { content: 'partial-final' } },
+      { type: 'done', data: { status: 'cancelled' } }
+    ]);
+    assert.equal(state.status, 'cancelled');
+    assert.equal(state.text, 'partial-final');
+    assert.equal(state.blocks.filter(b => b.title === '已停止生成').length, 1);
+  });
+
+  test('只有 done(status=cancelled) 也识别为取消而非完成', () => {
+    const state = reduceStreamEvents([
+      { type: 'response_delta', data: { delta: 'x' } },
+      { type: 'done', data: { status: 'cancelled' } }
+    ]);
+    assert.equal(state.status, 'cancelled');
+  });
+
+  test('终态正文覆盖部分文本；终态后普通事件被吸收', () => {
+    const state = reduceStreamEvents([
+      { type: 'response_delta', data: { delta: 'partial…' } },
+      { type: 'done', data: { status: 'completed', content: '完整终态正文' } },
+      { type: 'progress', message: 'late', data: {} },
+      { type: 'error', message: 'late error', data: {} }
+    ]);
+    assert.equal(state.status, 'done');
+    assert.equal(state.text, '完整终态正文');
+    assert.equal(state.blocks.length, 0);
+  });
+});
+
+describe('stream: blocks 上限与进度合并', () => {
+  test('5000 条 progress 合并为一条，不再产生 5000 blocks', () => {
+    const events = Array.from({ length: 5000 }, (_, i) => ({
+      type: 'progress', message: `step ${i}`, data: {}
+    }));
+    const state = reduceStreamEvents(events);
+    assert.ok(state.blocks.length <= 2, `blocks=${state.blocks.length}`);
+    assert.equal(state.blocks.at(-1).message, 'step 4999');
+  });
+
+  test('异类块超过上限时折叠最早块并计数', () => {
+    const events = Array.from({ length: MAX_BLOCKS + 200 }, (_, i) => ({
+      type: 'warning', message: `w${i}`, data: {}
+    }));
+    const state = reduceStreamEvents(events);
+    assert.ok(state.blocks.length <= MAX_BLOCKS + 1, `blocks=${state.blocks.length}`);
+    assert.ok(state.droppedBlocks >= 200, `dropped=${state.droppedBlocks}`);
+    assert.equal(state.blocks[0].title, '过程已折叠');
+    assert.equal(state.blocks.at(-1).message, `w${MAX_BLOCKS + 199}`);
+  });
+});
+
+/* ---------------- i18n 纯函数 ---------------- */
+import { normalizeLocale, translate } from '../src/lib/i18n.js';
+
+describe('i18n: locale 归一与翻译回退', () => {
+  test('normalizeLocale', () => {
+    assert.equal(normalizeLocale('en-GB'), 'en-US');
+    assert.equal(normalizeLocale('ru'), 'ru-RU');
+    assert.equal(normalizeLocale('ar-EG'), 'ar-SA');
+    assert.equal(normalizeLocale('zh-TW'), 'zh-CN');
+    assert.equal(normalizeLocale(''), 'zh-CN');
+    assert.equal(normalizeLocale('en-US'), 'en-US');
+  });
+  test('translate 命中/缺键回退/插值', () => {
+    const messages = { nav: { chat: 'Chat' }, header: { userMenuFor: 'User menu: {{name}}' } };
+    assert.equal(translate(messages, 'nav.chat', '对话'), 'Chat');
+    assert.equal(translate(messages, 'nav.missing', '回退'), '回退');
+    assert.equal(translate(null, 'nav.chat', '对话'), '对话');
+    assert.equal(
+      translate(messages, 'header.userMenuFor', '用户菜单', { name: 'admin' }),
+      'User menu: admin'
+    );
+  });
+});

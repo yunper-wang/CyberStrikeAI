@@ -95,9 +95,52 @@ pub(super) fn is_masked_secret(value: &str) -> bool {
 }
 
 pub(super) fn mask_config_value(value: &mut serde_json::Value) {
+    mask_config_value_at(value, &mut Vec::new());
+}
+
+fn mask_config_value_at(value: &mut serde_json::Value, path: &mut Vec<String>) {
+    // 外部 MCP 的 args/url/env 与列表/详情同级脱敏，避免 config:read
+    // 绕过 MCP 接口拿到明文凭据（external_mcp 段不可经此接口回写，
+    // 无掩码落盘风险；MCP 接口保存走 refill 回填）。
+    let in_external_mcp_server = path.len() == 3
+        && path[0] == "external_mcp"
+        && path[1] == "servers";
     match value {
         serde_json::Value::Object(map) => {
             for (key, child) in map {
+                if in_external_mcp_server {
+                    match key.as_str() {
+                        "args" => {
+                            if let Some(items) = child.as_array() {
+                                let args = items
+                                    .iter()
+                                    .filter_map(|item| item.as_str().map(str::to_owned))
+                                    .collect::<Vec<_>>();
+                                if args.len() == items.len() {
+                                    *child = json!(crate::external_mcp::mask_args(&args));
+                                }
+                            }
+                            continue;
+                        }
+                        "url" => {
+                            if let Some(url) = child.as_str() {
+                                *child = json!(crate::external_mcp::mask_url_secrets(url));
+                            }
+                            continue;
+                        }
+                        "env" => {
+                            if let Some(environment) = child.as_object_mut() {
+                                for env_value in environment.values_mut() {
+                                    if !env_value.is_null() {
+                                        *env_value = json!("***");
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if is_headers_config_key(key) {
                     // Custom channel headers routinely carry credentials
                     // under arbitrary names (X-Api-Key, X-Org-Token, ...),
@@ -120,13 +163,15 @@ pub(super) fn mask_config_value(value: &mut serde_json::Value) {
                         *child = json!("***");
                     }
                 } else {
-                    mask_config_value(child);
+                    path.push(key.clone());
+                    mask_config_value_at(child, path);
+                    path.pop();
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                mask_config_value(item);
+                mask_config_value_at(item, path);
             }
         }
         _ => {}
@@ -1347,16 +1392,18 @@ pub(super) async fn config_tools(
             "missing permission: mcp:read or config:read".into(),
         ));
     }
-    let page = query
-        .get("page")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(1);
-    let page_size = query
-        .get("page_size")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=100).contains(value))
-        .unwrap_or(20);
+    let page = normalize_page(
+        query
+            .get("page")
+            .and_then(|value| value.trim().parse::<i64>().ok()),
+    ) as usize;
+    let page_size = normalize_limit(
+        query
+            .get("page_size")
+            .and_then(|value| value.trim().parse::<i64>().ok()),
+        20,
+        100,
+    ) as usize;
     let search = query
         .get("search")
         .map(|value| value.trim().to_ascii_lowercase())

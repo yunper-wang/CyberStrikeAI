@@ -138,7 +138,7 @@ impl Database {
         permissions: &[String],
     ) -> Result<RbacRole, DatabaseError> {
         let name = validate_role_name(name)?;
-        let scope = validate_scope(scope);
+        let scope = validate_scope(scope)?;
         let permissions = validate_permissions(permissions)?;
         let id = Uuid::new_v4().to_string();
         let now = sqlite_time_now();
@@ -196,7 +196,7 @@ impl Database {
             ));
         }
         let name = validate_role_name(name)?;
-        let scope = validate_scope(scope);
+        let scope = validate_scope(scope)?;
         let permissions = validate_permissions(permissions)?;
         let now = sqlite_time_now();
         let mut transaction = self.pool().begin().await?;
@@ -574,24 +574,24 @@ impl Database {
     ) -> Result<(Vec<RbacResource>, i64), DatabaseError> {
         let resource_type = resource_type.trim();
         let query = query.trim();
-        let pattern = format!("%{query}%");
+        let pattern = format!("%{}%", crate::db::escape_like(query));
         let rows = match resource_type {
             "" => sqlx::query(
                 r#"
                 SELECT id, name AS label, '' AS detail, 'project' AS resource_type
-                FROM projects WHERE name LIKE ? OR id LIKE ?
+                FROM projects WHERE name LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\'
                 UNION ALL
                 SELECT id, title AS label, '' AS detail, 'conversation' AS resource_type
-                FROM conversations WHERE title LIKE ? OR id LIKE ?
+                FROM conversations WHERE title LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\'
                 UNION ALL
                 SELECT id, host AS label, COALESCE(ip, '') AS detail, 'asset' AS resource_type
-                FROM assets WHERE host LIKE ? OR id LIKE ?
+                FROM assets WHERE host LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\'
                 UNION ALL
                 SELECT id, title AS label, COALESCE(target, '') AS detail, 'vulnerability' AS resource_type
-                FROM vulnerabilities WHERE title LIKE ? OR id LIKE ?
+                FROM vulnerabilities WHERE title LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\'
                 UNION ALL
                 SELECT id, name AS label, '' AS detail, 'workflow' AS resource_type
-                FROM workflow_definitions WHERE name LIKE ? OR id LIKE ?
+                FROM workflow_definitions WHERE name LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\'
                 ORDER BY label COLLATE NOCASE LIMIT ? OFFSET ?
                 "#,
             )
@@ -619,7 +619,7 @@ impl Database {
                 };
                 let sql = format!(
                     "SELECT id, {label} AS label, {detail} AS detail, ? AS resource_type \
-                     FROM {table} WHERE {label} LIKE ? OR id LIKE ? \
+                     FROM {table} WHERE {label} LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' \
                      ORDER BY {label} COLLATE NOCASE LIMIT ? OFFSET ?"
                 );
                 sqlx::query(&sql)
@@ -655,17 +655,17 @@ impl Database {
         resource_type: &str,
         query: &str,
     ) -> Result<i64, DatabaseError> {
-        let pattern = format!("%{query}%");
+        let pattern = format!("%{}%", crate::db::escape_like(query));
         let count = match resource_type {
             "" => {
                 sqlx::query_scalar(
                     r#"
                 SELECT
-                    (SELECT COUNT(*) FROM projects WHERE name LIKE ? OR id LIKE ?) +
-                    (SELECT COUNT(*) FROM conversations WHERE title LIKE ? OR id LIKE ?) +
-                    (SELECT COUNT(*) FROM assets WHERE host LIKE ? OR id LIKE ?) +
-                    (SELECT COUNT(*) FROM vulnerabilities WHERE title LIKE ? OR id LIKE ?) +
-                    (SELECT COUNT(*) FROM workflow_definitions WHERE name LIKE ? OR id LIKE ?)
+                    (SELECT COUNT(*) FROM projects WHERE name LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\') +
+                    (SELECT COUNT(*) FROM conversations WHERE title LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\') +
+                    (SELECT COUNT(*) FROM assets WHERE host LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\') +
+                    (SELECT COUNT(*) FROM vulnerabilities WHERE title LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\') +
+                    (SELECT COUNT(*) FROM workflow_definitions WHERE name LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\')
                 "#,
                 )
                 .bind(&pattern)
@@ -751,7 +751,7 @@ async fn count_table(
     label: &str,
     pattern: &str,
 ) -> Result<i64, DatabaseError> {
-    let sql = format!("SELECT COUNT(*) FROM {table} WHERE {label} LIKE ? OR id LIKE ?");
+    let sql = format!("SELECT COUNT(*) FROM {table} WHERE {label} LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'");
     Ok(sqlx::query_scalar(&sql)
         .bind(pattern)
         .bind(pattern)
@@ -770,11 +770,16 @@ fn validate_role_name(value: &str) -> Result<&str, DatabaseError> {
     }
 }
 
-fn validate_scope(value: &str) -> &str {
-    match value.trim() {
-        "all" => "all",
-        "own" => "own",
-        _ => "assigned",
+fn validate_scope(value: &str) -> Result<&'static str, DatabaseError> {
+    // 空值沿用历史默认 assigned；非空未知值显式报错，不再静默降级，
+    // 避免调用方以为设置了某种数据范围实际却落成另一种。
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "assigned" => Ok("assigned"),
+        "all" => Ok("all"),
+        "own" => Ok("own"),
+        other => Err(DatabaseError::Invalid(format!(
+            "scope must be all, assigned or own, got: {other}"
+        ))),
     }
 }
 
@@ -814,5 +819,20 @@ fn map_unique(message: &'static str) -> impl FnOnce(sqlx::Error) -> DatabaseErro
         } else {
             DatabaseError::Sqlx(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_scope;
+
+    #[test]
+    fn validate_scope_rejects_unknown_values() {
+        assert_eq!(validate_scope("all").unwrap(), "all");
+        assert_eq!(validate_scope(" assigned ").unwrap(), "assigned");
+        assert_eq!(validate_scope("OWN").unwrap(), "own");
+        assert_eq!(validate_scope("").unwrap(), "assigned");
+        assert!(validate_scope("everything").is_err());
+        assert!(validate_scope("admin").is_err());
     }
 }

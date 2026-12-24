@@ -312,7 +312,7 @@ pub async fn list_knowledge_categories(
     for row in rows {
         let category: String = row.get("category");
         let item_count: i64 = row.get("item_count");
-        let items = list_knowledge_items(db, &category, 0, 0, false).await?;
+        let items = list_knowledge_items(db, &category, -1, 0, false).await?;
         categories.push(json!({
             "category": category,
             "itemCount": item_count,
@@ -378,13 +378,13 @@ pub async fn search_knowledge_keyword(
     if keyword.is_empty() {
         return Err(DatabaseError::Invalid("search keyword is required".into()));
     }
-    let pattern = format!("%{keyword}%");
+    let pattern = format!("%{}%", crate::db::escape_like(keyword));
     let rows = sqlx::query(
         r#"
         SELECT id, category, title, file_path, '' AS content, created_at, updated_at
         FROM knowledge_base_items
-        WHERE (LOWER(title) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?)
-               OR LOWER(file_path) LIKE LOWER(?) OR LOWER(COALESCE(content, '')) LIKE LOWER(?))
+        WHERE (LOWER(title) LIKE LOWER(?) ESCAPE '\' OR LOWER(category) LIKE LOWER(?) ESCAPE '\'
+               OR LOWER(file_path) LIKE LOWER(?) ESCAPE '\' OR LOWER(COALESCE(content, '')) LIKE LOWER(?) ESCAPE '\')
           AND (? = '' OR category = ?)
         ORDER BY category, title
         "#,

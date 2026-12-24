@@ -388,6 +388,7 @@ pub enum ApiError {
     Conflict(String),
     BadGateway(String),
     TooManyRequests(String),
+    PayloadTooLarge(String),
     PreconditionRequired(String),
     ServiceUnavailable(String),
     Internal(String),
@@ -410,6 +411,7 @@ impl std::fmt::Display for ApiError {
             | Self::Conflict(message)
             | Self::BadGateway(message)
             | Self::TooManyRequests(message)
+            | Self::PayloadTooLarge(message)
             | Self::PreconditionRequired(message)
             | Self::ServiceUnavailable(message)
             | Self::Internal(message) => message,
@@ -429,12 +431,144 @@ impl IntoResponse for ApiError {
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
             Self::BadGateway(message) => (StatusCode::BAD_GATEWAY, message),
             Self::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
+            Self::PayloadTooLarge(message) => (StatusCode::PAYLOAD_TOO_LARGE, message),
             Self::PreconditionRequired(message) => (StatusCode::PRECONDITION_REQUIRED, message),
             Self::ServiceUnavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
         };
         (status, Json(json!({ "error": message }))).into_response()
     }
+}
+
+/// 统一分页语义（项目/漏洞/资产/知识库等列表端点共用）：
+/// - `limit`/`page_size` 缺失或 <= 0 时用模块默认值；超过模块上限时
+///   钳制到上限（不回退默认值）；各模块的默认值/上限可不同，但规则一致。
+/// - `offset` 缺失或为负时为 0；`page` 缺失或 < 1 时为 1。
+/// - 非数字参数由 Query extractor 统一拒绝（400）。
+pub(super) fn normalize_limit(value: Option<i64>, default: i64, max: i64) -> i64 {
+    match value {
+        Some(value) if value > 0 => value.min(max),
+        _ => default,
+    }
+}
+
+pub(super) fn normalize_offset(value: Option<i64>) -> i64 {
+    value.unwrap_or(0).max(0)
+}
+
+pub(super) fn normalize_page(value: Option<i64>) -> i64 {
+    value.unwrap_or(1).max(1)
+}
+
+pub(super) fn page_offset(page: i64, limit: i64) -> i64 {
+    page.saturating_sub(1).max(0).saturating_mul(limit)
+}
+
+/// 与 axum `DefaultBodyLimit` 默认值一致的请求体上限。
+const DEFAULT_BODY_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn body_limit_for_path(path: &str) -> u64 {
+    // 与各端点显式设置的 DefaultBodyLimit / 手动 to_bytes 上限保持一致，
+    // 其余端点走 axum 默认 2 MiB。
+    if path == "/api/config/backup/inspect" {
+        50 * 1024 * 1024 * 1024
+    } else if path == "/api/workflow-package-inspections" {
+        10 * 1024 * 1024
+    } else if path.starts_with("/api/plugins/gateway/")
+        || path.starts_with("/api/plugins/proxy/")
+    {
+        64 * 1024 * 1024
+    } else {
+        DEFAULT_BODY_LIMIT_BYTES
+    }
+}
+
+/// 超大请求体统一返回 413 JSON，而不是 extractor 的纯文本拒绝或连接
+/// 被直接断开。关键点：拒绝前先排空（丢弃）请求体——若在客户端仍在
+/// 发送时直接响应并关连接，客户端会收到 RST/Broken pipe，根本读不到
+/// 413。排空有上限（64 MiB / 30s）， 超过上限仍直接拒绝防滥用。
+const MAX_BODY_DRAIN_BYTES: u64 = 64 * 1024 * 1024;
+
+async fn drain_body(body: Body, already_read: u64) {
+    use futures_util::StreamExt;
+    let mut stream = body.into_data_stream();
+    let mut drained = already_read;
+    while drained <= MAX_BODY_DRAIN_BYTES {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), stream.next()).await {
+            Ok(Some(Ok(chunk))) => drained = drained.saturating_add(chunk.len() as u64),
+            _ => break,
+        }
+    }
+}
+
+async fn reject_oversized_body(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let limit = body_limit_for_path(request.uri().path());
+    let too_large = || {
+        ApiError::PayloadTooLarge(format!("request body exceeds the {limit} byte limit"))
+            .into_response()
+    };
+    if limit > DEFAULT_BODY_LIMIT_BYTES {
+        // 显式大上限端点（备份检查/插件网关等）不缓冲 body，只按
+        // Content-Length 预检并排空后拒绝；其余情况交给端点自身上限，
+        // 下游 413 纯文本统一改写为 JSON。
+        let declared = request
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        if declared.is_some_and(|length| length > limit) {
+            drain_body(request.into_body(), 0).await;
+            return too_large();
+        }
+        let response = next.run(request).await;
+        if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+            && !response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("application/json"))
+        {
+            return too_large();
+        }
+        return response;
+    }
+    // 默认上限端点：缓冲读取（与 Json/Multipart extractor 本来的行为
+    // 一致），超限则排空剩余 body 后返回 413 JSON，chunked 同样生效。
+    use futures_util::StreamExt;
+    let (parts, body) = request.into_parts();
+    let mut stream = body.into_data_stream();
+    let mut buffered: Vec<u8> = Vec::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            break;
+        };
+        total = total.saturating_add(chunk.len() as u64);
+        if total > limit {
+            // 排空剩余部分（有上限），确保客户端能读到 413 响应。
+            let mut drained = total;
+            while drained <= MAX_BODY_DRAIN_BYTES {
+                match tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+                    .await
+                {
+                    Ok(Some(Ok(chunk))) => {
+                        drained = drained.saturating_add(chunk.len() as u64)
+                    }
+                    _ => break,
+                }
+            }
+            return too_large();
+        }
+        buffered.extend_from_slice(&chunk);
+    }
+    next.run(axum::extract::Request::from_parts(
+        parts,
+        Body::from(buffered),
+    ))
+    .await
 }
 
 impl From<DatabaseError> for ApiError {
@@ -1523,6 +1657,7 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::rbac_middleware::enforce,
         ))
+        .layer(axum::middleware::from_fn(reject_oversized_body))
         .layer(cors)
         .with_state(state)
 }
@@ -1660,7 +1795,9 @@ struct SetPinnedRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetProjectRequest {
-    #[serde(default)]
+    // 同时接受 projectId 与 project_id，避免蛇形写法被静默忽略后
+    // 以空值假成功（解绑）。
+    #[serde(default, alias = "project_id")]
     project_id: String,
 }
 
@@ -2525,6 +2662,44 @@ mod runtime_path_migration_tests {
         assert_eq!(
             rewrite_path_component("data/pi-sessions-backup", "pi-sessions", "agent-sessions"),
             None
+        );
+    }
+
+    #[test]
+    fn pagination_semantics_clamp_upper_bound_not_fallback() {
+        // 超上限钳制到上限，不回退默认值（漏洞 limit=200 -> 100 而非 20）。
+        assert_eq!(normalize_limit(Some(200), 20, 100), 100);
+        assert_eq!(normalize_limit(Some(10_000), 50, 500), 500);
+        // 缺失/非正用默认值；正常值原样。
+        assert_eq!(normalize_limit(None, 20, 100), 20);
+        assert_eq!(normalize_limit(Some(0), 20, 100), 20);
+        assert_eq!(normalize_limit(Some(-5), 50, 500), 50);
+        assert_eq!(normalize_limit(Some(30), 20, 100), 30);
+        assert_eq!(normalize_offset(None), 0);
+        assert_eq!(normalize_offset(Some(-1)), 0);
+        assert_eq!(normalize_offset(Some(40)), 40);
+        assert_eq!(normalize_page(None), 1);
+        assert_eq!(normalize_page(Some(0)), 1);
+        assert_eq!(normalize_page(Some(-3)), 1);
+        assert_eq!(normalize_page(Some(3)), 3);
+        assert_eq!(page_offset(3, 20), 40);
+        assert_eq!(page_offset(i64::MAX, 100), i64::MAX);
+    }
+
+    #[test]
+    fn body_limit_for_path_keeps_explicit_route_limits() {
+        assert_eq!(body_limit_for_path("/api/projects"), 2 * 1024 * 1024);
+        assert_eq!(
+            body_limit_for_path("/api/config/backup/inspect"),
+            50 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            body_limit_for_path("/api/workflow-package-inspections"),
+            10 * 1024 * 1024
+        );
+        assert_eq!(
+            body_limit_for_path("/api/plugins/gateway/abc"),
+            64 * 1024 * 1024
         );
     }
 }

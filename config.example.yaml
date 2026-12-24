@@ -413,6 +413,7 @@ multi_agent:
     model_retry_max_backoff_sec: 0 # 重试退避上限秒数；0 使用 Runtime 默认 30 秒
     model_failover_channels: [] # 备用渠道 ID 列表（ai.channels 的键），按顺序切换
     model_failover_max_retries: 0 # 最大切换次数；0 表示整条备用链都可切换
+    model_attempt_budget_sec: 0 # 单轮模型尝试总时限秒数（跨重试+故障切换，至首个输出为止）；0=默认 1.5×单次响应超时（默认 120s→180s），避免 120s×5 次重试约 10.4 分钟才报错
     empty_response_continue_max_attempts: 5
 
 # 数据库配置

@@ -132,6 +132,28 @@ pub(super) fn probe_defaults_from_legacy(legacy: &crate::config::OpenAiConfig) -
     }
 }
 
+/// 同源判定：scheme + host + port（默认端口归一）。路径不同不算换主机。
+fn probe_origin(base_url: &str) -> Option<(String, String, u16)> {
+    let url = reqwest::Url::parse(base_url.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((url.scheme().to_ascii_lowercase(), host, port))
+}
+
+/// 已存密钥只能发往配置的原始主机：base_url 换主机（scheme/host/port
+/// 任一变化）时必须重新输入密钥，否则拒绝，避免把已存 API Key /
+/// 自定义 headers 转发到任意主机。
+fn ensure_probe_same_origin(base_url: &str, stored_base_url: &str) -> Result<(), ApiError> {
+    match (probe_origin(base_url), probe_origin(stored_base_url)) {
+        (Some(target), Some(stored)) if target == stored => Ok(()),
+        _ => Err(ApiError::BadRequest(
+            "base_url 主机已变更：已保存的 API Key/自定义 headers 只能发往配置的原始主机，\
+             请重新输入 API Key（及自定义 headers）后再测试"
+                .into(),
+        )),
+    }
+}
+
 pub(super) fn resolve_probe_endpoint(
     state: &AppState,
     payload: &Value,
@@ -161,28 +183,67 @@ pub(super) fn resolve_probe_endpoint(
     }
     let mut provider = probe_value(payload, containers, "provider");
     if provider.is_empty() {
-        provider = stored.provider;
+        provider = stored.provider.clone();
     }
+    let default_base_url = if provider.contains("claude") || provider.contains("anthropic") {
+        "https://api.anthropic.com/v1"
+    } else {
+        "https://api.openai.com/v1"
+    };
+    // 已存密钥的原始主机：配置的 base_url，未配置时为 provider 默认主机。
+    let stored_base_url = if stored.base_url.trim().is_empty() {
+        default_base_url.to_owned()
+    } else {
+        stored.base_url.clone()
+    };
     let mut base_url = probe_value(payload, containers, "base_url");
     if base_url.is_empty() {
-        base_url = stored.base_url;
+        base_url = stored_base_url.clone();
     }
-    if base_url.is_empty() {
-        base_url = if provider.contains("claude") || provider.contains("anthropic") {
-            "https://api.anthropic.com/v1".into()
-        } else {
-            "https://api.openai.com/v1".into()
-        };
-    }
-    let mut api_key = probe_value(payload, containers, "api_key");
-    if api_key.is_empty() || is_masked_probe_secret(&api_key) {
-        api_key = stored.api_key;
-    }
+    let submitted_api_key = probe_value(payload, containers, "api_key");
+    let uses_stored_api_key = (submitted_api_key.is_empty()
+        || is_masked_probe_secret(&submitted_api_key))
+        && !stored.api_key.trim().is_empty();
+    let api_key = if submitted_api_key.is_empty() || is_masked_probe_secret(&submitted_api_key) {
+        stored.api_key.clone()
+    } else {
+        submitted_api_key
+    };
     let mut model = probe_value(payload, containers, "model");
     if model.is_empty() {
-        model = stored.model;
+        model = stored.model.clone();
     }
-    let headers = resolve_probe_headers(probe_headers(payload, containers), &stored.headers)?;
+    let submitted_headers = probe_headers(payload, containers);
+    // 显式提交空 headers 对象表示本次不带自定义头（换主机时可借此
+    // 弃用已存 headers）；完全未提交才沿用已存。
+    let headers_explicitly_empty = submitted_headers.is_none()
+        && containers
+            .iter()
+            .any(|container| {
+                payload
+                    .get(*container)
+                    .is_some_and(|value| value.get("headers").is_some())
+            })
+        || (submitted_headers.is_none() && payload.get("headers").is_some());
+    // 已存 headers 同样是凭据：未提交（沿用已存）或掩码回填都算
+    // 使用已存密钥，受同源约束。
+    let uses_stored_headers = match &submitted_headers {
+        None => {
+            !headers_explicitly_empty
+                && stored.headers.values().any(|value| !value.trim().is_empty())
+        }
+        Some(headers) => headers
+            .values()
+            .any(|value| is_masked_probe_secret(value)),
+    };
+    if uses_stored_api_key || uses_stored_headers {
+        ensure_probe_same_origin(&base_url, &stored_base_url)?;
+    }
+    let headers = if headers_explicitly_empty {
+        BTreeMap::new()
+    } else {
+        resolve_probe_headers(submitted_headers, &stored.headers)?
+    };
     Ok(ProbeTarget {
         provider: provider.to_ascii_lowercase(),
         base_url: base_url.trim_end_matches('/').to_owned(),

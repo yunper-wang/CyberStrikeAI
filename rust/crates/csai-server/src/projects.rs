@@ -188,7 +188,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Project>, i64), DatabaseError> {
-        let pattern = format!("%{search}%");
+        let pattern = format!("%{}%", escape_like(search));
         let rows = sqlx::query(
             r#"
             SELECT id, name, COALESCE(description, '') AS description,
@@ -204,9 +204,9 @@ impl Database {
                          AND a.resource_id = projects.id
                    ))
               AND (? = '' OR status = ?)
-              AND (? = '' OR LOWER(name) LIKE LOWER(?)
-                   OR LOWER(COALESCE(description, '')) LIKE LOWER(?)
-                   OR LOWER(id) LIKE LOWER(?))
+              AND (? = '' OR LOWER(name) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(COALESCE(description, '')) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(id) LIKE LOWER(?) ESCAPE '\')
             ORDER BY pinned DESC, updated_at DESC
             LIMIT ? OFFSET ?
             "#,
@@ -236,9 +236,9 @@ impl Database {
                          AND a.resource_id = projects.id
                    ))
               AND (? = '' OR status = ?)
-              AND (? = '' OR LOWER(name) LIKE LOWER(?)
-                   OR LOWER(COALESCE(description, '')) LIKE LOWER(?)
-                   OR LOWER(id) LIKE LOWER(?))
+              AND (? = '' OR LOWER(name) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(COALESCE(description, '')) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(id) LIKE LOWER(?) ESCAPE '\')
             "#,
         )
         .bind(scope)
@@ -320,12 +320,7 @@ impl Database {
         status: &str,
         pinned: bool,
     ) -> Result<Project, DatabaseError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(DatabaseError::Invalid(
-                "project name must not be empty".into(),
-            ));
-        }
+        let name = validate_project_name(name)?;
         let lessons_mode = if lessons_mode.trim().is_empty() {
             "off"
         } else {
@@ -411,12 +406,15 @@ impl Database {
         let Some(existing) = self.get_project(id).await? else {
             return Ok(None);
         };
-        let name = update
+        let name = match update
             .name
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or(&existing.name);
+        {
+            Some(value) => validate_project_name(value)?.to_owned(),
+            None => existing.name.clone(),
+        };
         let description = update
             .description
             .as_deref()
@@ -443,7 +441,7 @@ impl Database {
             WHERE id = ?
             "#,
         )
-        .bind(name)
+        .bind(&name)
         .bind(description)
         .bind(scope_json)
         .bind(&lessons_mode)
@@ -456,9 +454,27 @@ impl Database {
         self.get_project(id).await
     }
 
-    pub async fn delete_project_records(&self, id: &str) -> Result<bool, DatabaseError> {
+    /// 删除项目及其全部级联记录，返回各表实际删除计数（表名 -> 行数，
+    /// 仅含非零项）；项目不存在返回 None。
+    pub async fn delete_project_records(
+        &self,
+        id: &str,
+    ) -> Result<Option<std::collections::BTreeMap<String, u64>>, DatabaseError> {
         if self.get_project(id).await?.is_none() {
-            return Ok(false);
+            return Ok(None);
+        }
+        let mut deleted: std::collections::BTreeMap<String, u64> = Default::default();
+        macro_rules! delete_counted {
+            ($transaction:expr, $label:expr, $sql:expr) => {{
+                let result = sqlx::query($sql)
+                    .bind(id)
+                    .execute(&mut *$transaction)
+                    .await?;
+                let rows = result.rows_affected();
+                if rows > 0 {
+                    *deleted.entry($label.to_owned()).or_default() += rows;
+                }
+            }};
         }
         let mut transaction = self.pool().begin().await?;
         let busy = sqlx::query_scalar::<_, i64>(
@@ -501,24 +517,24 @@ impl Database {
             "vulnerability_cases",
         ] {
             let sql = format!("DELETE FROM {table} WHERE project_id = ?");
-            sqlx::query(&sql)
-                .bind(id)
-                .execute(&mut *transaction)
-                .await?;
+            delete_counted!(transaction, table, &sql);
         }
-        sqlx::query("DELETE FROM conversations WHERE project_id = ?")
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
+        delete_counted!(
+            transaction,
+            "conversations",
+            "DELETE FROM conversations WHERE project_id = ?"
+        );
         // 事实边显式级联（不只靠 FK ON DELETE CASCADE，FK 关闭的存量库也不留孤儿边）
-        sqlx::query("DELETE FROM project_fact_edges WHERE project_id = ?")
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
-        sqlx::query("DELETE FROM project_facts WHERE project_id = ?")
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
+        delete_counted!(
+            transaction,
+            "project_fact_edges",
+            "DELETE FROM project_fact_edges WHERE project_id = ?"
+        );
+        delete_counted!(
+            transaction,
+            "project_facts",
+            "DELETE FROM project_facts WHERE project_id = ?"
+        );
         // 证据图显式级联（事实版本/能力/引用/校准/复核，同事实边口径）
         for sql in [
             "DELETE FROM capability_references WHERE project_id = ?",
@@ -528,7 +544,11 @@ impl Database {
             "DELETE FROM independent_reviews WHERE project_id = ?",
             "DELETE FROM project_fact_versions WHERE project_id = ?",
         ] {
-            sqlx::query(sql).bind(id).execute(&mut *transaction).await?;
+            let label = sql
+                .strip_prefix("DELETE FROM ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("unknown");
+            delete_counted!(transaction, label, sql);
         }
         // 业务逻辑链路/用例/清单显式级联（同事实边口径，不只靠 FK）
         for sql in [
@@ -538,7 +558,11 @@ impl Database {
             "DELETE FROM logic_test_cases WHERE project_id = ?",
             "DELETE FROM logic_checklist_marks WHERE project_id = ?",
         ] {
-            sqlx::query(sql).bind(id).execute(&mut *transaction).await?;
+            let label = sql
+                .strip_prefix("DELETE FROM ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("unknown");
+            delete_counted!(transaction, label, sql);
         }
         // 评审/对照/路由/标记/预算显式级联（同事实边口径，不只靠 FK；
         // model_prices 为全局价格表，不随项目删除）
@@ -560,24 +584,25 @@ impl Database {
             "DELETE FROM verification_checks WHERE project_id = ?",
             "DELETE FROM attack_tree_nodes WHERE project_id = ?",
         ] {
-            sqlx::query(sql).bind(id).execute(&mut *transaction).await?;
+            let label = sql
+                .strip_prefix("DELETE FROM ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("unknown");
+            delete_counted!(transaction, label, sql);
         }
-        sqlx::query("DELETE FROM project_lessons WHERE project_id = ?")
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
-        sqlx::query(
-            "DELETE FROM rbac_resource_assignments WHERE resource_type = 'project' AND resource_id = ?",
-        )
-        .bind(id)
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query("DELETE FROM projects WHERE id = ?")
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
+        delete_counted!(
+            transaction,
+            "project_lessons",
+            "DELETE FROM project_lessons WHERE project_id = ?"
+        );
+        delete_counted!(
+            transaction,
+            "rbac_resource_assignments",
+            "DELETE FROM rbac_resource_assignments WHERE resource_type = 'project' AND resource_id = ?"
+        );
+        delete_counted!(transaction, "projects", "DELETE FROM projects WHERE id = ?");
         transaction.commit().await?;
-        Ok(true)
+        Ok(Some(deleted))
     }
 
     /// 存量孤儿事实清理（启动时调用，幂等）：删除 project_id 已不存在的
@@ -683,7 +708,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<ProjectFact>, DatabaseError> {
-        let pattern = format!("%{search}%");
+        let pattern = format!("%{}%", escape_like(search));
         let rows = sqlx::query(
             r#"
             SELECT id, project_id, fact_key, category, summary,
@@ -757,9 +782,9 @@ impl Database {
               AND (? = '' OR confidence = ?)
               AND (? = 0 OR confidence != 'deprecated')
               AND (? = '' OR COALESCE(related_vulnerability_id, '') = ?)
-              AND (? = '' OR LOWER(fact_key) LIKE LOWER(?)
-                   OR LOWER(summary) LIKE LOWER(?)
-                   OR LOWER(COALESCE(body, '')) LIKE LOWER(?))
+              AND (? = '' OR LOWER(fact_key) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(summary) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(COALESCE(body, '')) LIKE LOWER(?) ESCAPE '\')
             ORDER BY pinned DESC, updated_at DESC
             LIMIT ? OFFSET ?
             "#,
@@ -807,7 +832,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<ProjectFact>, DatabaseError> {
-        let pattern = format!("%{search}%");
+        let pattern = format!("%{}%", escape_like(search));
         let rows = sqlx::query(
             r#"
             SELECT id, project_id, fact_key, category, summary,
@@ -823,9 +848,9 @@ impl Database {
               AND (? = '' OR category = ?)
               AND (? = '' OR confidence = ?)
               AND (? = 0 OR confidence != 'deprecated')
-              AND (? = '' OR LOWER(fact_key) LIKE LOWER(?)
-                   OR LOWER(summary) LIKE LOWER(?)
-                   OR LOWER(COALESCE(body, '')) LIKE LOWER(?))
+              AND (? = '' OR LOWER(fact_key) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(summary) LIKE LOWER(?) ESCAPE '\'
+                   OR LOWER(COALESCE(body, '')) LIKE LOWER(?) ESCAPE '\')
               AND (? = '' OR COALESCE(source_conversation_id, '') = ?)
               AND (? = 1
                    OR substr(fact_key, 1, 13) != 'note/context-'
@@ -1674,6 +1699,24 @@ pub fn normalize_fact_edge_confidence(value: &str) -> String {
     }
 }
 
+/// 项目名长度上限（字符数）：防止超大名称入库并在列表/上下文中放大。
+pub const MAX_PROJECT_NAME_CHARS: usize = 200;
+
+fn validate_project_name(value: &str) -> Result<&str, DatabaseError> {
+    let name = value.trim();
+    if name.is_empty() {
+        return Err(DatabaseError::Invalid(
+            "project name must not be empty".into(),
+        ));
+    }
+    if name.chars().count() > MAX_PROJECT_NAME_CHARS {
+        return Err(DatabaseError::Invalid(format!(
+            "project name must contain at most {MAX_PROJECT_NAME_CHARS} characters"
+        )));
+    }
+    Ok(name)
+}
+
 fn validate_lessons_mode(value: &str) -> Result<(), DatabaseError> {
     if matches!(value, "off" | "shadow" | "inject") {
         Ok(())
@@ -1696,4 +1739,21 @@ fn validate_project_status(value: &str) -> Result<(), DatabaseError> {
 
 fn clamp_chars(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PROJECT_NAME_CHARS, validate_project_name};
+
+    #[test]
+    fn validate_project_name_enforces_length_limit() {
+        assert_eq!(validate_project_name("  demo  ").unwrap(), "demo");
+        assert!(validate_project_name("   ").is_err());
+        let at_limit = "项".repeat(MAX_PROJECT_NAME_CHARS);
+        assert!(validate_project_name(&at_limit).is_ok());
+        let over_limit = "项".repeat(MAX_PROJECT_NAME_CHARS + 1);
+        assert!(validate_project_name(&over_limit).is_err());
+        let one_mb = "a".repeat(1024 * 1024);
+        assert!(validate_project_name(&one_mb).is_err());
+    }
 }

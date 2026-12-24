@@ -11,6 +11,12 @@
 
 export const MAX_RAW_EVENTS = 200;
 export const MAX_BLOCK_TEXT = 20000;
+/**
+ * 过程块上限：长任务 progress/tool/note 无上限累积时，每次重渲染都要
+ * 遍历全部块（O(n²)）。超过上限折叠最早的块并留一条计数提示，
+ * 正文（state.text）与用量不受影响。
+ */
+export const MAX_BLOCKS = 500;
 
 const LEGACY_TYPES = {
   pi_pending_orphaned: 'agent_pending_orphaned',
@@ -21,7 +27,7 @@ const LEGACY_TYPES = {
 
 /** 盘点 §6.1 事件 type 全集（归一后）。 */
 export const KNOWN_EVENT_TYPES = new Set([
-  'conversation', 'response_start', 'response_delta', 'response', 'done',
+  'conversation', 'response_start', 'response_delta', 'response', 'done', 'usage',
   'error', 'cancelled', 'timeout', 'heartbeat',
   'thinking', 'thinking_stream_start', 'thinking_stream_delta',
   'reasoning_chain', 'reasoning_chain_stream_start', 'reasoning_chain_stream_delta',
@@ -44,7 +50,7 @@ export const KNOWN_EVENT_TYPES = new Set([
 /** 事件 → 中文标题（状态提示块与原始事件列表共用）。 */
 export const EVENT_LABELS = {
   conversation: '会话已绑定', response_start: '开始生成', response_delta: '生成中',
-  response: '回复完成', done: '任务完成', error: '执行出错',
+  response: '回复完成', done: '任务完成', error: '执行出错', usage: '用量更新',
   cancelled: '已停止生成', timeout: '执行超时', heartbeat: '心跳',
   thinking: '思考', reasoning_chain: '推理链',
   tool_calls_detected: '检测到工具调用', tool_call: '工具调用',
@@ -143,6 +149,7 @@ export function createStreamState({ conversationId = '' } = {}) {
     userMessageId: '',
     userText: '',
     usage: null,
+    droppedBlocks: 0,
     hitlPending: false,
     startedAt: Date.now(),
     endedAt: 0,
@@ -157,7 +164,10 @@ function nextId(state, prefix) {
 
 const SILENT_TYPES = new Set([
   'heartbeat', 'response_delta', 'thinking_stream_delta',
-  'reasoning_chain_stream_delta', 'tool_result_delta'
+  'reasoning_chain_stream_delta', 'tool_result_delta',
+  // usage 每轮必发且是累计值：静默更新 state.usage（用量行渲染），
+  // 不进原始事件列表、不成块。
+  'usage', 'agent_usage_summary'
 ]);
 
 function recordRaw(state, event) {
@@ -171,13 +181,46 @@ function recordRaw(state, event) {
   }
 }
 
+const FOLDED_TITLE = '过程已折叠';
+
+function pushBlock(state, block) {
+  state.blocks.push(block);
+  if (state.blocks.length > MAX_BLOCKS) {
+    const excess = state.blocks.length - MAX_BLOCKS;
+    // 保留首条折叠提示，折叠其后最早的块。
+    const hasFolded = state.blocks[0]?.kind === 'note'
+      && state.blocks[0]?.title === FOLDED_TITLE;
+    state.blocks.splice(hasFolded ? 1 : 0, excess);
+    state.droppedBlocks = (state.droppedBlocks || 0) + excess;
+    const foldedMessage = `已折叠最早的 ${state.droppedBlocks} 条过程记录（上限 ${MAX_BLOCKS} 条），正文与用量不受影响`;
+    if (hasFolded) state.blocks[0].message = foldedMessage;
+    else {
+      state.blocks.unshift({
+        kind: 'note', id: nextId(state, 'note'),
+        title: FOLDED_TITLE, message: foldedMessage, tone: 'info'
+      });
+    }
+  }
+  return block;
+}
+
+// 高频状态类提示（进度/规划/轮次）只保留最新一条：逐条成块是
+// 长任务块数爆炸的主要来源，历史值对用户无意义。
+const COALESCING_NOTE_TITLES = new Set([
+  EVENT_LABELS.progress, EVENT_LABELS.planning, EVENT_LABELS.iteration
+]);
+
 function pushNote(state, title, message, tone = 'info') {
   const text = truncateText(message);
   const last = state.blocks[state.blocks.length - 1];
-  if (last?.kind === 'note' && last.title === title && last.message === text) return last;
+  if (last?.kind === 'note' && last.title === title
+    && (last.message === text || COALESCING_NOTE_TITLES.has(title))) {
+    last.message = text;
+    last.tone = tone;
+    return last;
+  }
   const block = { kind: 'note', id: nextId(state, 'note'), title, message: text, tone };
-  state.blocks.push(block);
-  return block;
+  return pushBlock(state, block);
 }
 
 function reasoningBlock(state, data, label) {
@@ -190,7 +233,7 @@ function reasoningBlock(state, data, label) {
       kind: 'reasoning', id: nextId(state, 'reason'), key,
       label, text: '', open: true
     };
-    state.blocks.push(block);
+    pushBlock(state, block);
   }
   return block;
 }
@@ -252,7 +295,7 @@ function upsertTool(state, data, message, { isResult = false, isDelta = false } 
       detailId: str(data.processDetailId || data.detailId),
       argsDeferred: false, resultDeferred: false
     };
-    state.blocks.push(tool);
+    pushBlock(state, tool);
   }
   tool.toolName = tool.toolName || identity.toolName;
   tool.agentName = tool.agentName || identity.agentName;
@@ -327,6 +370,8 @@ const NOTE_TYPES = {
   hitl_audit_agent: 'info'
 };
 
+const TERMINAL_STREAM_STATUSES = new Set(['done', 'error', 'cancelled', 'timeout']);
+
 /**
  * 归约单个事件（原地修改 state 并返回，调用方负责触发重渲染）。
  * 未知 type 收进 unknown 块；畸形输入原样返回，绝不抛错。
@@ -338,6 +383,26 @@ export function applyStreamEvent(state, rawEvent) {
   if (!event || !event.type) return state;
   const { type, message, data } = event;
   try {
+    // 终态吸收（幂等）：已进入 done/error/cancelled/timeout 后，
+    // 后续事件不得翻转状态或重复成终态 note。后端终态序列是
+    // 「cancelled/error/timeout + done(status=…)」，done 必须被吸收
+    // 而不是把已取消/出错翻成完成。仅允许补齐标识、终态正文
+    // （优先于部分文本）与用量。
+    if (TERMINAL_STREAM_STATUSES.has(state.status)) {
+      if (data.messageId) state.messageId = str(data.messageId);
+      if (data.conversationId) state.conversationId = str(data.conversationId);
+      if (type === 'usage' || type === 'agent_usage_summary') {
+        state.usage = data;
+      } else if (TERMINAL_STREAM_STATUSES.has(type) || type === 'response') {
+        const finalText = data.content ?? data.text ?? data.accumulated
+          ?? (type === 'done' || type === 'response' ? message : '');
+        if (typeof finalText === 'string' && finalText) {
+          state.text = truncateText(finalText, 100000);
+        }
+        if (data.usage) state.usage = data.usage;
+      }
+      return state;
+    }
     recordRaw(state, event);
     if (data.runId) state.runId = str(data.runId);
     switch (type) {
@@ -384,6 +449,7 @@ export function applyStreamEvent(state, rawEvent) {
         if (data.conversationId) state.conversationId = str(data.conversationId);
         if (data.messageId) state.messageId = str(data.messageId);
         if (data.finalizable !== undefined) state.finalizable = data.finalizable;
+        if (data.usage) state.usage = data.usage;
         break;
       }
       case 'thinking_stream_start':
@@ -455,20 +521,22 @@ export function applyStreamEvent(state, rawEvent) {
       }
       case 'agent_reply': {
         const text = data.content ?? data.text ?? message;
-        state.blocks.push({
+        pushBlock(state, {
           kind: 'agent', id: nextId(state, 'agent'),
           agentName: str(data.agentName || data.name) || '子智能体',
           text: truncateText(text)
         });
         break;
       }
+      case 'usage':
       case 'agent_usage_summary':
+        // 累计用量：静默更新，用量行（live.usage）渲染，不成块。
         state.usage = data;
         break;
       case 'hitl_interrupt':
         state.hitlPending = true;
         state.statusText = '等待人工审批…';
-        state.blocks.push({
+        pushBlock(state, {
           kind: 'hitl', id: nextId(state, 'hitl'),
           interruptId: str(data.interruptId || data.id),
           toolName: str(data.toolName),
@@ -485,18 +553,34 @@ export function applyStreamEvent(state, rawEvent) {
         pushNote(state, EVENT_LABELS[type], message || '审批已被拒绝', 'warning');
         break;
       case 'done': {
+        // 终态正文优先于流式部分文本（部分文本可能被截断/改写）。
         const finalText = data.content ?? data.text ?? message;
-        if (typeof finalText === 'string' && finalText && !state.text) {
+        if (typeof finalText === 'string' && finalText) {
           state.text = truncateText(finalText, 100000);
         }
         if (data.messageId) state.messageId = str(data.messageId);
         if (data.conversationId) state.conversationId = str(data.conversationId);
-        finish(state, 'done');
+        // done 只是流结束标记，真实终态看 data.status：取消/失败/
+        // 超时不得被 done 误报为完成（旧后端取消也发 done）。
+        const doneStatus = str(data.status).toLowerCase();
+        if (doneStatus === 'cancelled' || doneStatus === 'canceled') {
+          finish(state, 'cancelled', '已停止生成');
+          pushNote(state, EVENT_LABELS.cancelled, '生成已被停止', 'warning');
+        } else if (doneStatus === 'failed' || doneStatus === 'error') {
+          state.error = state.error || message || '执行出错';
+          finish(state, 'error', state.error);
+          pushNote(state, EVENT_LABELS.error, state.error, 'error');
+        } else if (doneStatus === 'timeout') {
+          finish(state, 'timeout', message || '执行超时');
+          pushNote(state, EVENT_LABELS.timeout, message || '执行超时', 'error');
+        } else {
+          finish(state, 'done');
+        }
         break;
       }
       case 'cancelled': {
         const finalText = data.content ?? data.text;
-        if (typeof finalText === 'string' && finalText && !state.text) {
+        if (typeof finalText === 'string' && finalText) {
           state.text = truncateText(finalText, 100000);
         }
         if (data.messageId) state.messageId = str(data.messageId);
@@ -530,7 +614,7 @@ export function applyStreamEvent(state, rawEvent) {
           pushNote(state, EVENT_LABELS[type] || '工作流事件', detail, tone);
           state.statusText = EVENT_LABELS[type] || '工作流执行中…';
           if (type === 'workflow_agent_output' && (data.output || data.text)) {
-            state.blocks.push({
+            pushBlock(state, {
               kind: 'agent', id: nextId(state, 'agent'),
               agentName: str(data.agentName) || '工作流智能体',
               text: truncateText(data.output ?? data.text)
@@ -541,7 +625,7 @@ export function applyStreamEvent(state, rawEvent) {
           pushNote(state, EVENT_LABELS[type] || type, text, NOTE_TYPES[type]);
           if (text) state.statusText = text;
         } else {
-          state.blocks.push({
+          pushBlock(state, {
             kind: 'unknown', id: nextId(state, 'unknown'),
             type, message: truncateText(message), data
           });
@@ -551,7 +635,7 @@ export function applyStreamEvent(state, rawEvent) {
   } catch {
     // 单个事件归约失败不影响整条流：收进未知块保留原始信息。
     try {
-      state.blocks.push({
+      pushBlock(state, {
         kind: 'unknown', id: nextId(state, 'unknown'),
         type, message: truncateText(message), data
       });
@@ -573,7 +657,7 @@ export function reduceStreamEvents(events, init) {
  */
 export function blocksFromProcessDetails(details) {
   const state = createStreamState();
-  state.status = 'done';
+  // 不能预设终态：终态吸收会吞掉全部历史事件。回放完再标记 done。
   for (const item of Array.isArray(details) ? details : []) {
     if (!item || typeof item !== 'object') continue;
     const type = normalizeEventType(item.eventType || item.type);
@@ -583,6 +667,7 @@ export function blocksFromProcessDetails(details) {
     if (item.id && !data.processDetailId) data.processDetailId = item.id;
     applyStreamEvent(state, { type, message: item.message, data });
   }
+  state.status = 'done';
   // 历史重建的本地计时无意义：无后端显式耗时则不展示，避免假耗时。
   for (const block of state.blocks) {
     if (block.kind === 'tool' && !block.durationExplicit) block.durationMs = null;

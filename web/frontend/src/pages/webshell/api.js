@@ -14,9 +14,10 @@ export const TYPE_OPTIONS = [
   { value: 'jsp', label: 'JSP' },
   { value: 'custom', label: '自定义' }
 ];
+// 密码只能走 POST 请求体：GET 会把密码拼进 URL/日志，后端已拒绝
+// GET+密码，故前端不再提供 GET 选项，旧 GET 连接一律按 POST 执行/保存。
 export const METHOD_OPTIONS = [
-  { value: 'post', label: 'POST' },
-  { value: 'get', label: 'GET' }
+  { value: 'post', label: 'POST（密码走请求体）' }
 ];
 export const ENCODING_OPTIONS = [
   { value: 'auto', label: '自动检测' },
@@ -61,7 +62,7 @@ function connectionParams(connection) {
     connection_id: connection.id,
     url: connection.url,
     type: connection.type || 'php',
-    method: String(connection.method || 'post').toLowerCase(),
+    method: 'post',
     cmd_param: connection.cmdParam || connection.cmd_param || '',
     encoding: connection.encoding || 'auto',
     os: connection.os || 'auto'

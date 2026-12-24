@@ -1653,7 +1653,7 @@ async fn ensure_project_access(
         session,
         project_id,
         None,
-        crate::access::MissingResource::Allow,
+        crate::access::MissingResource::RejectIfPresent,
     )
     .await
     .map_err(|error| error.to_string())

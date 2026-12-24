@@ -212,14 +212,6 @@ impl ExternalMcpManager {
         entries
     }
 
-    pub(crate) async fn connected_specs(&self) -> Vec<agent_core::ToolSpec> {
-        self.connected_entries()
-            .await
-            .into_iter()
-            .map(|(server, tool)| connected_tool_spec(&server, &tool))
-            .collect()
-    }
-
     pub(crate) async fn find_connected_tool(
         &self,
         exposed_name: &str,

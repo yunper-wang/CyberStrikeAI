@@ -263,6 +263,21 @@ fn persist_roles(state: &AppState, roles: &BTreeMap<String, Value>) -> Result<()
     persist_config_document(state, &document)
 }
 
+/// `enabled` 尊重传入值：显式 false 必须落为禁用；缺失时用 `default`
+/// （创建默认启用，更新默认保留原值）；非布尔值直接报错，不再静默强制 true。
+fn normalize_role_enabled(role: &mut Map<String, Value>, default: bool) -> Result<(), ApiError> {
+    match role.get("enabled") {
+        None => {
+            role.insert("enabled".into(), Value::Bool(default));
+            Ok(())
+        }
+        Some(Value::Bool(_)) => Ok(()),
+        Some(_) => Err(ApiError::BadRequest(
+            "enabled must be a boolean".into(),
+        )),
+    }
+}
+
 fn object_payload(payload: Value) -> Result<Map<String, Value>, ApiError> {
     payload
         .as_object()
@@ -313,13 +328,7 @@ pub async fn create_role(
         .unwrap_or_default()
         .to_owned();
     validate_role_name(&name)?;
-    if !role
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        role.insert("enabled".into(), Value::Bool(true));
-    }
+    normalize_role_enabled(&mut role, true)?;
     let role = Value::Object(role);
     let mut roles = {
         let document = state
@@ -353,7 +362,6 @@ pub async fn update_role(
         .to_owned();
     validate_role_name(&new_name)?;
     role.insert("name".into(), Value::String(new_name.clone()));
-    let role = Value::Object(role);
     let mut roles = {
         let document = state
             .config_document
@@ -361,9 +369,15 @@ pub async fn update_role(
             .map_err(|_| ApiError::Internal("configuration lock poisoned".into()))?;
         load_roles(&state, &document)
     };
-    if !roles.contains_key(&original_name) {
+    let Some(existing) = roles.get(&original_name) else {
         return Err(ApiError::NotFound("角色不存在".into()));
-    }
+    };
+    let existing_enabled = existing
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    normalize_role_enabled(&mut role, existing_enabled)?;
+    let role = Value::Object(role);
     if new_name != original_name && roles.contains_key(&new_name) {
         return Err(ApiError::Conflict("角色已存在".into()));
     }
@@ -447,5 +461,20 @@ mod tests {
         assert!(roles.contains_key("Web应用扫描"));
         assert!(roles.contains_key(&normalize_role_name("\"Web应用扫描\"")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_role_enabled_respects_explicit_false() {
+        let mut role = Map::from_iter([("enabled".into(), Value::Bool(false))]);
+        normalize_role_enabled(&mut role, true).expect("explicit false");
+        assert_eq!(role["enabled"], Value::Bool(false));
+        let mut role = Map::new();
+        normalize_role_enabled(&mut role, true).expect("missing defaults");
+        assert_eq!(role["enabled"], Value::Bool(true));
+        let mut role = Map::new();
+        normalize_role_enabled(&mut role, false).expect("update preserves");
+        assert_eq!(role["enabled"], Value::Bool(false));
+        let mut role = Map::from_iter([("enabled".into(), Value::String("false".into()))]);
+        assert!(normalize_role_enabled(&mut role, true).is_err());
     }
 }

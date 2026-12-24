@@ -107,18 +107,13 @@ pub(super) async fn list_vulnerabilities(
     if !filter.conversation_id.is_empty() {
         ensure_conversation_access(&state, &authenticated.0, &filter.conversation_id).await?;
     }
-    let limit = query
-        .limit
-        .filter(|value| *value > 0 && *value <= 100)
-        .unwrap_or(20);
-    let mut offset = query.offset.unwrap_or(0).max(0);
-    let mut page = 1i64;
-    if let Some(requested_page) = query.page
-        && requested_page > 0
-    {
-        page = requested_page;
-        offset = (page - 1) * limit;
-    } else if query.page.is_none() {
+    let limit = normalize_limit(query.limit, 20, 100);
+    let mut offset = normalize_offset(query.offset);
+    let mut page;
+    if query.page.is_some() {
+        page = normalize_page(query.page);
+        offset = page_offset(page, limit);
+    } else {
         page = offset / limit + 1;
     }
 
@@ -176,7 +171,7 @@ pub(super) async fn list_vulnerabilities(
     let total_pages = ((total + limit - 1) / limit).max(1);
     if matches!(group_by.as_str(), "host" | "task" | "none" | "case") && page > total_pages {
         page = total_pages;
-        offset = (page - 1) * limit;
+        offset = page_offset(page, limit);
     }
     let vulnerabilities = state
         .db

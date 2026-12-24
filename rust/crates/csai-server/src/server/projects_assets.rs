@@ -6,7 +6,7 @@ pub(super) async fn project_dashboard_summary(
     Query(query): Query<ProjectDashboardQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "project:read")?;
-    let fact_limit = query.fact_limit.unwrap_or(5).clamp(1, 50);
+    let fact_limit = normalize_limit(query.fact_limit, 5, 50);
     let summary = state
         .db
         .project_dashboard_summary(&authenticated.0.user.id, &authenticated.0.scope, fact_limit)
@@ -26,8 +26,8 @@ pub(super) async fn list_projects(
     Query(query): Query<ListProjectsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "project:read")?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 500);
-    let offset = query.offset.unwrap_or(0).max(0);
+    let limit = normalize_limit(query.limit, 50, 500);
+    let offset = normalize_offset(query.offset);
     let status = query.status.unwrap_or_default();
     let search = query.search.unwrap_or_default();
     let (projects, total) = state
@@ -125,10 +125,15 @@ pub(super) async fn delete_project(
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "project:delete")?;
     ensure_project_access(&state, &authenticated.0, &id).await?;
-    if !state.db.delete_project_records(&id).await? {
+    let Some(deleted_counts) = state.db.delete_project_records(&id).await? else {
         return Err(ApiError::NotFound("项目不存在".into()));
-    }
-    Ok(Json(json!({ "success": true })))
+    };
+    let deleted_total: u64 = deleted_counts.values().sum();
+    Ok(Json(json!({
+        "success": true,
+        "deleted_counts": deleted_counts,
+        "deleted_total": deleted_total,
+    })))
 }
 
 pub(super) async fn project_stats(
@@ -155,8 +160,8 @@ pub(super) async fn project_conversations(
     if state.db.get_project(&id).await?.is_none() {
         return Err(ApiError::NotFound("项目不存在".into()));
     }
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let offset = query.offset.unwrap_or(0).max(0);
+    let limit = normalize_limit(query.limit, 100, 500);
+    let offset = normalize_offset(query.offset);
     let (conversations, total) = state.db.project_conversations(&id, limit, offset).await?;
     Ok(Json(json!({
         "conversations": conversations,
@@ -192,8 +197,8 @@ pub(super) async fn list_project_facts(
         }
         return Ok(Json(value));
     }
-    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
-    let offset = query.offset.unwrap_or(0).max(0);
+    let limit = normalize_limit(query.limit, 100, 1000);
+    let offset = normalize_offset(query.offset);
     let facts = state
         .db
         .list_project_facts_filtered(
@@ -694,8 +699,8 @@ pub(super) async fn list_assets(
     Query(query): Query<AssetQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require(&authenticated.0, "asset:read")?;
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let page = normalize_page(query.page);
+    let page_size = normalize_limit(query.page_size, 20, 100);
     let filter = asset_filter_from_query(&query);
     if !filter.project_id.is_empty() {
         ensure_project_access(&state, &authenticated.0, &filter.project_id).await?;
@@ -738,7 +743,7 @@ pub(super) async fn list_assets(
             &authenticated.0.user.id,
             &authenticated.0.scope,
             page_size,
-            (page - 1) * page_size,
+            page_offset(page, page_size),
             &filter,
         )
         .await?;

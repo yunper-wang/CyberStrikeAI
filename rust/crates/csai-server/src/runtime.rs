@@ -65,6 +65,10 @@ struct MultiAgentSettings {
     model_retry_max_retries: u64,
     /// Cap on the retry backoff, seconds; 0 = runtime default (30s).
     model_retry_max_backoff_sec: u64,
+    /// Total budget (seconds) for one model turn's attempts across
+    /// retries/failover until first output; 0 = runtime default
+    /// (1.5x the single-attempt response timeout, 180s by default).
+    model_attempt_budget_sec: u64,
     sub_agents: Vec<ConfiguredSpecialist>,
 }
 
@@ -90,6 +94,7 @@ impl Default for MultiAgentSettings {
             model_failover_max_retries: 0,
             model_retry_max_retries: 0,
             model_retry_max_backoff_sec: 0,
+            model_attempt_budget_sec: 0,
             sub_agents: Vec::new(),
         }
     }
@@ -171,6 +176,24 @@ fn parse_model_failover_settings(
     )
 }
 
+/// `model_attempt_budget_sec`（multi_agent.* 或 multi_agent.runtime.*，
+/// 顶层优先，与故障切换配置同一口径）。0 = Runtime 默认总预算。
+fn parse_model_attempt_budget_sec(multi_agent: Option<&serde_yaml::Value>) -> u64 {
+    let Some(section) = multi_agent else {
+        return 0;
+    };
+    section
+        .get("model_attempt_budget_sec")
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            section
+                .get("runtime")
+                .and_then(|runtime| runtime.get("model_attempt_budget_sec"))
+        })
+        .and_then(serde_yaml::Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// 当前配置下 builtin 文件/Shell 工具是否启用：
 /// `skills.filesystem_tools:false` 或 `skills.disable:true` 时关闭。
 /// 供执行守卫（runtime_tools）在运行中改配置后即时拦截。
@@ -181,6 +204,31 @@ pub(crate) fn filesystem_tools_enabled(document: &serde_yaml::Value) -> bool {
 
 /// 请求时按最新配置过滤工具规格：运行中把 filesystem_tools 改为 false
 /// 后，即使启动时已注册，也不再下发文件/Shell 工具（skill 工具保留）。
+/// skill 工具实际注册名：配置名与 builtin/base 工具重名时自动避让
+/// （`<name>_skill`、`<name>_skill_2`、…），而不是跳过注册后仍在技能
+/// 目录里宣称可用。目录/系统提示/可见性一律使用实际注册名。
+fn resolve_skill_tool_name(configured: &str, reserved: &HashSet<String>) -> String {
+    if !reserved.contains(configured) {
+        return configured.to_owned();
+    }
+    for attempt in 1.. {
+        let suffix = if attempt == 1 {
+            "_skill".to_owned()
+        } else {
+            format!("_skill_{attempt}")
+        };
+        let base: String = configured
+            .chars()
+            .take(agent_core::MAX_TOOL_NAME_LEN.saturating_sub(suffix.len()))
+            .collect();
+        let candidate = format!("{base}{suffix}");
+        if validate_tool_name(&candidate).is_ok() && !reserved.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("suffix attempts are unbounded")
+}
+
 fn apply_filesystem_tools_visibility(tools: &mut Vec<ToolSpec>, settings: &MultiAgentSettings) {
     if !settings.skills_filesystem_tools || settings.skills_disable {
         tools.retain(|spec| {
@@ -204,6 +252,10 @@ pub struct RuntimeService {
     // deep; cloning RuntimeService (per route at router build, per
     // request via AppState, per business-tool call) must not copy it.
     tools: Arc<[ToolSpec]>,
+    /// skill 工具实际注册名（重名避让后）；启动时禁用则为 None。
+    /// 请求时配置里的 skill_tool_name 可能已变更/与 builtin 重名，
+    /// 技能目录与工具可见性必须以实际注册名为准。
+    registered_skill_tool_name: Option<String>,
     timeout: Option<Duration>,
     max_turns: u32,
     evidence_store: Arc<JsonlEvidenceStore>,
@@ -882,18 +934,21 @@ impl RuntimeService {
             .map(|spec| spec.name.clone())
             .collect::<HashSet<_>>();
         // skill 渐进式披露工具：名称先占位，对同名 recipe 工具优先；
-        // 与 builtin/base 工具重名时跳过注册并告警（可用 skill_tool_name 改名）。
-        let skill_tool_registered = if skills_disable {
-            false
-        } else if reserved_names.contains(&skill_tool_name) {
-            eprintln!(
-                "csai-server: skill tool name '{skill_tool_name}' conflicts with a builtin tool; \
-                 skill tool not registered (rename via multi_agent.skills.skill_tool_name)"
-            );
-            false
+        // 与 builtin/base 工具重名时自动避让改名并告警，技能目录使用
+        // 实际注册名，不再误导模型去调用同名 builtin 工具。
+        let registered_skill_tool_name = if skills_disable {
+            None
         } else {
-            reserved_names.insert(skill_tool_name.clone());
-            true
+            let actual = resolve_skill_tool_name(&skill_tool_name, &reserved_names);
+            if actual != skill_tool_name {
+                eprintln!(
+                    "csai-server: skill tool name '{skill_tool_name}' conflicts with a builtin tool; \
+                     registered as '{actual}' instead \
+                     (rename via multi_agent.skills.skill_tool_name to choose explicitly)"
+                );
+            }
+            reserved_names.insert(actual.clone());
+            Some(actual)
         };
         tool_specs.extend(
             recipes
@@ -902,8 +957,8 @@ impl RuntimeService {
                 .filter(|spec| reserved_names.insert(spec.name.clone())),
         );
         tool_specs.extend(base_specs);
-        if skill_tool_registered {
-            tool_specs.push(crate::skills::skill_tool_spec(&skill_tool_name));
+        if let Some(actual) = &registered_skill_tool_name {
+            tool_specs.push(crate::skills::skill_tool_spec(actual));
         }
         tool_specs = deduplicate_tool_specs(tool_specs);
         if let Some(invalid) = tool_specs
@@ -944,9 +999,9 @@ impl RuntimeService {
             Some(shared),
         );
         let mut tool_registry = agent_tools::ToolRegistry::new();
-        if skill_tool_registered {
+        if let Some(actual) = &registered_skill_tool_name {
             tool_registry.register(
-                skill_tool_name.clone(),
+                actual.clone(),
                 Arc::new(crate::skills::SkillTool::new(
                     config_document.clone(),
                     config_directory.to_path_buf(),
@@ -1019,6 +1074,7 @@ impl RuntimeService {
             config_directory: config_directory.to_path_buf(),
             workspace_root,
             tools: tool_specs.into(),
+            registered_skill_tool_name,
             timeout,
             max_turns: config.agent.max_iterations.max(1),
             evidence_store,
@@ -1228,7 +1284,13 @@ impl RuntimeService {
             .read()
             .map_err(|_| RuntimeServiceError::Runtime("configuration lock poisoned".into()))?;
         let Some(section) = document.get("multi_agent") else {
-            return Ok(MultiAgentSettings::default());
+            return Ok(MultiAgentSettings {
+                skill_tool_name: self
+                    .registered_skill_tool_name
+                    .clone()
+                    .unwrap_or_default(),
+                ..MultiAgentSettings::default()
+            });
         };
         let boolean = |keys: &[&str], default: bool| {
             keys.iter()
@@ -1250,7 +1312,13 @@ impl RuntimeService {
             parse_skills_settings(Some(section));
         settings.skills_disable = skills_disable;
         settings.skills_filesystem_tools = skills_filesystem_tools;
-        settings.skill_tool_name = skill_tool_name;
+        // 配置名只在启动注册时生效；运行中改名不改变已注册执行器，
+        // 目录/可见性用实际注册名（未注册时为空，目录不注入）。
+        let _ = skill_tool_name;
+        settings.skill_tool_name = self
+            .registered_skill_tool_name
+            .clone()
+            .unwrap_or_default();
         let (
             model_failover_channels,
             model_failover_max_retries,
@@ -1261,6 +1329,7 @@ impl RuntimeService {
         settings.model_failover_max_retries = model_failover_max_retries;
         settings.model_retry_max_retries = model_retry_max_retries;
         settings.model_retry_max_backoff_sec = model_retry_max_backoff_sec;
+        settings.model_attempt_budget_sec = parse_model_attempt_budget_sec(Some(section));
         if let Some(runtime) = section.get("runtime") {
             let runtime_boolean = |keys: &[&str], default: bool| {
                 keys.iter()
@@ -1975,7 +2044,7 @@ impl RuntimeService {
                 "Delegate concrete objectives with `task` or `transfer` using the exact specialist id. Each child receives only the tools permitted for it and this conversation.",
             );
         }
-        if !multi_agent_settings.skills_disable {
+        if !multi_agent_settings.skills_disable && !multi_agent_settings.skill_tool_name.is_empty() {
             let skills_root = {
                 let document = self
                     .config_document
@@ -2072,7 +2141,7 @@ impl RuntimeService {
         let stored_key = idempotency_key.unwrap_or(&run_id).to_owned();
 
         let mut tools = self.active_tool_specs();
-        for (server, tool) in self.runtime_tools.external_entries().await {
+        for (server, tool) in self.runtime_tools.approved_external_entries().await {
             if !self.external_tool_enabled(&server, &tool.name) {
                 continue;
             }
@@ -2082,10 +2151,7 @@ impl RuntimeService {
             }
         }
         apply_role_tool_allowlist(&mut tools, role_config.tools.as_ref());
-        let skill_tool_registered = self
-            .tools
-            .iter()
-            .any(|spec| spec.name == multi_agent_settings.skill_tool_name);
+        let skill_tool_registered = self.registered_skill_tool_name.is_some();
         ensure_skill_tool_visibility(&mut tools, &multi_agent_settings, skill_tool_registered);
         apply_filesystem_tools_visibility(&mut tools, &multi_agent_settings);
         add_orchestration_tools(
@@ -2214,6 +2280,14 @@ impl RuntimeService {
                     multi_agent_settings
                         .model_retry_max_backoff_sec
                         .min(300)
+                        .saturating_mul(1_000),
+                )
+                // Total attempt budget across retries/failover; 0 keeps
+                // the runtime default (1.5x single response timeout).
+                .with_model_attempt_budget_ms(
+                    multi_agent_settings
+                        .model_attempt_budget_sec
+                        .min(1_800)
                         .saturating_mul(1_000),
                 );
         if orchestration_mode.as_deref() == Some("plan_execute")
@@ -2553,7 +2627,11 @@ impl RuntimeService {
                         };
                         match entry.completion() {
                             Some(RunCompletion::Completed(response)) => {
-                                snapshot.status = "completed".into();
+                                snapshot.status = if response.stop_reason == StopReason::Cancelled {
+                                    "cancelled".into()
+                                } else {
+                                    "completed".into()
+                                };
                                 snapshot.response = Some(*response);
                             }
                             Some(RunCompletion::Failed(error)) => {
@@ -2726,7 +2804,7 @@ impl RuntimeService {
 
     pub async fn all_tool_specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.active_tool_specs();
-        for (server, tool) in self.runtime_tools.external_entries().await {
+        for (server, tool) in self.runtime_tools.approved_external_entries().await {
             if self.external_tool_enabled(&server, &tool.name) {
                 let spec = crate::external_mcp::connected_tool_spec(&server, &tool);
                 if !specs.iter().any(|existing| existing.name == spec.name) {
@@ -3536,6 +3614,10 @@ fn ensure_skill_tool_visibility(
     settings: &MultiAgentSettings,
     registered: bool,
 ) {
+    // 未注册时 skill_tool_name 为空：不要按配置名误删同名 builtin 工具。
+    if settings.skill_tool_name.is_empty() {
+        return;
+    }
     if settings.skills_disable || !registered {
         tools.retain(|spec| spec.name != settings.skill_tool_name);
         return;
@@ -3790,6 +3872,7 @@ mod tests {
         message_with_attachments, normalized_orchestration_mode, orchestration_prompt,
         MAX_STORED_EVENT_TEXT_BYTES, RunCompletion, RunEntry, RunRegistry,
         parse_model_failover_settings, parse_skills_settings, persist_runtime_tool_event,
+        resolve_skill_tool_name,
         sanitize_event_for_storage, tool_search_always_visible,
     };
     use crate::config::AiReasoningConfig;
@@ -4234,6 +4317,21 @@ mod tests {
         let invalid: serde_yaml::Value =
             serde_yaml::from_str("skills:\n  skill_tool_name: 'bad name!'\n").expect("yaml");
         assert_eq!(parse_skills_settings(Some(&invalid)).2, "skill");
+    }
+
+    #[test]
+    fn resolve_skill_tool_name_avoids_builtin_conflicts() {
+        let reserved: HashSet<String> = ["read_file".into(), "skill".into()].into();
+        assert_eq!(resolve_skill_tool_name("load_skill", &reserved), "load_skill");
+        assert_eq!(resolve_skill_tool_name("skill", &reserved), "skill_skill");
+        let reserved: HashSet<String> = ["skill".into(), "skill_skill".into()].into();
+        assert_eq!(resolve_skill_tool_name("skill", &reserved), "skill_skill_2");
+        // 超长配置名避让后仍满足工具名长度上限。
+        let long = "a".repeat(64);
+        let reserved: HashSet<String> = [long.clone()].into();
+        let resolved = resolve_skill_tool_name(&long, &reserved);
+        assert!(agent_core::is_valid_tool_name(&resolved), "{resolved}");
+        assert!(resolved.ends_with("_skill"), "{resolved}");
     }
 
     #[test]

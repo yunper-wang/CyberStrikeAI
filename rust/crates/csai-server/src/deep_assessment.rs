@@ -532,15 +532,15 @@ pub async fn create(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    if !project_id.is_empty()
-        && authenticated.0.scope != "all"
-        && !state
-            .db
-            .user_can_access_project(&authenticated.0.user.id, &authenticated.0.scope, project_id)
-            .await?
-    {
-        return Err(ApiError::Forbidden("无权访问项目".into()));
-    }
+    // 未知 project_id 显式报错（scope=all 也不例外），不落悬空引用。
+    crate::access::ensure_project_access(
+        &state,
+        &authenticated.0,
+        project_id,
+        None,
+        crate::access::MissingResource::RejectIfPresent,
+    )
+    .await?;
     let id = uuid::Uuid::new_v4().to_string();
     let name = payload
         .get("name")
@@ -2539,10 +2539,11 @@ pub async fn receipts(
 ) -> Result<Json<Value>, ApiError> {
     assessment_row(&state, &authenticated, &id).await?;
     let offset = query.offset.max(0);
-    let limit = if query.limit > 0 && query.limit <= 200 {
-        query.limit
-    } else {
+    // 统一分页语义：超上限钳制到 200，非正用默认 50。
+    let limit = if query.limit <= 0 {
         50
+    } else {
+        query.limit.min(200)
     };
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM deep_assessment_calls WHERE task_id = ? AND (? = '' OR step_id = ?)",
@@ -3455,13 +3456,10 @@ pub async fn graph(
     if !query.view.is_empty() && query.view != "full" && query.view != "summary" {
         return Err(ApiError::BadRequest("invalid graph view".into()));
     }
-    if query.offset < 0 {
-        return Err(ApiError::BadRequest("invalid offset".into()));
-    }
-    let limit = if query.limit < 1 || query.limit > 200 {
+    let limit = if query.limit < 1 {
         80
     } else {
-        query.limit
+        query.limit.min(200)
     };
     let by_id: HashMap<String, Value> = nodes
         .iter()
@@ -3565,7 +3563,7 @@ pub async fn graph(
         }
     }
     let total = primary.len() as i64;
-    let start = (query.offset as usize).min(primary.len());
+    let start = (query.offset.max(0) as usize).min(primary.len());
     let end = (start + limit as usize).min(primary.len());
     let page: Vec<Value> = primary[start..end].to_vec();
     let mut included: HashSet<String> = HashSet::new();

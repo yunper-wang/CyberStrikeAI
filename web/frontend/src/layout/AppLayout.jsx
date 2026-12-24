@@ -5,6 +5,7 @@ import { useAuth } from '../lib/auth.jsx';
 import { api, errorMessage } from '../lib/http.js';
 import { formatRelative } from '../lib/format.js';
 import { findPage, NAV_GROUPS, navigate } from '../lib/router.js';
+import { NAV_GROUP_I18N_KEYS, NAV_I18N_KEYS, useI18n } from '../lib/i18n.js';
 import { THEME_OPTIONS, useTheme } from '../lib/theme.js';
 import { Icon } from '../components/icons.jsx';
 import { Button, Field, IconBtn, Input, Modal, useToast } from '../components/ui.jsx';
@@ -425,6 +426,7 @@ function isTypingTarget(target) {
  * 移动端抽屉导航。页面标题由各页 PageHeader 承担，面包屑与之同源（router 注册表）。
  */
 export default function AppLayout({ pageId, children }) {
+  const { t } = useI18n();
   const { hasAnyPermission } = useAuth();
   const { setPreference } = useTheme();
   const [collapsed, setCollapsed] = useState(() => {
@@ -552,14 +554,14 @@ export default function AppLayout({ pageId, children }) {
             if (!pages.length) return null;
             return (
               <div key={navGroup.id}>
-                <div className="nav-group-label">{navGroup.label}</div>
+                <div className="nav-group-label">{t(NAV_GROUP_I18N_KEYS[navGroup.id], navGroup.label)}</div>
                 {pages.map(p => (
-                  <button key={p.id} type="button" title={p.label} aria-label={p.label}
+                  <button key={p.id} type="button" title={t(NAV_I18N_KEYS[p.id], p.label)} aria-label={t(NAV_I18N_KEYS[p.id], p.label)}
                     className={`nav-item${p.id === pageId ? ' active' : ''}`}
                     aria-current={p.id === pageId ? 'page' : undefined}
                     onClick={() => navigate(p.id)}>
                     <Icon name={p.icon} size={17} />
-                    <span className="nav-label">{p.label}</span>
+                    <span className="nav-label">{t(NAV_I18N_KEYS[p.id], p.label)}</span>
                   </button>
                 ))}
               </div>
@@ -586,13 +588,13 @@ export default function AppLayout({ pageId, children }) {
             <ol>
               {group ? (
                 <>
-                  <li className="crumb-group">{group.label}</li>
+                  <li className="crumb-group">{t(NAV_GROUP_I18N_KEYS[group.id], group.label)}</li>
                   <li className="crumb-sep" aria-hidden="true">
                     <Icon name="chevronRight" size={13} />
                   </li>
                 </>
               ) : null}
-              <li className="crumb-page" aria-current="page">{page?.label || 'CyberStrikeAI'}</li>
+              <li className="crumb-page" aria-current="page">{page ? t(NAV_I18N_KEYS[page.id], page.label) : 'CyberStrikeAI'}</li>
             </ol>
           </nav>
           <span className="topbar-spacer" />

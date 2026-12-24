@@ -132,6 +132,12 @@ pub struct RunRequest {
     pub retry_max: u32,
     #[serde(default)]
     pub retry_max_delay_ms: u64,
+    /// Total wall-clock budget (ms) for one model turn's attempts across
+    /// retries and failover channels, measured until first output.
+    /// 0 = runtime default. Without a total budget, a per-attempt
+    /// response timeout multiplies by (retries + 1) x channels.
+    #[serde(default)]
+    pub model_attempt_budget_ms: u64,
     #[serde(default = "default_max_turns")]
     pub max_turns: u32,
 }
@@ -182,6 +188,7 @@ impl RunRequest {
             fallback_models: Vec::new(),
             retry_max: 0,
             retry_max_delay_ms: 0,
+            model_attempt_budget_ms: 0,
             max_turns: default_max_turns(),
         }
     }
@@ -301,6 +308,11 @@ impl RunRequest {
     pub fn with_retry_policy(mut self, max_retries: u32, max_delay_ms: u64) -> Self {
         self.retry_max = max_retries;
         self.retry_max_delay_ms = max_delay_ms;
+        self
+    }
+
+    pub fn with_model_attempt_budget_ms(mut self, budget_ms: u64) -> Self {
+        self.model_attempt_budget_ms = budget_ms;
         self
     }
 

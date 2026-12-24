@@ -180,6 +180,7 @@ async fn create_connection(
         "get" => "get",
         _ => "post",
     };
+    ensure_method_allows_password(method, &field(&payload, "password"))?;
     let shell_type = {
         let value = field(&payload, "type").to_ascii_lowercase();
         if value.is_empty() {
@@ -260,6 +261,31 @@ fn validate_url(value: &str) -> Result<(), ApiError> {
             "invalid url: only http(s) allowed".into(),
         ));
     }
+    // 密码不得内嵌 URL（会进目标与中间日志）：改填密码字段，走 POST body。
+    if url.password().is_some()
+        || url.query_pairs().any(|(name, _)| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "pass" | "password" | "passwd" | "pwd"
+            )
+        })
+    {
+        return Err(ApiError::BadRequest(
+            "url 中不得内嵌密码（会进入 URL 与日志），请改填连接密码字段并使用 POST".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// GET 会把参数拼进 URL（目标/代理日志可见），带密码时拒绝执行；
+/// 密码只能走 POST body。无密码的 GET 仍允许（不发送 pass 参数）。
+fn ensure_method_allows_password(method: &str, password: &str) -> Result<(), ApiError> {
+    if method.eq_ignore_ascii_case("get") && !password.is_empty() {
+        return Err(ApiError::BadRequest(
+            "GET 方式会把连接密码放入 URL 与日志，已拒绝；请将请求方法改为 POST（密码走请求体）"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -304,6 +330,15 @@ async fn update_connection(
             .flatten()
             .unwrap_or_default(),
     };
+    let password_present = match payload.get("password").and_then(Value::as_str) {
+        Some("") => false,
+        Some("***") | None => !current.get::<String, _>("password").is_empty(),
+        Some(_) => true,
+    };
+    ensure_method_allows_password(
+        &method,
+        if password_present { "set" } else { "" },
+    )?;
     ensure_project_access(&state, &authenticated, &project_id).await?;
     let cmd_param = match payload.get("cmd_param").and_then(Value::as_str) {
         Some(value) => value.trim().to_owned(),
@@ -475,6 +510,7 @@ async fn exec_command(
         return Err(ApiError::BadRequest("url and command are required".into()));
     }
     validate_url(&url)?;
+    ensure_method_allows_password(&method, &password)?;
     // BE-037: 手动 exec 同样走项目范围纪律（连接所属项目 scope_json）
     if !project_id.is_empty() {
         ensure_project_access(&state, &authenticated, &project_id).await?;
@@ -518,12 +554,11 @@ async fn exec_command(
         .build()
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     let response = if method.eq_ignore_ascii_case("get") {
+        // GET 仅在无密码时到达这里（带密码已拒绝）：不发送 pass，
+        // 避免密码进入 URL/日志。
         client
             .get(&url)
-            .query(&[
-                ("pass", password.as_str()),
-                (cmd_param.as_str(), command.as_str()),
-            ])
+            .query(&[(cmd_param.as_str(), command.as_str())])
             .send()
             .await
     } else {

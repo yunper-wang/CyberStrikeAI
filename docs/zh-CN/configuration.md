@@ -64,7 +64,7 @@ ai:
 
 选中要移除的通道，点击 **删除通道** 并核对 ID 后确认。删除默认通道前，先将另一个通道设为默认。如果通道在故障切换列表 `model_failover_channels` 中，先从该列表移除它。
 
-模型故障切换在 **模型与工具 → 模型故障切换（备用链）** 中配置：主通道可重试失败先按 `model_retry_max_retries` 重试（0 为默认 4 次，`multi_agent.runtime` 段），仍失败再按备用链顺序切换；`model_failover_max_retries` 为最大切换次数（0 表示整条链）。备用通道使用各自的模型与 `reasoning` 配置。
+模型故障切换在 **模型与工具 → 模型故障切换（备用链）** 中配置：主通道可重试失败先按 `model_retry_max_retries` 重试（0 为默认 4 次，`multi_agent.runtime` 段），仍失败再按备用链顺序切换；`model_failover_max_retries` 为最大切换次数（0 表示整条链）。备用通道使用各自的模型与 `reasoning` 配置。单轮模型尝试另有总时限 `model_attempt_budget_sec`（`multi_agent` 或 `multi_agent.runtime` 段）：跨重试与故障切换、至首个输出为止计时，0 为默认 1.5×单次响应超时（默认 120 秒 → 180 秒），避免单次超时×重试次数放大到约 10.4 分钟才报错；输出开始后由流空闲超时治理，不受总时限截断。
 
 通道字段：
 
