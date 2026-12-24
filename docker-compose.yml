@@ -1,3 +1,5 @@
+# CyberStrikeAI - pull the published image (docker compose pull && docker compose up -d)
+# or build locally from source (docker compose up -d --build).
 services:
   cyberstrike-ai:
     image: ${CSAI_IMAGE:-ghcr.io/yunper-wang/cyberstrikeai:latest}
