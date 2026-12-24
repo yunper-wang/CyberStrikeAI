@@ -1,4 +1,5 @@
 mod jsonl;
+mod process_group;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -8,6 +9,7 @@ use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec};
 use async_trait::async_trait;
 
 pub use jsonl::JsonlToolExecutionStore;
+pub use process_group::{ProcessGroupGuard, configure_process_group, terminate_process_group};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {

@@ -11,6 +11,7 @@ import {
   applyConfig, focusFirstInvalid, normalizeProvider, numOr0, useDirtyGuard, useLoader
 } from './helpers.jsx';
 import { dumpYaml, parseYaml } from './yaml.js';
+import { failoverConfig } from './failover.js';
 
 /** 基础配置（config YAML 整体读写）+ 模型与工具（通道/故障切换/审计模型/视觉/工具开关）。 */
 
@@ -371,8 +372,7 @@ function ChannelPanel({ config, canWrite, reloadConfig }) {
     });
   };
 
-  const failoverList = Array.isArray(config.multi_agent?.model_failover_channels)
-    ? config.multi_agent.model_failover_channels : [];
+  const failoverList = failoverConfig(config).list;
   const deleteHint = creating || legacy ? '当前通道不可删除'
     : channelId === defaultId ? '默认通道不可删除，请先切换默认通道'
       : failoverList.includes(channelId) ? '该通道已用于模型故障切换，请先从备用链移除'
@@ -458,7 +458,7 @@ function ChannelPanel({ config, canWrite, reloadConfig }) {
     for (const [key] of TOKEN_FIELDS) {
       if (Object.hasOwn(changes, key)) changes[key] = numOr0(form[key]) ?? 0;
     }
-    if (Object.hasOwn(changes, 'headers')) changes.headers = headers;
+    if (Object.hasOwn(changes, 'headers')) changes.headers = headers ?? {};
     if (creating) {
       // 新建时提交完整表单（草稿可能为空）
       Object.assign(changes, {
@@ -468,7 +468,7 @@ function ChannelPanel({ config, canWrite, reloadConfig }) {
         context_window: numOr0(form.context_window) ?? 0,
         max_total_tokens: numOr0(form.max_total_tokens) ?? 0,
         max_completion_tokens: numOr0(form.max_completion_tokens) ?? 0,
-        headers
+        headers: headers ?? {}
       });
     }
     setSaving(true);
@@ -610,6 +610,7 @@ function ChannelPanel({ config, canWrite, reloadConfig }) {
           ))}
         </div>
         <Field label="自定义请求头（JSON，可选）"
+          hint="已保存的值显示为 ***，保留 *** 即沿用原值；清空文本框并保存可移除全部请求头。值支持 ${环境变量} 与 %session_id% 占位符。" 
           error={touched && form.headers.trim() && (() => { try { const v = JSON.parse(form.headers); return !v || typeof v !== 'object' || Array.isArray(v); } catch { return true; } })()
             ? '自定义请求头必须是 JSON 对象。' : undefined}>
           <Textarea code rows={3} value={form.headers} disabled={locked}
@@ -675,9 +676,7 @@ function ChannelPanel({ config, canWrite, reloadConfig }) {
 function FailoverPanel({ config, canWrite, reloadConfig }) {
   const toast = useToast();
   const channels = config.ai?.channels || {};
-  const savedList = Array.isArray(config.multi_agent?.model_failover_channels)
-    ? config.multi_agent.model_failover_channels.map(s => String(s).trim()).filter(Boolean) : [];
-  const savedRetries = String(Math.max(0, Number(config.multi_agent?.model_failover_max_retries) || 0));
+  const { list: savedList, retries: savedRetries } = failoverConfig(config);
   const [draftList, setDraftList] = useState(null);
   const [draftRetries, setDraftRetries] = useState(null);
   const [saving, setSaving] = useState(false);

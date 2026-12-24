@@ -65,11 +65,15 @@ CREATE INDEX IF NOT EXISTS idx_rbac_sessions_user ON rbac_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_rbac_sessions_expires ON rbac_sessions(expires_unix);
 -- 登录限流落库（2026-12-23）：原进程内 HashMap 时 --reset-admin-password
 -- 是独立进程，清不掉运行中服务进程的锁定，重置后新密码仍被拒。
+-- 限速键为 (username, client_ip) 组合：仅按用户名会让任何人用错密码
+-- 锁死 admin（DoS）；client_ip 为连接对端 IP（不信转发头，防伪造）。
 CREATE TABLE IF NOT EXISTS rbac_login_failures (
-    username TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    client_ip TEXT NOT NULL DEFAULT '',
     fail_count INTEGER NOT NULL DEFAULT 0,
     window_start INTEGER NOT NULL DEFAULT 0,
-    locked_until INTEGER NOT NULL DEFAULT 0
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, client_ip)
 );
 CREATE TABLE IF NOT EXISTS chat_upload_owners (
     relative_path TEXT PRIMARY KEY,
@@ -229,6 +233,10 @@ pub enum DatabaseError {
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: SqlitePool,
+    /// Process-unique id per `connect` (clones share it). Lets in-memory
+    /// caches key by database instance instead of file path, which would
+    /// collide for distinct in-memory databases.
+    instance_id: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,7 +331,12 @@ impl Database {
             .max_connections(8)
             .connect_with(options)
             .await?;
-        let database = Self { pool };
+        static NEXT_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let database = Self {
+            pool,
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
         database.initialize_schema().await?;
         Ok(database)
     }
@@ -353,6 +366,7 @@ impl Database {
                 self.ensure_work_order_tables().await?;
                 self.ensure_pentest_ops_tables().await?;
                 self.ensure_plugin_embed_state().await?;
+                self.ensure_login_failure_ip_key().await?;
                 self.migrate_legacy_pi_identifiers().await?;
                 Ok::<(), DatabaseError>(())
             }
@@ -365,12 +379,10 @@ impl Database {
                 Err(error) => return Err(error),
             }
         }
-        sqlx::query(
-            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)",
-        )
-        .bind(sqlite_time_now())
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)")
+            .bind(sqlite_time_now())
+            .execute(&self.pool)
+            .await?;
         // 存量孤儿事实/边启动清理（幂等，见 projects.rs 说明）
         let (orphan_facts, orphan_edges) = self.cleanup_orphan_project_facts().await?;
         if orphan_facts > 0 || orphan_edges > 0 {
@@ -427,10 +439,7 @@ impl Database {
         Ok(claimed)
     }
 
-    async fn try_claim_lease(
-        pool: &SqlitePool,
-        instance_id: &str,
-    ) -> Result<bool, DatabaseError> {
+    async fn try_claim_lease(pool: &SqlitePool, instance_id: &str) -> Result<bool, DatabaseError> {
         let now = Utc::now().timestamp();
         Ok(sqlx::query(
             r#"
@@ -892,6 +901,40 @@ impl Database {
         Ok(())
     }
 
+    /// 旧库 rbac_login_failures 以 username 为主键：重建为
+    /// (username, client_ip) 复合键，存量行 client_ip=''（未知来源桶，
+    /// 窗口过期后自动清理，不会长期锁人）。
+    async fn ensure_login_failure_ip_key(&self) -> Result<(), DatabaseError> {
+        let columns = sqlx::query("PRAGMA table_info(rbac_login_failures)")
+            .fetch_all(&self.pool)
+            .await?;
+        if columns
+            .iter()
+            .any(|column| column.get::<String, _>("name") == "client_ip")
+        {
+            return Ok(());
+        }
+        sqlx::raw_sql(
+            "ALTER TABLE rbac_login_failures RENAME TO rbac_login_failures_legacy;
+             CREATE TABLE rbac_login_failures (
+                 username TEXT NOT NULL,
+                 client_ip TEXT NOT NULL DEFAULT '',
+                 fail_count INTEGER NOT NULL DEFAULT 0,
+                 window_start INTEGER NOT NULL DEFAULT 0,
+                 locked_until INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (username, client_ip)
+             );
+             INSERT INTO rbac_login_failures
+                 (username, client_ip, fail_count, window_start, locked_until)
+                 SELECT username, '', fail_count, window_start, locked_until
+                 FROM rbac_login_failures_legacy;
+             DROP TABLE rbac_login_failures_legacy;",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn ensure_c2_security_columns(&self) -> Result<(), DatabaseError> {
         let columns = sqlx::query("PRAGMA table_info(c2_listeners)")
             .fetch_all(&self.pool)
@@ -925,10 +968,7 @@ impl Database {
             .map(|column| column.get::<String, _>("name"))
             .collect();
         for (name, definition) in [
-            (
-                "verification_status",
-                "TEXT NOT NULL DEFAULT 'pending'",
-            ),
+            ("verification_status", "TEXT NOT NULL DEFAULT 'pending'"),
             ("evidence_level", "TEXT NOT NULL DEFAULT 'L1'"),
             ("poc_script", "TEXT NOT NULL DEFAULT ''"),
             ("request_evidence", "TEXT NOT NULL DEFAULT ''"),
@@ -1471,13 +1511,12 @@ impl Database {
                 ],
             ),
         ] {
-            let existing: Vec<String> =
-                sqlx::query(&format!("PRAGMA table_info({table})"))
-                    .fetch_all(&self.pool)
-                    .await?
-                    .iter()
-                    .map(|column| column.get::<String, _>("name"))
-                    .collect();
+            let existing: Vec<String> = sqlx::query(&format!("PRAGMA table_info({table})"))
+                .fetch_all(&self.pool)
+                .await?
+                .iter()
+                .map(|column| column.get::<String, _>("name"))
+                .collect();
             for (name, definition) in columns {
                 if !existing.iter().any(|column| column == name) {
                     sqlx::query(&format!(
@@ -1676,6 +1715,10 @@ impl Database {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2011,22 +2054,49 @@ impl Database {
         .bind(conversation_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .iter()
-            .map(|row| Message {
-                id: row.get("id"),
-                conversation_id: row.get("conversation_id"),
-                role: row.get("role"),
-                content: row.get("content"),
-                reasoning_content: non_empty(row.get::<String, _>("reasoning_content")),
-                mcp_execution_ids: row
-                    .get::<Option<String>, _>("mcp_execution_ids")
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default(),
-                created_at: row.get("created_at"),
-                updated_at: row.get("updated_at"),
-            })
-            .collect())
+        Ok(rows.iter().map(message_from_row).collect())
+    }
+
+    /// Newest-first bounded history for model context: at most
+    /// `max_messages` rows and roughly `max_bytes` of content, returned in
+    /// chronological order. Loading the full conversation on every
+    /// continuation turn made transient memory (and the retained copies
+    /// derived from it) grow without bound in long sessions; the context
+    /// compactor only ever keeps a window of this size anyway. The newest
+    /// message is always included even if it alone exceeds `max_bytes`.
+    pub async fn get_recent_messages(
+        &self,
+        conversation_id: &str,
+        max_messages: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<Message>, DatabaseError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, conversation_id, role, content,
+                   COALESCE(reasoning_content, '') AS reasoning_content,
+                   mcp_execution_ids, created_at, updated_at
+            FROM messages
+            WHERE conversation_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(conversation_id)
+        .bind(max_messages.max(1) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut messages = Vec::with_capacity(rows.len());
+        let mut bytes = 0usize;
+        for row in &rows {
+            let message = message_from_row(row);
+            bytes = bytes.saturating_add(message.content.len());
+            if bytes > max_bytes && !messages.is_empty() {
+                break;
+            }
+            messages.push(message);
+        }
+        messages.reverse();
+        Ok(messages)
     }
 
     pub async fn add_message(
@@ -2075,10 +2145,7 @@ impl Database {
         })
     }
 
-    pub async fn get_message(
-        &self,
-        message_id: &str,
-    ) -> Result<Option<Message>, DatabaseError> {
+    pub async fn get_message(&self, message_id: &str) -> Result<Option<Message>, DatabaseError> {
         let row = sqlx::query(
             r#"
             SELECT id, conversation_id, role, content,
@@ -2726,22 +2793,31 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
-    /// 登录锁定截止 unix（未锁定/无记录为 0）。限流落库，跨进程一致：
+    /// 登录锁定截止 unix（未锁定/无记录为 0），按 (username, client_ip)
+    /// 组合判定：他人从其他 IP 的失败不锁本 IP。限流落库，跨进程一致：
     /// --reset-admin-password 清除后运行中服务立即解锁。
-    pub async fn login_locked_until(&self, username: &str) -> Result<i64, DatabaseError> {
+    pub async fn login_locked_until(
+        &self,
+        username: &str,
+        client_ip: &str,
+    ) -> Result<i64, DatabaseError> {
         let locked: Option<i64> = sqlx::query_scalar(
-            "SELECT locked_until FROM rbac_login_failures WHERE username = ?",
+            "SELECT locked_until FROM rbac_login_failures \
+             WHERE username = ? AND client_ip = ?",
         )
         .bind(username)
+        .bind(client_ip)
         .fetch_optional(&self.pool)
         .await?;
         Ok(locked.unwrap_or(0))
     }
 
-    /// 记录一次登录失败：5 分钟窗口内 10 次锁定 5 分钟（与原进程内口径一致）。
+    /// 记录一次登录失败：同一 (username, client_ip) 组合 5 分钟窗口内
+    /// 10 次锁定该组合 5 分钟（与原口径一致，仅键加 IP 维度）。
     pub async fn record_login_failure(
         &self,
         username: &str,
+        client_ip: &str,
         now_unix: i64,
     ) -> Result<(), DatabaseError> {
         let mut transaction = self.pool.begin().await?;
@@ -2755,9 +2831,11 @@ impl Database {
         .execute(&mut *transaction)
         .await?;
         let row: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT fail_count, window_start FROM rbac_login_failures WHERE username = ?",
+            "SELECT fail_count, window_start FROM rbac_login_failures \
+             WHERE username = ? AND client_ip = ?",
         )
         .bind(username)
+        .bind(client_ip)
         .fetch_optional(&mut *transaction)
         .await?;
         let (count, window_start) = match row {
@@ -2766,12 +2844,15 @@ impl Database {
         };
         let locked_until = if count >= 10 { now_unix + 300 } else { 0 };
         sqlx::query(
-            "INSERT INTO rbac_login_failures (username, fail_count, window_start, locked_until) \
-             VALUES (?, ?, ?, ?) \
-             ON CONFLICT(username) DO UPDATE SET fail_count = excluded.fail_count, \
+            "INSERT INTO rbac_login_failures \
+             (username, client_ip, fail_count, window_start, locked_until) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(username, client_ip) DO UPDATE SET \
+             fail_count = excluded.fail_count, \
              window_start = excluded.window_start, locked_until = excluded.locked_until",
         )
         .bind(username)
+        .bind(client_ip)
         .bind(count)
         .bind(window_start)
         .bind(locked_until)
@@ -2781,12 +2862,44 @@ impl Database {
         Ok(())
     }
 
+    /// 清除某用户全部 IP 的失败记录（密码重置时用）。
     pub async fn clear_login_failures(&self, username: &str) -> Result<(), DatabaseError> {
         sqlx::query("DELETE FROM rbac_login_failures WHERE username = ?")
             .bind(username)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// 登录成功后只清零该 (username, client_ip) 组合的计数，
+    /// 不替其他 IP 的失败记录解套。
+    pub async fn clear_login_failures_for(
+        &self,
+        username: &str,
+        client_ip: &str,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query("DELETE FROM rbac_login_failures WHERE username = ? AND client_ip = ?")
+            .bind(username)
+            .bind(client_ip)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+fn message_from_row(row: &sqlx::sqlite::SqliteRow) -> Message {
+    Message {
+        id: row.get("id"),
+        conversation_id: row.get("conversation_id"),
+        role: row.get("role"),
+        content: row.get("content"),
+        reasoning_content: non_empty(row.get::<String, _>("reasoning_content")),
+        mcp_execution_ids: row
+            .get::<Option<String>, _>("mcp_execution_ids")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default(),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
     }
 }
 
@@ -2832,6 +2945,47 @@ mod tests {
     fn escape_like_escapes_wildcards_be046() {
         assert_eq!(escape_like("100%_a\\b"), "100\\%\\_a\\\\b");
         assert_eq!(escape_like("plain"), "plain");
+    }
+
+    #[tokio::test]
+    async fn recent_messages_window_bounds_count_and_bytes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Database::connect(temp.path().join("window.db"))
+            .await
+            .expect("db");
+        sqlx::query(
+            "INSERT INTO conversations(id, title, created_at, updated_at) VALUES ('c1', 'long', '2026-01-01', '2026-01-01')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("conversation");
+        for index in 0..50 {
+            db.add_message(
+                "c1",
+                "user",
+                &format!("m{index}-{}", "x".repeat(1000)),
+            )
+            .await
+            .expect("message");
+        }
+        let window = db
+            .get_recent_messages("c1", 10, 1024 * 1024)
+            .await
+            .expect("window");
+        assert_eq!(window.len(), 10);
+        assert!(
+            window
+                .first()
+                .is_some_and(|m| m.content.starts_with("m40-"))
+        );
+        assert!(window.last().is_some_and(|m| m.content.starts_with("m49-")));
+        // Byte budget: ~1KB per message, 3.5KB budget keeps the newest 3.
+        let window = db
+            .get_recent_messages("c1", 240, 3_500)
+            .await
+            .expect("byte window");
+        assert_eq!(window.len(), 3);
+        assert!(window.last().is_some_and(|m| m.content.starts_with("m49-")));
     }
 
     #[tokio::test]
@@ -2954,13 +3108,15 @@ mod tests {
                 .map(|row| row.get::<String, _>("name"))
                 .collect();
             assert_eq!(
-                columns.iter().filter(|name| *name == "verification_status").count(),
+                columns
+                    .iter()
+                    .filter(|name| *name == "verification_status")
+                    .count(),
                 1
             );
             drop(upgraded);
         }
     }
-
 
     #[tokio::test]
     async fn batch_scope_columns_migrate_legacy_rows_idempotently() {
@@ -3006,14 +3162,13 @@ mod tests {
             assert_eq!(confirmed, 0);
             assert_eq!(targets, "[]");
             assert_eq!(authorizer, "");
-            let columns: Vec<String> =
-                sqlx::query("PRAGMA table_info(batch_task_queues)")
-                    .fetch_all(upgraded.pool())
-                    .await
-                    .expect("columns")
-                    .iter()
-                    .map(|row| row.get::<String, _>("name"))
-                    .collect();
+            let columns: Vec<String> = sqlx::query("PRAGMA table_info(batch_task_queues)")
+                .fetch_all(upgraded.pool())
+                .await
+                .expect("columns")
+                .iter()
+                .map(|row| row.get::<String, _>("name"))
+                .collect();
             assert_eq!(
                 columns
                     .iter()
@@ -3074,9 +3229,7 @@ mod tests {
         .expect("insert evidence");
         drop(legacy);
 
-        let upgraded = Database::connect(&path)
-            .await
-            .expect("upgraded database");
+        let upgraded = Database::connect(&path).await.expect("upgraded database");
         let columns: Vec<String> = sqlx::query("PRAGMA table_info(conversations)")
             .fetch_all(upgraded.pool())
             .await
@@ -3098,12 +3251,11 @@ mod tests {
             .await
             .expect("migrated root");
         assert_eq!(root, "legacy-root");
-        let (event_type, data): (String, String) = sqlx::query_as(
-            "SELECT event_type, data FROM process_details WHERE id = 'pd1'",
-        )
-        .fetch_one(upgraded.pool())
-        .await
-        .expect("migrated process detail");
+        let (event_type, data): (String, String) =
+            sqlx::query_as("SELECT event_type, data FROM process_details WHERE id = 'pd1'")
+                .fetch_one(upgraded.pool())
+                .await
+                .expect("migrated process detail");
         assert_eq!(event_type, "agent_model_retry");
         assert!(data.contains("\"agentScope\""));
         let source: String =

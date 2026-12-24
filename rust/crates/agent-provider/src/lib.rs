@@ -7,8 +7,8 @@ pub use anthropic::AnthropicProvider;
 pub use deepseek::DeepSeekProvider;
 pub use openai::OpenAIProvider;
 
-use std::time::Duration;
 use std::collections::HashSet;
+use std::time::Duration;
 
 use agent_core::{Message, ModelSpec, StopReason, ToolSpec, Usage, validate_tool_name};
 use async_trait::async_trait;
@@ -91,9 +91,7 @@ pub enum ModelStreamEvent {
 
 pub type ModelStream = BoxStream<'static, Result<ModelStreamEvent, ProviderError>>;
 
-pub(crate) fn validated_tool_specs(
-    tools: &[ToolSpec],
-) -> Result<Vec<&ToolSpec>, ProviderError> {
+pub(crate) fn validated_tool_specs(tools: &[ToolSpec]) -> Result<Vec<&ToolSpec>, ProviderError> {
     let mut seen = HashSet::new();
     let mut validated = Vec::with_capacity(tools.len());
     for tool in tools {
@@ -176,14 +174,122 @@ impl ModelProvider for RoutingProvider {
     }
 }
 
+/// Expand placeholders in a configured custom-header value.
+///
+/// Supported forms (documented in `config.example.yaml`):
+/// - `%session_id%` — the current conversation/session id. Callers that
+///   have no session (connection probes, vision) pass `None`, which
+///   expands to an empty string; a header whose whole value becomes
+///   empty is then skipped by [`apply_custom_headers`].
+/// - `${VAR}` / `${VAR:-default}` — an environment variable. A variable
+///   that is unset or empty with no default is an explicit error rather
+///   than silently sending the literal placeholder or an empty
+///   credential upstream.
+///
+/// Substitution is single-pass: text inserted from the environment or
+/// the session id is never rescanned, so a value containing
+/// `${OTHER}` or `%session_id%` cannot trigger a second expansion.
+/// The expanded value must not contain CR/LF or other control
+/// characters (header injection), and placeholder syntax errors are
+/// reported without echoing the configured value, which may be secret.
+pub fn expand_custom_header_value(value: &str, session_id: Option<&str>) -> Result<String, String> {
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    loop {
+        let session_at = rest.find("%session_id%");
+        let env_at = rest.find("${");
+        let next = match (session_at, env_at) {
+            (Some(session), Some(env)) => Some(session.min(env)),
+            (Some(session), None) => Some(session),
+            (None, Some(env)) => Some(env),
+            (None, None) => None,
+        };
+        let Some(at) = next else {
+            output.push_str(rest);
+            break;
+        };
+        output.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("%session_id%") {
+            output.push_str(session_id.unwrap_or_default());
+            rest = after;
+            continue;
+        }
+        // rest starts with "${"
+        let after = &rest[2..];
+        let Some(end) = after.find('}') else {
+            return Err("custom header value contains an unterminated ${...} placeholder".into());
+        };
+        let expression = &after[..end];
+        let (name, default) = match expression.split_once(":-") {
+            Some((name, default)) => (name, Some(default)),
+            None => (expression, None),
+        };
+        let valid_name = !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && name
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_');
+        if !valid_name {
+            return Err(
+                "custom header value contains an invalid environment variable name in ${...}"
+                    .into(),
+            );
+        }
+        match std::env::var(name).ok().filter(|value| !value.is_empty()) {
+            Some(expanded) => output.push_str(&expanded),
+            None => match default {
+                Some(default) => output.push_str(default),
+                None => {
+                    return Err(format!(
+                        "environment variable {name} referenced by a custom header is not set or empty"
+                    ));
+                }
+            },
+        }
+        rest = &after[end + 1..];
+    }
+    if output
+        .chars()
+        .any(|character| character.is_control() && character != '\t')
+    {
+        return Err(
+            "custom header value contains control characters after placeholder expansion".into(),
+        );
+    }
+    Ok(output)
+}
+
 pub(crate) fn apply_custom_headers(
     mut builder: RequestBuilder,
     headers: &std::collections::BTreeMap<String, String>,
-) -> RequestBuilder {
+) -> Result<RequestBuilder, ProviderError> {
     for (name, value) in headers {
-        builder = builder.header(name.as_str(), value.as_str());
+        // The host expands %session_id% before the run starts (it owns
+        // the conversation id); anything left here has no session
+        // context and expands to empty.
+        let expanded =
+            expand_custom_header_value(value, None).map_err(ProviderError::InvalidRequest)?;
+        if expanded.trim().is_empty() {
+            // Documented: empty custom-header values are ignored.
+            continue;
+        }
+        let header_name =
+            reqwest::header::HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| {
+                ProviderError::InvalidRequest(format!("invalid custom header name: {name}"))
+            })?;
+        let header_value =
+            reqwest::header::HeaderValue::from_str(expanded.trim()).map_err(|_| {
+                ProviderError::InvalidRequest(format!(
+                    "invalid value for custom header {name} after placeholder expansion"
+                ))
+            })?;
+        builder = builder.header(header_name, header_value);
     }
-    builder
+    Ok(builder)
 }
 
 /// Whether `base_url` targets the native OpenAI service. An empty URL uses
@@ -609,5 +715,58 @@ pub mod testing {
                 .push(request.clone());
             self.inner.stream(request, cancel).await
         }
+    }
+}
+
+#[cfg(test)]
+mod header_expansion_tests {
+    use super::expand_custom_header_value;
+
+    #[test]
+    fn expands_session_id_and_env_default() {
+        assert_eq!(
+            expand_custom_header_value("sess-%session_id%", Some("conv-1")).expect("session"),
+            "sess-conv-1"
+        );
+        assert_eq!(
+            expand_custom_header_value("%session_id%", None).expect("no session"),
+            ""
+        );
+        assert_eq!(
+            expand_custom_header_value("${CSAI_HEADER_EXPANSION_UNSET_9F3K:-fallback-value}", None)
+                .expect("default"),
+            "fallback-value"
+        );
+        // PATH is present in any sane test environment; the expanded
+        // value must be the variable's content, not the placeholder.
+        let path = std::env::var("PATH").expect("PATH set");
+        assert_eq!(
+            expand_custom_header_value("${PATH}", None).expect("env"),
+            path
+        );
+    }
+
+    #[test]
+    fn missing_env_without_default_is_an_explicit_error() {
+        let error = expand_custom_header_value("${CSAI_HEADER_EXPANSION_UNSET_9F3K}", None)
+            .expect_err("missing env must error");
+        assert!(
+            error.contains("CSAI_HEADER_EXPANSION_UNSET_9F3K"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_injection_and_malformed_placeholders() {
+        // CR/LF smuggled through a default value.
+        assert!(expand_custom_header_value("${CSAI_UNSET_9F3K:-ok\r\nInjected: 1}", None).is_err());
+        assert!(expand_custom_header_value("${1BAD}", None).is_err());
+        assert!(expand_custom_header_value("${UNTERMINATED", None).is_err());
+        assert!(expand_custom_header_value("${}", None).is_err());
+        // Session ids are data, not a second expansion round.
+        assert_eq!(
+            expand_custom_header_value("%session_id%", Some("${PATH}")).expect("literal"),
+            "${PATH}"
+        );
     }
 }

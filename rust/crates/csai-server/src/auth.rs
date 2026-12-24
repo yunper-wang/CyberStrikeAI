@@ -235,11 +235,21 @@ impl AuthService {
         Ok(generated)
     }
 
-    pub async fn login(&self, username: &str, password: &str) -> Result<Session, AuthError> {
+    /// `client_ip` 为连接对端 IP（调用方从 ConnectInfo 取，不信
+    /// X-Forwarded-For 等可伪造转发头；无对端信息时传空串落入未知桶）。
+    /// 限速按 (username, client_ip) 组合：攻击者从自己 IP 猜错密码
+    /// 只锁自己那一组，不再锁死 admin 本人从其他 IP 的登录。
+    pub async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: &str,
+    ) -> Result<Session, AuthError> {
         // BE-021: 与创建用户一致 lowercase 规范化
         let username = username.trim().to_ascii_lowercase();
+        let client_ip = client_ip.trim();
         let now = unix_now();
-        if self.db.login_locked_until(&username).await? > now as i64 {
+        if self.db.login_locked_until(&username, client_ip).await? > now as i64 {
             return Err(AuthError::RateLimited);
         }
         let row = match self.db.find_user_for_auth(&username).await? {
@@ -247,12 +257,12 @@ impl AuthService {
             None => {
                 // BE-021: 不存在用户也走 bcrypt，消除时序枚举
                 let _ = bcrypt::verify(password, DUMMY_BCRYPT_HASH);
-                self.record_login_failure(&username).await;
+                self.record_login_failure(&username, client_ip).await;
                 return Err(AuthError::InvalidCredentials);
             }
         };
         if !verify_password(password, &row.password_hash) {
-            self.record_login_failure(&username).await;
+            self.record_login_failure(&username, client_ip).await;
             return Err(AuthError::InvalidCredentials);
         }
         // BE-048: 旧 sha256 单轮哈希登录成功后自动升级 bcrypt（用实际
@@ -270,7 +280,11 @@ impl AuthService {
                 let _ = self.db.update_password_hash(&row.id, &upgraded).await;
             }
         }
-        let _ = self.db.clear_login_failures(&username).await;
+        // 成功登录只清零本 (username, client_ip) 组合计数。
+        let _ = self
+            .db
+            .clear_login_failures_for(&username, client_ip)
+            .await;
         if !row.enabled {
             return Err(AuthError::Disabled);
         }
@@ -298,12 +312,13 @@ impl AuthService {
         Ok(session)
     }
 
-    async fn record_login_failure(&self, username: &str) {
-        // BE-021: 5 分钟窗口内 10 次失败锁定 5 分钟（落库，跨进程一致）。
+    async fn record_login_failure(&self, username: &str, client_ip: &str) {
+        // BE-021: 同一 (username, client_ip) 组合 5 分钟窗口内 10 次
+        // 失败锁定该组合 5 分钟（落库，跨进程一致）。
         // 记录失败不改变本次登录结果（已是 InvalidCredentials）。
         let _ = self
             .db
-            .record_login_failure(username, unix_now() as i64)
+            .record_login_failure(username, client_ip, unix_now() as i64)
             .await;
     }
 
@@ -555,7 +570,7 @@ mod tests {
                 .is_some()
         );
 
-        let session = auth.login("admin", "admin-test-pass").await.unwrap();
+        let session = auth.login("admin", "admin-test-pass", "127.0.0.1").await.unwrap();
         let stored: String = sqlx::query_scalar("SELECT token_hash FROM rbac_sessions")
             .fetch_one(database.pool())
             .await
@@ -572,7 +587,7 @@ mod tests {
         assert!(after_logout.validate(&session.token).await.is_none());
 
         let second = after_logout
-            .login("admin", "admin-test-pass")
+            .login("admin", "admin-test-pass", "127.0.0.1")
             .await
             .unwrap();
         after_logout
@@ -600,8 +615,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(generated, "new-admin-pass");
-        assert!(auth.login("admin", "old-admin-pass").await.is_err());
-        auth.login("admin", "new-admin-pass").await.unwrap();
+        assert!(auth.login("admin", "old-admin-pass", "127.0.0.1").await.is_err());
+        auth.login("admin", "new-admin-pass", "127.0.0.1").await.unwrap();
     }
 
     #[tokio::test]
@@ -616,10 +631,10 @@ mod tests {
         server.bootstrap_admin(Some("old-admin-pass")).await.unwrap();
         // 服务进程内 10 次失败触发锁定，正确密码也被拒（RateLimited）。
         for _ in 0..10 {
-            assert!(server.login("admin", "wrong-pass-1").await.is_err());
+            assert!(server.login("admin", "wrong-pass-1", "127.0.0.1").await.is_err());
         }
         assert!(matches!(
-            server.login("admin", "old-admin-pass").await,
+            server.login("admin", "old-admin-pass", "127.0.0.1").await,
             Err(AuthError::RateLimited)
         ));
         // 独立进程（新 AuthService 实例）重置：清锁 + 重新启用禁用中的 admin。
@@ -633,7 +648,72 @@ mod tests {
             .await
             .unwrap();
         // 原服务进程立即可用新密码登录（不再被旧锁定/禁用挡住）。
-        server.login("admin", "new-admin-pass").await.unwrap();
+        server.login("admin", "new-admin-pass", "127.0.0.1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_is_per_username_and_ip() {
+        // 攻击者 IP 猜错密码只锁 (admin, 攻击者IP) 组合，admin 本人
+        // 从其他 IP 仍可登录；成功登录只清零本组合计数。
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect(directory.path().join("ip-lock.db"))
+            .await
+            .unwrap();
+        let auth = AuthService::new(database.clone(), 24, "test");
+        auth.bootstrap_admin(Some("admin-test-pass")).await.unwrap();
+        let attacker_ip = "203.0.113.9";
+        let admin_ip = "198.51.100.7";
+        let seed_nine_failures = |ip: &'static str| {
+            let database = database.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO rbac_login_failures \
+                     (username, client_ip, fail_count, window_start, locked_until) \
+                     VALUES ('admin', ?, 9, ?, 0) \
+                     ON CONFLICT(username, client_ip) DO UPDATE SET \
+                     fail_count = 9, window_start = excluded.window_start, \
+                     locked_until = 0",
+                )
+                .bind(ip)
+                .bind(unix_now() as i64)
+                .execute(database.pool())
+                .await
+                .unwrap();
+            }
+        };
+        // 成功登录清零本组合：9 次失败后登录成功，记录被清除。
+        seed_nine_failures(attacker_ip).await;
+        auth.login("admin", "admin-test-pass", attacker_ip)
+            .await
+            .unwrap();
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rbac_login_failures \
+             WHERE username = 'admin' AND client_ip = ?",
+        )
+        .bind(attacker_ip)
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0, "success must clear its own combination");
+        // 再攒满 10 次：该组合锁定，正确密码也 429。
+        seed_nine_failures(attacker_ip).await;
+        assert!(
+            auth.login("admin", "wrong-pass-1", attacker_ip)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            auth.login("admin", "admin-test-pass", attacker_ip).await,
+            Err(AuthError::RateLimited)
+        ));
+        // 不同 IP 不受影响，正确密码可登录；且不替攻击者组合解套。
+        auth.login("admin", "admin-test-pass", admin_ip)
+            .await
+            .unwrap();
+        assert!(matches!(
+            auth.login("admin", "admin-test-pass", attacker_ip).await,
+            Err(AuthError::RateLimited)
+        ));
     }
 
     #[tokio::test]
@@ -659,8 +739,8 @@ mod tests {
             .execute(database.pool())
             .await
             .unwrap();
-        assert!(auth.login("admin", "wrong-pass-1").await.is_err());
-        auth.login("admin", "legacy-pass-1").await.unwrap();
+        assert!(auth.login("admin", "wrong-pass-1", "127.0.0.1").await.is_err());
+        auth.login("admin", "legacy-pass-1", "127.0.0.1").await.unwrap();
         let stored: String =
             sqlx::query_scalar("SELECT password_hash FROM rbac_users WHERE username = 'admin'")
                 .fetch_one(database.pool())
@@ -668,7 +748,7 @@ mod tests {
                 .unwrap();
         assert!(stored.starts_with("$2"), "upgraded hash: {stored}");
         // 升级后仍可登录。
-        auth.login("admin", "legacy-pass-1").await.unwrap();
+        auth.login("admin", "legacy-pass-1", "127.0.0.1").await.unwrap();
     }
 
     #[test]

@@ -170,16 +170,12 @@ export default function VulnerabilitiesPage() {
       title: '批量删除漏洞', confirmLabel: '批量删除', danger: true,
       message: `确定删除所选 ${formatNumber(ids.length)} 条漏洞吗？此操作不可恢复。`,
       run: async () => {
-        let deleted = 0;
-        const failed = [];
-        for (const id of ids) {
-          try {
-            await api.del(`/vulnerabilities/${enc(id)}`);
-            deleted += 1;
-          } catch { failed.push(id); }
-        }
-        if (failed.length) {
-          toast.warning(`成功删除 ${deleted} 条，${formatNumber(failed.length)} 条删除失败`);
+        // 精确批量删除：ids 走 body，后端只删所列条目。
+        const result = await api.del('/vulnerabilities/batch', { body: { ids } });
+        const deleted = Number(result?.deleted) || 0;
+        const failed = Math.max(0, ids.length - deleted);
+        if (failed) {
+          toast.warning(`成功删除 ${deleted} 条，${formatNumber(failed)} 条删除失败`);
         } else {
           toast.success(`成功删除 ${deleted} 条漏洞`);
         }
@@ -206,7 +202,9 @@ export default function VulnerabilitiesPage() {
         title: '删除筛选结果', confirmLabel: '全部删除', danger: true,
         message: `确定要删除当前筛选条件下的 ${count} 条漏洞吗？此操作不可恢复。`,
         run: async () => {
-          const result = await api.del('/vulnerabilities/batch', { query: queryObj });
+          // 筛选删除须显式 confirm=true（后端防空筛选误删全部）。
+          const result = await api.del('/vulnerabilities/batch',
+            { query: { ...queryObj, confirm: 'true' } });
           toast.success(`成功删除 ${Number(result?.deleted) || count} 条漏洞`);
           setSelection([]);
           patchParams({ id: null }, { resetPage: true });

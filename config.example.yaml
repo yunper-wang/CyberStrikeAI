@@ -144,7 +144,8 @@ ai:
       # 图片输入默认按模型能力自动判断。自定义网关可在「测试图片」通过后启用，或设置 image_input: enabled。
       max_total_tokens: 120000
       max_completion_tokens: 32768
-      # headers: 可选。追加或覆盖发给模型网关的 HTTP 请求头，值支持 ${ENV_VAR} 与 ${ENV_VAR:-默认值}。
+      # headers: 可选。追加或覆盖发给模型网关的 HTTP 请求头，值支持 ${ENV_VAR} 与 ${ENV_VAR:-默认值}；
+      # 环境变量未设置且无默认值时发送前明确报错（不发字面量占位符）；展开结果含换行/控制字符同样拒绝。
       # 用于兼容要求私有鉴权头、版本头或组织头的第三方 OpenAI 兼容供应商（如 opencode 等聚合网关）。
       # 配置后会覆盖同名的内置头（Authorization、User-Agent 等），空值项会被忽略。
       # headers:
@@ -181,7 +182,7 @@ vision:
   model: qwen-vl # VL 模型名（enabled 时必填）
   api_key: "" # 留空则复用默认 AI 通道 api_key
   base_url: "" # 留空则复用默认 AI 通道 base_url
-  provider: # 留空则复用默认 AI 通道 provider（openai_compatible | claude）
+  provider: "" # 留空则复用默认 AI 通道 provider（openai_compatible | claude）
   max_image_bytes: 5242880 # 原始文件上限（字节），默认 5MB
   max_dimension: 2048 # 长边缩放像素
   jpeg_quality: 82
@@ -405,10 +406,13 @@ multi_agent:
     reduction_enable: true
     reduction_root_dir: tmp/reduction
     reduction_max_length_for_trunc: 12000
-    model_retry_max_retries: 0 # 0 uses Runtime defaults
-    model_retry_max_backoff_sec: 0 # 0 uses Runtime defaults
-    model_failover_channels: []
-    model_failover_max_retries: 0
+    # 模型重试与故障切换（也可写在 multi_agent.* 顶层，设置页保存到顶层；
+    # 顶层键存在时优先于此处）。主渠道可重试失败先按 model_retry_max_retries
+    # 重试，仍失败再按 model_failover_channels 顺序切换备用渠道。
+    model_retry_max_retries: 0 # 每渠道重试次数（上限 10）；0 使用 Runtime 默认 4 次
+    model_retry_max_backoff_sec: 0 # 重试退避上限秒数；0 使用 Runtime 默认 30 秒
+    model_failover_channels: [] # 备用渠道 ID 列表（ai.channels 的键），按顺序切换
+    model_failover_max_retries: 0 # 最大切换次数；0 表示整条备用链都可切换
     empty_response_continue_max_attempts: 5
 
 # 数据库配置

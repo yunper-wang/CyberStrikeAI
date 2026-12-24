@@ -68,11 +68,24 @@ pub(super) async fn readiness(State(state): State<AppState>) -> Response {
 
 pub(super) async fn login(
     State(state): State<AppState>,
+    // 对端 IP 只取连接本身（ConnectInfo），不读 X-Forwarded-For 等
+    // 转发头：无可信代理配置时转发头可任意伪造，攻击者可借此轮换
+    // 限速键或把锁定嫁祸到 admin 的 IP。代价是反向代理后所有用户
+    // 共享代理 IP 这一组（与旧的仅用户名口径等价，不更差）。
+    // 两种 ConnectInfo 对应不同 serve 路径（TLS 多路复用 / 普通监听），
+    // 测试等无连接信息场景落入空 IP 桶。
+    connection: Option<axum::Extension<ConnectInfo<crate::tls::ConnectionSecurity>>>,
+    peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client_ip = connection
+        .map(|axum::Extension(ConnectInfo(connection))| connection.peer.ip())
+        .or_else(|| peer.map(|axum::Extension(ConnectInfo(peer))| peer.ip()))
+        .map(|ip| ip.to_string())
+        .unwrap_or_default();
     let session = state
         .auth
-        .login(&payload.username, &payload.password)
+        .login(&payload.username, &payload.password, &client_ip)
         .await
         .map_err(login_error)?;
     Ok(Json(session_json(&state, &session, true)))

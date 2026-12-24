@@ -218,7 +218,10 @@ async fn run() -> Result<(), String> {
             });
             axum_server::from_tcp_rustls(standard_listener, rustls)
                 .handle(handle)
-                .serve(router(state.clone()).into_make_service())
+                .serve(
+                    router(state.clone())
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
                 .await
                 .map_err(|error| format!("HTTPS server failed: {error}"))?;
         }
@@ -232,7 +235,11 @@ async fn run() -> Result<(), String> {
             "CyberStrikeAI Rust server listening on http://{local_address} (database: {})",
             config.database.path
         );
-        axum::serve(listener, router(state.clone()))
+        axum::serve(
+            listener,
+            router(state.clone())
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
             .with_graceful_shutdown(wait_for_shutdown(restart_rx))
             .await
             .map_err(|error| format!("HTTP server failed: {error}"))?;

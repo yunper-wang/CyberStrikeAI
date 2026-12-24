@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use agent_runtime::{
     Mission, MissionCheckpoint, MissionResult, MissionSpec, MissionStore, RunControl, RunHandle,
     SlidingWindowCompactor, ToolOutputPolicy,
 };
-use agent_session::InMemorySessionStore;
+use agent_session::{SessionError, SessionStore};
 use agent_tool_recipes::{RecipeExecutor, load_recipes_all};
 use agent_tools::JsonlToolExecutionStore;
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,16 @@ struct MultiAgentSettings {
     skills_disable: bool,
     skills_filesystem_tools: bool,
     skill_tool_name: String,
+    /// Ordered backup channel ids/names for model failover
+    /// (`multi_agent.model_failover_channels`, falling back to
+    /// `multi_agent.runtime.model_failover_channels`).
+    model_failover_channels: Vec<String>,
+    /// Maximum number of failover switches; 0 = the whole chain.
+    model_failover_max_retries: u64,
+    /// Retries per channel before switching; 0 = runtime default (4).
+    model_retry_max_retries: u64,
+    /// Cap on the retry backoff, seconds; 0 = runtime default (30s).
+    model_retry_max_backoff_sec: u64,
     sub_agents: Vec<ConfiguredSpecialist>,
 }
 
@@ -72,10 +82,14 @@ impl Default for MultiAgentSettings {
             codemode_enable: false,
             prompt_guard_tool_results: false,
             skills_disable: false,
-            // 仅解析保存：builtin 文件/Shell 工具由 agent.enable_shell 等开关
-            // 独立控制，暂不与 skills.filesystem_tools 联动。
+            // 与 builtin 注册联动：false（或 skills.disable）时不注册/
+            // 不下发文件与 Shell 工具（见 RuntimeService::new）。
             skills_filesystem_tools: true,
             skill_tool_name: "skill".into(),
+            model_failover_channels: Vec::new(),
+            model_failover_max_retries: 0,
+            model_retry_max_retries: 0,
+            model_retry_max_backoff_sec: 0,
             sub_agents: Vec::new(),
         }
     }
@@ -92,9 +106,7 @@ struct ConfiguredSpecialist {
 }
 
 /// 解析 multi_agent.skills 配置段：(disable, filesystem_tools, skill_tool_name)。
-fn parse_skills_settings(
-    multi_agent: Option<&serde_yaml::Value>,
-) -> (bool, bool, String) {
+fn parse_skills_settings(multi_agent: Option<&serde_yaml::Value>) -> (bool, bool, String) {
     let skills = multi_agent.and_then(|section| section.get("skills"));
     let boolean = |key: &str, default: bool| {
         skills
@@ -114,6 +126,67 @@ fn parse_skills_settings(
         boolean("filesystem_tools", true),
         tool_name,
     )
+}
+
+/// 解析模型故障切换/重试配置：
+/// (failover_channels, failover_max_retries, retry_max_retries,
+/// retry_max_backoff_sec)。
+///
+/// 两处历史位置都生效：设置页保存到 `multi_agent.*`，
+/// `config.example.yaml` 写在 `multi_agent.runtime.*`。顶层键只要
+/// 存在（哪怕是空列表/0）就优先于嵌套键，这样在设置页清空备用链
+/// 能真正清掉示例配置里的嵌套值，反之只写嵌套配置也能生效。
+fn parse_model_failover_settings(
+    multi_agent: Option<&serde_yaml::Value>,
+) -> (Vec<String>, u64, u64, u64) {
+    let Some(section) = multi_agent else {
+        return (Vec::new(), 0, 0, 0);
+    };
+    let runtime = section.get("runtime");
+    let lookup = |key: &str| {
+        section
+            .get(key)
+            .filter(|value| !value.is_null())
+            .or_else(|| runtime.and_then(|runtime| runtime.get(key)))
+            .filter(|value| !value.is_null())
+    };
+    let channels = lookup("model_failover_channels")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_yaml::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let unsigned = |key: &str| lookup(key).and_then(serde_yaml::Value::as_u64).unwrap_or(0);
+    (
+        channels,
+        unsigned("model_failover_max_retries"),
+        unsigned("model_retry_max_retries"),
+        unsigned("model_retry_max_backoff_sec"),
+    )
+}
+
+/// 当前配置下 builtin 文件/Shell 工具是否启用：
+/// `skills.filesystem_tools:false` 或 `skills.disable:true` 时关闭。
+/// 供执行守卫（runtime_tools）在运行中改配置后即时拦截。
+pub(crate) fn filesystem_tools_enabled(document: &serde_yaml::Value) -> bool {
+    let (disable, filesystem_tools, _) = parse_skills_settings(document.get("multi_agent"));
+    filesystem_tools && !disable
+}
+
+/// 请求时按最新配置过滤工具规格：运行中把 filesystem_tools 改为 false
+/// 后，即使启动时已注册，也不再下发文件/Shell 工具（skill 工具保留）。
+fn apply_filesystem_tools_visibility(tools: &mut Vec<ToolSpec>, settings: &MultiAgentSettings) {
+    if !settings.skills_filesystem_tools || settings.skills_disable {
+        tools.retain(|spec| {
+            !agent_builtin_tools::FILESYSTEM_TOOL_NAMES.contains(&spec.name.as_str())
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -273,6 +346,9 @@ pub struct RunEntry {
     revision: watch::Sender<u64>,
     completion: watch::Receiver<Option<RunCompletion>>,
     control: Mutex<Option<RunControl>>,
+    /// Estimated bytes held by the retained event history plus the
+    /// completion payload; drives byte-budget eviction in `RunRegistry`.
+    retained_bytes: AtomicUsize,
 }
 
 impl RunEntry {
@@ -289,6 +365,35 @@ impl RunEntry {
             .lock()
             .map(|history| history.clone())
             .unwrap_or_default()
+    }
+
+    /// Clone only the events from `start` onward, plus the total history
+    /// length. Streaming consumers poll on every revision; cloning the
+    /// whole history each time made a run with many/large deltas cost
+    /// O(n^2) transient memory.
+    pub fn history_from(&self, start: usize) -> (Vec<RunEvent>, usize) {
+        self.history
+            .lock()
+            .map(|history| {
+                let total = history.len();
+                (history[start.min(total)..].to_vec(), total)
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes.load(Ordering::Relaxed)
+    }
+
+    fn note_completion_bytes(&self, completion: &RunCompletion) {
+        let bytes = match completion {
+            RunCompletion::Completed(response) => {
+                response.user_message.content.len() + response.assistant_message.content.len() + 256
+            }
+            RunCompletion::Failed(error) => error.len() + 64,
+            RunCompletion::TimedOut => 64,
+        };
+        self.retained_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn revision(&self) -> u64 {
@@ -357,6 +462,8 @@ impl RunEntry {
     }
 
     fn append_event(&self, event: RunEvent) {
+        self.retained_bytes
+            .fetch_add(event_bytes(&event), Ordering::Relaxed);
         if let Ok(mut history) = self.history.lock() {
             history.push(event);
             self.revision
@@ -389,34 +496,280 @@ pub enum StartChatOutcome {
     Existing(AgentRunRecord),
 }
 
-#[derive(Default)]
+/// Retained-run bounds. Count alone did not bound memory: in a long
+/// session each run's event history grew with the conversation (the
+/// `RunFinished` event carried the full transcript), so 256 retained runs
+/// held O(n^2) bytes and RSS grew super-linearly with no plateau.
+/// Evicted runs are not lost: status/event endpoints fall back to the
+/// persisted `agent_async_runs` / `agent_run_events` rows.
+const MAX_RETAINED_RUNS: usize = 256;
+const DEFAULT_MAX_RETAINED_RUN_BYTES: usize = 64 * 1024 * 1024;
+/// Per-field cap for the stored (retained + persisted) copy of an event.
+/// Live consumers still get the full final response via the completion
+/// payload and the assistant message row; only the replay copy is cut.
+const MAX_STORED_EVENT_TEXT_BYTES: usize = 64 * 1024;
+/// Model-history window loaded from SQLite per continuation turn. The
+/// context compactor keeps at most 80 messages / 160k chars; loading the
+/// whole conversation every turn was unbounded transient memory.
+const HISTORY_WINDOW_MESSAGES: usize = 240;
+const HISTORY_WINDOW_BYTES: usize = 1024 * 1024;
+
+fn max_retained_run_bytes() -> usize {
+    std::env::var("CSAI_MAX_RETAINED_RUN_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_RETAINED_RUN_BYTES)
+}
+
 struct RunRegistry {
     entries: HashMap<String, Arc<RunEntry>>,
     order: VecDeque<String>,
+    max_runs: usize,
+    max_bytes: usize,
+}
+
+impl Default for RunRegistry {
+    fn default() -> Self {
+        Self::with_budgets(MAX_RETAINED_RUNS, max_retained_run_bytes())
+    }
 }
 
 impl RunRegistry {
-    fn insert(&mut self, run_id: String, entry: Arc<RunEntry>) {
-        const MAX_RETAINED_RUNS: usize = 256;
-        if self.entries.len() >= MAX_RETAINED_RUNS {
-            let attempts = self.order.len();
-            for _ in 0..attempts {
-                let Some(oldest) = self.order.pop_front() else {
-                    break;
-                };
-                if self
-                    .entries
-                    .get(&oldest)
-                    .is_some_and(|candidate| candidate.is_finished())
-                {
-                    self.entries.remove(&oldest);
-                    break;
-                }
-                self.order.push_back(oldest);
-            }
+    fn with_budgets(max_runs: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_runs: max_runs.max(1),
+            max_bytes: max_bytes.max(1),
         }
+    }
+
+    fn total_retained_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .map(|entry| entry.retained_bytes())
+            .sum()
+    }
+
+    fn insert(&mut self, run_id: String, entry: Arc<RunEntry>) {
         self.entries.insert(run_id.clone(), entry);
         self.order.push_back(run_id);
+        self.prune();
+    }
+
+    /// Evict oldest finished runs until both budgets hold. Running runs
+    /// are never evicted, so a burst of concurrent runs can exceed the
+    /// budget until they finish (prune runs again on completion).
+    fn prune(&mut self) {
+        while self.entries.len() > self.max_runs || self.total_retained_bytes() > self.max_bytes {
+            let Some(position) = self.order.iter().position(|run_id| {
+                self.entries
+                    .get(run_id)
+                    .is_some_and(|candidate| candidate.is_finished())
+            }) else {
+                break;
+            };
+            let oldest = self
+                .order
+                .remove(position)
+                .expect("position from order scan");
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+fn truncate_stored_text(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let original = text.len();
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = text[..end].to_owned();
+    truncated.push_str(&format!(
+        "\n\u{2026}[truncated {} bytes in stored event copy]",
+        original - end
+    ));
+    truncated
+}
+
+fn json_value_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 8,
+        serde_json::Value::String(text) => text.len() + 2,
+        serde_json::Value::Array(items) => items.iter().map(json_value_bytes).sum::<usize>() + 2,
+        serde_json::Value::Object(map) => {
+            map.iter()
+                .map(|(key, value)| key.len() + json_value_bytes(value))
+                .sum::<usize>()
+                + 2
+        }
+    }
+}
+
+/// Estimated retained size of one stored event (payload text + overhead).
+fn event_bytes(event: &RunEvent) -> usize {
+    let payload = match event {
+        RunEvent::TextDelta { text, .. } | RunEvent::ThinkingDelta { text, .. } => text.len(),
+        RunEvent::ToolProgress { message, .. } => message.len(),
+        RunEvent::ToolCallRequested { call } | RunEvent::ToolApprovalRequested { call, .. } => {
+            call.name.len() + json_value_bytes(&call.arguments)
+        }
+        RunEvent::ToolExecutionFinished { result, .. }
+        | RunEvent::ToolExecutionReused { result, .. } => {
+            result.content.len()
+                + result.structured.as_ref().map_or(0, json_value_bytes)
+                + result
+                    .images
+                    .iter()
+                    .map(|image| image.data.len())
+                    .sum::<usize>()
+        }
+        RunEvent::RunFinished {
+            response, history, ..
+        } => {
+            response.len()
+                + history
+                    .iter()
+                    .map(|message| message.text().len())
+                    .sum::<usize>()
+        }
+        RunEvent::RunFailed { error } => error.len(),
+        RunEvent::ContextCompacted { summary, .. } => summary.as_deref().map_or(0, str::len),
+        RunEvent::ModelRetry { error, .. } => error.len(),
+        _ => 0,
+    };
+    payload + 128
+}
+
+/// Bound the copy of an event that is retained in memory and persisted to
+/// `agent_run_events`. The full transcript in `RunFinished.history` was
+/// the main super-linear term: every retained run duplicated the whole
+/// conversation, and the same JSON was written to SQLite. Nobody reads
+/// that field back (status replay uses deltas + completion; the
+/// conversation itself lives in `messages`), so it is dropped here.
+/// Oversized delta/tool payloads are truncated in the stored copy only.
+fn sanitize_event_for_storage(event: RunEvent) -> RunEvent {
+    match event {
+        RunEvent::RunFinished {
+            response,
+            usage,
+            stop_reason,
+            ..
+        } => RunEvent::RunFinished {
+            response: truncate_stored_text(response, MAX_STORED_EVENT_TEXT_BYTES),
+            history: Vec::new(),
+            usage,
+            stop_reason,
+        },
+        RunEvent::TextDelta { turn, text } => RunEvent::TextDelta {
+            turn,
+            text: truncate_stored_text(text, MAX_STORED_EVENT_TEXT_BYTES),
+        },
+        RunEvent::ThinkingDelta { turn, text } => RunEvent::ThinkingDelta {
+            turn,
+            text: truncate_stored_text(text, MAX_STORED_EVENT_TEXT_BYTES),
+        },
+        RunEvent::ToolProgress {
+            call_id,
+            execution_id,
+            tool_name,
+            message,
+        } => RunEvent::ToolProgress {
+            call_id,
+            execution_id,
+            tool_name,
+            message: truncate_stored_text(message, MAX_STORED_EVENT_TEXT_BYTES),
+        },
+        RunEvent::ToolCallRequested { mut call } => {
+            if json_value_bytes(&call.arguments) > MAX_STORED_EVENT_TEXT_BYTES {
+                call.arguments = serde_json::json!({
+                    "truncated": true,
+                    "note": "tool arguments truncated in stored event copy",
+                });
+            }
+            RunEvent::ToolCallRequested { call }
+        }
+        RunEvent::ToolApprovalRequested {
+            execution_id,
+            mut call,
+        } => {
+            if json_value_bytes(&call.arguments) > MAX_STORED_EVENT_TEXT_BYTES {
+                call.arguments = serde_json::json!({
+                    "truncated": true,
+                    "note": "tool arguments truncated in stored event copy",
+                });
+            }
+            RunEvent::ToolApprovalRequested { execution_id, call }
+        }
+        RunEvent::ToolExecutionFinished {
+            call_id,
+            mut result,
+        } => {
+            sanitize_tool_result(&mut result);
+            RunEvent::ToolExecutionFinished { call_id, result }
+        }
+        RunEvent::ToolExecutionReused {
+            call_id,
+            mut result,
+        } => {
+            sanitize_tool_result(&mut result);
+            RunEvent::ToolExecutionReused { call_id, result }
+        }
+        RunEvent::ContextCompacted {
+            original_messages,
+            compacted_messages,
+            summary,
+        } => RunEvent::ContextCompacted {
+            original_messages,
+            compacted_messages,
+            summary: summary.map(|text| truncate_stored_text(text, 8 * 1024)),
+        },
+        other => other,
+    }
+}
+
+fn sanitize_tool_result(result: &mut agent_core::ToolResult) {
+    result.content = truncate_stored_text(
+        std::mem::take(&mut result.content),
+        MAX_STORED_EVENT_TEXT_BYTES,
+    );
+    if result
+        .structured
+        .as_ref()
+        .is_some_and(|value| json_value_bytes(value) > MAX_STORED_EVENT_TEXT_BYTES)
+    {
+        result.structured = Some(serde_json::json!({
+            "truncated": true,
+            "note": "structured tool result truncated in stored event copy",
+        }));
+    }
+    // Image payloads are base64 blobs; the replay UI does not render them
+    // from events, and retaining them per run is pure duplication.
+    result.images.clear();
+}
+
+/// Session store that keeps nothing. The server persists every message in
+/// SQLite and passes history explicitly on each run, so the in-memory
+/// store only duplicated the conversation (user + assistant + tool
+/// messages) for the life of the process and was never read back.
+struct NoopSessionStore;
+
+#[async_trait::async_trait]
+impl SessionStore for NoopSessionStore {
+    async fn load(&self, _conversation_id: &str) -> Result<Vec<AgentMessage>, SessionError> {
+        Ok(Vec::new())
+    }
+
+    async fn append(
+        &self,
+        _conversation_id: &str,
+        _messages: &[AgentMessage],
+    ) -> Result<(), SessionError> {
+        Ok(())
     }
 }
 
@@ -464,10 +817,21 @@ impl RuntimeService {
             config.agent.workspace_root_dir.trim()
         };
         let workspace_root = PathBuf::from(workspace);
+        // multi_agent.skills.filesystem_tools:false（或 skills.disable:true）
+        // 时不注册 builtin 文件/Shell 工具、不下发模型（与 config.example
+        // 文档一致）；skill 渐进披露工具本身不受影响。运行中改配置关小
+        // 由请求时过滤 + 执行守卫兜底，改大（false→true）需重启注册。
+        let (skills_disable, skills_filesystem_tools, skill_tool_name) = {
+            let document = config_document
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            parse_skills_settings(document.get("multi_agent"))
+        };
         let builtin = BuiltinToolset::new(
             workspace,
             config.agent.enable_shell,
             config.agent.enable_network_tools,
+            skills_filesystem_tools && !skills_disable,
         )?;
         let config_directory = config
             .source_path
@@ -519,12 +883,6 @@ impl RuntimeService {
             .collect::<HashSet<_>>();
         // skill 渐进式披露工具：名称先占位，对同名 recipe 工具优先；
         // 与 builtin/base 工具重名时跳过注册并告警（可用 skill_tool_name 改名）。
-        let (skills_disable, _skills_filesystem_tools, skill_tool_name) = {
-            let document = config_document
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            parse_skills_settings(document.get("multi_agent"))
-        };
         let skill_tool_registered = if skills_disable {
             false
         } else if reserved_names.contains(&skill_tool_name) {
@@ -615,7 +973,7 @@ impl RuntimeService {
             Arc::new(agent_runtime::ExitTool::new(coordination.clone())),
         );
         let tools = Arc::new(tool_registry.with_fallback(Arc::new(runtime_tools.clone())));
-        let sessions = Arc::new(InMemorySessionStore::new());
+        let sessions = Arc::new(NoopSessionStore);
         let execution_store = JsonlToolExecutionStore::open(
             workspace_root
                 .join(".runtime")
@@ -893,6 +1251,16 @@ impl RuntimeService {
         settings.skills_disable = skills_disable;
         settings.skills_filesystem_tools = skills_filesystem_tools;
         settings.skill_tool_name = skill_tool_name;
+        let (
+            model_failover_channels,
+            model_failover_max_retries,
+            model_retry_max_retries,
+            model_retry_max_backoff_sec,
+        ) = parse_model_failover_settings(Some(section));
+        settings.model_failover_channels = model_failover_channels;
+        settings.model_failover_max_retries = model_failover_max_retries;
+        settings.model_retry_max_retries = model_retry_max_retries;
+        settings.model_retry_max_backoff_sec = model_retry_max_backoff_sec;
         if let Some(runtime) = section.get("runtime") {
             let runtime_boolean = |keys: &[&str], default: bool| {
                 keys.iter()
@@ -1140,7 +1508,14 @@ impl RuntimeService {
         Ok(specialists)
     }
 
-    fn select_model(&self, request: &ChatRequest) -> Result<ModelSpec, RuntimeServiceError> {
+    /// Resolve the primary model plus the configured failover chain
+    /// (`model_failover_channels`) from the same live channel table, so
+    /// hot-updated channels apply to backups exactly as to the primary.
+    fn select_models(
+        &self,
+        request: &ChatRequest,
+        settings: &MultiAgentSettings,
+    ) -> Result<(ModelSpec, Vec<ModelSpec>), RuntimeServiceError> {
         let requested_channel = request
             .ai_channel_id
             .as_deref()
@@ -1179,7 +1554,70 @@ impl RuntimeService {
             model.model = requested.to_owned();
         }
         apply_reasoning_settings(&mut model, &reasoning, request.reasoning.as_ref())?;
-        Ok(model)
+
+        // Failover chain: entries are channel ids (the settings UI
+        // stores ids); a channel name or a differently-cased id also
+        // resolves, matching the delete protection. The primary
+        // channel itself, duplicates and unknown references are
+        // skipped — a stale backup entry must not fail every chat —
+        // and `model_failover_max_retries` (>0) caps how many
+        // switches may happen. Each backup keeps its own model and
+        // reasoning configuration; the per-call model override and
+        // the primary's reasoning rules do not leak into it, while a
+        // client reasoning request is evaluated per backup model
+        // (including the reasoning_effort=none eligibility check).
+        let primary_channel_id = model.channel_id.clone();
+        let max_switches = if settings.model_failover_max_retries == 0 {
+            usize::MAX
+        } else {
+            settings.model_failover_max_retries.min(usize::MAX as u64) as usize
+        };
+        let mut fallback_models: Vec<ModelSpec> = Vec::new();
+        for reference in &settings.model_failover_channels {
+            if fallback_models.len() >= max_switches {
+                break;
+            }
+            let resolved = channels
+                .get(reference)
+                .map(|configured| (reference, configured))
+                .or_else(|| {
+                    channels.iter().find_map(|(id, configured)| {
+                        (id.eq_ignore_ascii_case(reference)
+                            || configured
+                                .model
+                                .channel_name
+                                .as_deref()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(reference)))
+                        .then_some((id, configured))
+                    })
+                });
+            let Some((channel_id, configured)) = resolved else {
+                eprintln!(
+                    "WARNING: model_failover_channels entry {reference:?} does not match a configured channel; skipping it"
+                );
+                continue;
+            };
+            if primary_channel_id.as_deref() == Some(channel_id.as_str())
+                || fallback_models
+                    .iter()
+                    .any(|model| model.channel_id.as_deref() == Some(channel_id.as_str()))
+            {
+                continue;
+            }
+            let mut fallback = configured.model.clone();
+            if let Err(error) = apply_reasoning_settings(
+                &mut fallback,
+                &configured.reasoning,
+                request.reasoning.as_ref(),
+            ) {
+                eprintln!(
+                    "WARNING: skipping failover channel {channel_id}: invalid reasoning configuration: {error}"
+                );
+                continue;
+            }
+            fallback_models.push(fallback);
+        }
+        Ok((model, fallback_models))
     }
 
     /// Channel table derived from the current configuration document, or
@@ -1189,10 +1627,7 @@ impl RuntimeService {
     fn live_channel_selection(&self) -> Option<LiveChannelSelection> {
         let (ai, openai) = {
             let document = self.config_document.read().ok()?;
-            (
-                document.get("ai").cloned(),
-                document.get("openai").cloned(),
-            )
+            (document.get("ai").cloned(), document.get("openai").cloned())
         };
         channel_selection_from_sections(ai, openai)
     }
@@ -1470,8 +1905,9 @@ impl RuntimeService {
             &role_config,
             role_config.prompt.as_deref(),
         )?;
-        let model = self.select_model(&request)?;
-        let memory_model = model.clone();
+        let (mut model, mut fallback_models) =
+            self.select_models(&request, &multi_agent_settings)?;
+        let mut memory_model = model.clone();
         let user_content = message_with_attachments(&request.message, &request.attachments)?;
         let conversation = match existing_conversation {
             Some(conversation) => conversation,
@@ -1481,6 +1917,21 @@ impl RuntimeService {
                     .await?
             }
         };
+        // Expand %session_id% in custom channel headers now that the
+        // conversation id is known (a new conversation only gets its
+        // id here). ${ENV} expansion happens later, at send time in
+        // the provider, so an environment value containing the literal
+        // text %session_id% is never substituted.
+        for spec in std::iter::once(&mut model)
+            .chain(fallback_models.iter_mut())
+            .chain(std::iter::once(&mut memory_model))
+        {
+            for value in spec.headers.values_mut() {
+                if value.contains("%session_id%") {
+                    *value = value.replace("%session_id%", &conversation.id);
+                }
+            }
+        }
         let effective_project_id = conversation
             .project_id
             .as_deref()
@@ -1607,7 +2058,16 @@ impl RuntimeService {
                 system_prompt.push_str(&memory_block);
             }
         }
-        let history = to_agent_history(&self.db.get_messages(&conversation.id).await?);
+        let history = to_agent_history(
+            &self
+                .db
+                .get_recent_messages(
+                    &conversation.id,
+                    HISTORY_WINDOW_MESSAGES,
+                    HISTORY_WINDOW_BYTES,
+                )
+                .await?,
+        );
         let run_id = Uuid::new_v4().to_string();
         let stored_key = idempotency_key.unwrap_or(&run_id).to_owned();
 
@@ -1627,6 +2087,7 @@ impl RuntimeService {
             .iter()
             .any(|spec| spec.name == multi_agent_settings.skill_tool_name);
         ensure_skill_tool_visibility(&mut tools, &multi_agent_settings, skill_tool_registered);
+        apply_filesystem_tools_visibility(&mut tools, &multi_agent_settings);
         add_orchestration_tools(
             &mut tools,
             orchestration_mode.as_deref(),
@@ -1640,10 +2101,7 @@ impl RuntimeService {
         {
             return Err(RuntimeServiceError::InvalidRequest(invalid));
         }
-        if tools
-            .iter()
-            .any(|tool| tool.name == "record_vulnerability")
-        {
+        if tools.iter().any(|tool| tool.name == "record_vulnerability") {
             if !system_prompt.is_empty() {
                 system_prompt.push_str("\n\n");
             }
@@ -1745,7 +2203,19 @@ impl RuntimeService {
                 .with_specialists(specialists)
                 .with_orchestration_plan_required(!multi_agent_settings.without_write_todos)
                 .with_identity(Some(owner_user_id.to_owned()), effective_project_id.clone())
-                .with_prompt_guard_tool_results(multi_agent_settings.prompt_guard_tool_results);
+                .with_prompt_guard_tool_results(multi_agent_settings.prompt_guard_tool_results)
+                // Model failover + retry policy from configuration.
+                // retry_max 0 keeps the runtime default (4 retries);
+                // configured values are clamped so a typo cannot turn
+                // one chat into an unbounded retry loop.
+                .with_fallback_models(fallback_models)
+                .with_retry_policy(
+                    multi_agent_settings.model_retry_max_retries.min(10) as u32,
+                    multi_agent_settings
+                        .model_retry_max_backoff_sec
+                        .min(300)
+                        .saturating_mul(1_000),
+                );
         if orchestration_mode.as_deref() == Some("plan_execute")
             && multi_agent_settings.plan_execute_loop_max_iterations > 0
         {
@@ -1841,6 +2311,7 @@ impl RuntimeService {
             revision,
             completion: completion_rx,
             control: Mutex::new(Some(control)),
+            retained_bytes: AtomicUsize::new(0),
         });
         if let Ok(mut runs) = self.runs.lock() {
             runs.insert(run_id.clone(), entry.clone());
@@ -1868,6 +2339,7 @@ impl RuntimeService {
         let background_memory_config = self.memory_config.clone();
         let background_workspace_root = self.workspace_root.clone();
         let background_script_review = self.operations_script_review_enabled();
+        let background_runs = self.runs.clone();
         tokio::spawn(async move {
             let mut events = events;
             let mut join = join;
@@ -1894,6 +2366,7 @@ impl RuntimeService {
                             )
                             .await;
                             sequence = sequence.saturating_add(1);
+                            let event = sanitize_event_for_storage(event);
                             let stored = serde_json::to_value(&event).unwrap_or_default();
                             let _ = db
                                 .append_agent_run_event(
@@ -1914,16 +2387,17 @@ impl RuntimeService {
                     &db,
                     &background_owner_user_id,
                     &background_conversation_id,
-                        &background_assistant_message_id,
+                    &background_assistant_message_id,
                     &background_workspace_root,
                     background_script_review,
                     &event,
                     &mut tool_calls,
                     &mut running_tool_executions,
-                        &mut turn_state,
+                    &mut turn_state,
                 )
                 .await;
                 sequence = sequence.saturating_add(1);
+                let event = sanitize_event_for_storage(event);
                 let stored = serde_json::to_value(&event).unwrap_or_default();
                 let _ = db
                     .append_agent_run_event(&background_run_id, sequence, &stored)
@@ -1970,9 +2444,7 @@ impl RuntimeService {
                                     Err(error) => RunCompletion::Failed(error.to_string()),
                                 }
                             }
-                            Ok(false) => {
-                                RunCompletion::Failed("assistant message missing".into())
-                            }
+                            Ok(false) => RunCompletion::Failed("assistant message missing".into()),
                             Err(error) => RunCompletion::Failed(error.to_string()),
                         }
                     }
@@ -2040,7 +2512,14 @@ impl RuntimeService {
                     .await;
                 });
             }
+            background_entry.note_completion_bytes(&completion);
             let _ = completion_tx.send(Some(completion));
+            // Now that this run is finished it becomes evictable; enforce
+            // the retained byte/count budgets immediately instead of
+            // waiting for the next run to be inserted.
+            if let Ok(mut runs) = background_runs.lock() {
+                runs.prune();
+            }
             background_entry.notify_finished();
         });
         Ok(StartChatOutcome::Started(StartedChat {
@@ -2208,10 +2687,21 @@ impl RuntimeService {
     }
 
     pub(crate) fn active_tool_specs(&self) -> Vec<ToolSpec> {
+        let filesystem_tools = {
+            let document = self
+                .config_document
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            filesystem_tools_enabled(&document)
+        };
         deduplicate_tool_specs(
             self.tools
                 .iter()
                 .filter(|tool| self.internal_tool_enabled(&tool.name))
+                .filter(|tool| {
+                    filesystem_tools
+                        || !agent_builtin_tools::FILESYSTEM_TOOL_NAMES.contains(&tool.name.as_str())
+                })
                 .cloned()
                 .collect(),
         )
@@ -2399,14 +2889,7 @@ async fn flush_all_turn_details(
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
     for turn in turns {
-        flush_turn_details(
-            db,
-            assistant_message_id,
-            conversation_id,
-            turn_state,
-            turn,
-        )
-        .await;
+        flush_turn_details(db, assistant_message_id, conversation_id, turn_state, turn).await;
     }
 }
 
@@ -2441,18 +2924,10 @@ async fn persist_runtime_tool_event(
             .await;
         }
         RunEvent::TextDelta { turn, text } => {
-            turn_state
-                .planning
-                .entry(*turn)
-                .or_default()
-                .push_str(text);
+            turn_state.planning.entry(*turn).or_default().push_str(text);
         }
         RunEvent::ThinkingDelta { turn, text } => {
-            turn_state
-                .thinking
-                .entry(*turn)
-                .or_default()
-                .push_str(text);
+            turn_state.thinking.entry(*turn).or_default().push_str(text);
         }
         RunEvent::ToolCallRequested { call } => {
             tool_calls.insert(call.id.clone(), call.clone());
@@ -2698,23 +3173,10 @@ async fn persist_runtime_tool_event(
             .await;
         }
         RunEvent::TurnFinished { turn, .. } => {
-            flush_turn_details(
-                db,
-                assistant_message_id,
-                conversation_id,
-                turn_state,
-                *turn,
-            )
-            .await;
+            flush_turn_details(db, assistant_message_id, conversation_id, turn_state, *turn).await;
         }
         RunEvent::RunFinished { response, .. } => {
-            flush_all_turn_details(
-                db,
-                assistant_message_id,
-                conversation_id,
-                turn_state,
-            )
-            .await;
+            flush_all_turn_details(db, assistant_message_id, conversation_id, turn_state).await;
             if let Some((detail_id, planning)) = turn_state.last_planning.take()
                 && planning.trim() == response.trim()
             {
@@ -2722,13 +3184,7 @@ async fn persist_runtime_tool_event(
             }
         }
         RunEvent::RunFailed { error } => {
-            flush_all_turn_details(
-                db,
-                assistant_message_id,
-                conversation_id,
-                turn_state,
-            )
-            .await;
+            flush_all_turn_details(db, assistant_message_id, conversation_id, turn_state).await;
             persist_process_detail(
                 db,
                 assistant_message_id,
@@ -2790,12 +3246,11 @@ fn channel_selection_from_sections(
     };
     let channels = configured_channels_from_ai(&ai);
     let default_channel = default_channel_from_ai(&ai, &channels);
-    let fallback_model =
-        if !openai.api_key.trim().is_empty() || !openai.model.trim().is_empty() {
-            model_from_openai(&openai)
-        } else {
-            ModelSpec::new("echo", "echo")
-        };
+    let fallback_model = if !openai.api_key.trim().is_empty() || !openai.model.trim().is_empty() {
+        model_from_openai(&openai)
+    } else {
+        ModelSpec::new("echo", "echo")
+    };
     Some(LiveChannelSelection {
         channels,
         default_channel,
@@ -3328,12 +3783,14 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ChatAttachment, ChatReasoningRequest, ChatRequest, MultiAgentSettings,
-        RuntimeTurnState, VULNERABILITY_PERSISTENCE_PROTOCOL, add_orchestration_tools,
-        apply_reasoning_settings, apply_role_tool_allowlist, channel_selection_from_sections,
-        ensure_skill_tool_visibility, message_with_attachments, normalized_orchestration_mode,
-        orchestration_prompt, parse_skills_settings, persist_runtime_tool_event,
-        tool_search_always_visible,
+        ChatAttachment, ChatReasoningRequest, ChatRequest, MultiAgentSettings, RuntimeTurnState,
+        VULNERABILITY_PERSISTENCE_PROTOCOL, add_orchestration_tools,
+        apply_filesystem_tools_visibility, apply_reasoning_settings, apply_role_tool_allowlist,
+        channel_selection_from_sections, ensure_skill_tool_visibility, filesystem_tools_enabled,
+        message_with_attachments, normalized_orchestration_mode, orchestration_prompt,
+        MAX_STORED_EVENT_TEXT_BYTES, RunCompletion, RunEntry, RunRegistry,
+        parse_model_failover_settings, parse_skills_settings, persist_runtime_tool_event,
+        sanitize_event_for_storage, tool_search_always_visible,
     };
     use crate::config::AiReasoningConfig;
     use crate::db::Database;
@@ -3354,7 +3811,10 @@ mod tests {
         .expect("selection");
         assert_eq!(selection.channels["hot"].model.model, "hot-model");
         assert_eq!(
-            selection.default_channel.as_ref().map(|(id, _)| id.as_str()),
+            selection
+                .default_channel
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
             Some("primary")
         );
         // Editing the model and re-defaulting is picked up on re-read.
@@ -3381,11 +3841,9 @@ mod tests {
         )
         .expect("selection");
         assert!(!selection.channels.contains_key("hot"));
-        let selection = channel_selection_from_sections(
-            None,
-            section("provider: echo\nmodel: legacy-model\n"),
-        )
-        .expect("selection");
+        let selection =
+            channel_selection_from_sections(None, section("provider: echo\nmodel: legacy-model\n"))
+                .expect("selection");
         assert!(selection.channels.is_empty());
         assert_eq!(selection.fallback_model.model, "legacy-model");
         let selection = channel_selection_from_sections(None, None).expect("selection");
@@ -3395,6 +3853,76 @@ mod tests {
             channel_selection_from_sections(section("channels: [not, a, mapping]\n"), None)
                 .is_none()
         );
+    }
+
+    fn finished_entry(delta_bytes: usize) -> std::sync::Arc<RunEntry> {
+        let (revision, _) = tokio::sync::watch::channel(0u64);
+        let (_completion_tx, completion_rx) =
+            tokio::sync::watch::channel(Some(RunCompletion::TimedOut));
+        let entry = std::sync::Arc::new(RunEntry {
+            conversation_id: "c".into(),
+            started_at: String::new(),
+            history: std::sync::Mutex::new(Vec::new()),
+            revision,
+            completion: completion_rx,
+            control: std::sync::Mutex::new(None),
+            retained_bytes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        entry.append_event(RunEvent::TextDelta {
+            turn: 1,
+            text: "x".repeat(delta_bytes),
+        });
+        entry
+    }
+
+    #[test]
+    fn retained_runs_evict_by_bytes_not_only_count() {
+        // Each entry retains ~10KB; budget fits about three.
+        let mut registry = RunRegistry::with_budgets(256, 32 * 1024);
+        for index in 0..20 {
+            registry.insert(format!("run-{index}"), finished_entry(10 * 1024));
+            assert!(
+                registry.total_retained_bytes() <= 32 * 1024,
+                "retained {} exceeds byte budget after run-{index}",
+                registry.total_retained_bytes()
+            );
+        }
+        assert!(!registry.entries.contains_key("run-0"), "oldest evicted");
+        assert!(registry.entries.contains_key("run-19"), "newest kept");
+        assert!(registry.entries.len() <= 4);
+    }
+
+    #[test]
+    fn sanitize_drops_run_finished_history_and_truncates_large_delta() {
+        let history = (0..50)
+            .map(|index| agent_core::Message::user(format!("m{index}-{}", "y".repeat(4096))))
+            .collect::<Vec<_>>();
+        let event = sanitize_event_for_storage(RunEvent::RunFinished {
+            response: "z".repeat(MAX_STORED_EVENT_TEXT_BYTES * 2),
+            history,
+            usage: agent_core::Usage::default(),
+            stop_reason: agent_core::StopReason::EndTurn,
+        });
+        match event {
+            RunEvent::RunFinished {
+                response, history, ..
+            } => {
+                assert!(history.is_empty(), "transcript must not be retained");
+                assert!(response.len() < MAX_STORED_EVENT_TEXT_BYTES + 128);
+                assert!(response.contains("truncated"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let event = sanitize_event_for_storage(RunEvent::TextDelta {
+            turn: 1,
+            text: "a".repeat(MAX_STORED_EVENT_TEXT_BYTES * 3),
+        });
+        match event {
+            RunEvent::TextDelta { text, .. } => {
+                assert!(text.len() < MAX_STORED_EVENT_TEXT_BYTES + 128);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]
@@ -3657,6 +4185,42 @@ mod tests {
     }
 
     #[test]
+    fn model_failover_settings_parse_both_config_locations() {
+        // Settings-page location: multi_agent.*
+        let top: serde_yaml::Value = serde_yaml::from_str(
+            "model_failover_channels: [backup, second]\nmodel_failover_max_retries: 1\n",
+        )
+        .expect("yaml");
+        assert_eq!(
+            parse_model_failover_settings(Some(&top)),
+            (vec!["backup".into(), "second".into()], 1, 0, 0)
+        );
+        // Example-config location: multi_agent.runtime.*
+        let nested: serde_yaml::Value = serde_yaml::from_str(
+            "runtime:\n  model_retry_max_retries: 2\n  model_retry_max_backoff_sec: 5\n  model_failover_channels: [nested-backup]\n  model_failover_max_retries: 3\n",
+        )
+        .expect("yaml");
+        assert_eq!(
+            parse_model_failover_settings(Some(&nested)),
+            (vec!["nested-backup".into()], 3, 2, 5)
+        );
+        // A present-but-empty top-level key wins over the nested one,
+        // so clearing the chain in the settings page really clears it.
+        let cleared: serde_yaml::Value = serde_yaml::from_str(
+            "model_failover_channels: []\nruntime:\n  model_failover_channels: [nested-backup]\n  model_retry_max_retries: 2\n",
+        )
+        .expect("yaml");
+        assert_eq!(
+            parse_model_failover_settings(Some(&cleared)),
+            (Vec::<String>::new(), 0, 2, 0)
+        );
+        assert_eq!(
+            parse_model_failover_settings(None),
+            (Vec::<String>::new(), 0, 0, 0)
+        );
+    }
+
+    #[test]
     fn skills_settings_are_parsed_with_defaults() {
         assert_eq!(parse_skills_settings(None), (false, true, "skill".into()));
         let document: serde_yaml::Value = serde_yaml::from_str(
@@ -3696,6 +4260,51 @@ mod tests {
         // 未注册（重名冲突）时不虚构工具。
         ensure_skill_tool_visibility(&mut tools, &settings, false);
         assert!(!tools.iter().any(|tool| tool.name == "skill"));
+    }
+
+    #[test]
+    fn filesystem_tools_false_hides_file_and_shell_tools_but_keeps_skill() {
+        let spec = |name: &str| ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({ "type": "object" }),
+            output_schema: None,
+        };
+        let all = || {
+            vec![
+                spec("read_file"),
+                spec("write_file"),
+                spec("execute"),
+                spec("shell"),
+                spec("skill"),
+                spec("http_fetch"),
+            ]
+        };
+        // false：文件/Shell 整组隐藏，skill 与 network 工具保留。
+        let disabled = MultiAgentSettings {
+            skills_filesystem_tools: false,
+            ..MultiAgentSettings::default()
+        };
+        let mut tools = all();
+        apply_filesystem_tools_visibility(&mut tools, &disabled);
+        let names = tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["skill", "http_fetch"]);
+        // true（默认）：不变。
+        let mut tools = all();
+        apply_filesystem_tools_visibility(&mut tools, &MultiAgentSettings::default());
+        assert_eq!(tools.len(), 6);
+        // 配置解析口径：filesystem_tools:false 与 disable:true 均关闭。
+        let document: serde_yaml::Value =
+            serde_yaml::from_str("multi_agent:\n  skills:\n    filesystem_tools: false\n")
+                .expect("yaml");
+        assert!(!filesystem_tools_enabled(&document));
+        let document: serde_yaml::Value =
+            serde_yaml::from_str("multi_agent:\n  skills:\n    disable: true\n").expect("yaml");
+        assert!(!filesystem_tools_enabled(&document));
+        assert!(filesystem_tools_enabled(&serde_yaml::Value::Null));
     }
 
     #[test]
@@ -3836,12 +4445,11 @@ mod tests {
             .bootstrap_admin("owner", "hash", &[])
             .await
             .expect("owner");
-        let owner_id = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM rbac_users WHERE username = 'owner'",
-        )
-        .fetch_one(database.pool())
-        .await
-        .expect("owner id");
+        let owner_id =
+            sqlx::query_scalar::<_, String>("SELECT id FROM rbac_users WHERE username = 'owner'")
+                .fetch_one(database.pool())
+                .await
+                .expect("owner id");
         let conversation = database
             .create_conversation(&owner_id, "runtime", "")
             .await

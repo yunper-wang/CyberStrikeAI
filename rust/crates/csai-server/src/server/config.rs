@@ -40,7 +40,10 @@ pub(super) const CONFIG_UPDATE_ALLOWLIST: &[&str] = &[
     "storage",
 ];
 
-pub(super) fn load_config_document(config: &AppConfig, path: Option<&std::path::Path>) -> serde_yaml::Value {
+pub(super) fn load_config_document(
+    config: &AppConfig,
+    path: Option<&std::path::Path>,
+) -> serde_yaml::Value {
     if let Some(path) = path {
         match std::fs::read_to_string(path) {
             Ok(content) if !content.trim().is_empty() => {
@@ -71,10 +74,16 @@ pub(super) fn load_config_document(config: &AppConfig, path: Option<&std::path::
 }
 
 pub(super) fn is_sensitive_config_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase();
+    // Header-style names use hyphens (X-Api-Key); normalize so they
+    // match the same suffix rules as snake_case config keys.
+    let normalized = key.to_ascii_lowercase().replace('-', "_");
     SENSITIVE_CONFIG_KEYS
         .iter()
         .any(|sensitive| normalized == *sensitive || normalized.ends_with(&format!("_{sensitive}")))
+}
+
+pub(super) fn is_headers_config_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("headers")
 }
 
 pub(super) fn is_masked_secret(value: &str) -> bool {
@@ -89,7 +98,24 @@ pub(super) fn mask_config_value(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, child) in map {
-                if is_sensitive_config_key(key) {
+                if is_headers_config_key(key) {
+                    // Custom channel headers routinely carry credentials
+                    // under arbitrary names (X-Api-Key, X-Org-Token, ...),
+                    // so every header value is masked as a whole, at the
+                    // same level as api_key. Header names stay visible so
+                    // the settings UI can show what is configured; saving
+                    // the "***" placeholder back preserves the stored
+                    // value (see merge_config_value / channel update).
+                    if let serde_json::Value::Object(headers) = child {
+                        for header_value in headers.values_mut() {
+                            if !header_value.is_null() {
+                                *header_value = json!("***");
+                            }
+                        }
+                    } else if child.is_string() {
+                        *child = json!("***");
+                    }
+                } else if is_sensitive_config_key(key) {
                     if child.is_string() {
                         *child = json!("***");
                     }
@@ -113,6 +139,43 @@ pub(super) fn yaml_to_masked_json(value: &serde_yaml::Value) -> serde_json::Valu
     value
 }
 
+/// Remove masked placeholders (`***`) for sensitive keys and header
+/// values from a subtree that has no stored counterpart to preserve.
+/// Without this, saving a brand-new section copied from the masked
+/// GET /api/config view would persist the placeholder as the secret.
+fn strip_masked_secrets(
+    value: serde_yaml::Value,
+    key: Option<&str>,
+    under_headers: bool,
+) -> Option<serde_yaml::Value> {
+    if (under_headers || key.is_some_and(is_sensitive_config_key))
+        && value.as_str().is_some_and(is_masked_secret)
+    {
+        return None;
+    }
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            let child_under_headers = key.is_some_and(is_headers_config_key);
+            let mut kept = serde_yaml::Mapping::new();
+            for (child_key, child_value) in map {
+                if let Some(child_value) =
+                    strip_masked_secrets(child_value, child_key.as_str(), child_under_headers)
+                {
+                    kept.insert(child_key, child_value);
+                }
+            }
+            Some(serde_yaml::Value::Mapping(kept))
+        }
+        serde_yaml::Value::Sequence(items) => Some(serde_yaml::Value::Sequence(
+            items
+                .into_iter()
+                .filter_map(|item| strip_masked_secrets(item, None, false))
+                .collect(),
+        )),
+        other => Some(other),
+    }
+}
+
 pub(super) fn merge_config_value(
     target: &mut serde_yaml::Value,
     incoming: serde_yaml::Value,
@@ -121,20 +184,58 @@ pub(super) fn merge_config_value(
     if key.is_some_and(is_sensitive_config_key) && incoming.as_str().is_some_and(is_masked_secret) {
         return;
     }
+    // Saving the masked headers view back must not overwrite the real
+    // header values: a "***" entry keeps the stored value for that
+    // header name (matched case-insensitively, as HTTP names are).
+    if key.is_some_and(is_headers_config_key)
+        && let (serde_yaml::Value::Mapping(target), serde_yaml::Value::Mapping(incoming)) =
+            (&mut *target, &incoming)
+    {
+        for (child_key, child_value) in incoming {
+            if child_value.as_str().is_some_and(is_masked_secret) {
+                // Placeholder: keep the stored value when there is one;
+                // with none behind it, drop the entry instead of
+                // persisting "***" as the header value.
+                continue;
+            }
+            // Replace any differently-cased stored entry so the map
+            // never holds two spellings of the same header.
+            if let Some(name) = child_key.as_str() {
+                let stale: Vec<serde_yaml::Value> = target
+                    .keys()
+                    .filter(|existing| {
+                        existing
+                            .as_str()
+                            .is_some_and(|existing| existing.eq_ignore_ascii_case(name))
+                    })
+                    .cloned()
+                    .collect();
+                for stale_key in stale {
+                    target.remove(&stale_key);
+                }
+            }
+            target.insert(child_key.clone(), child_value.clone());
+        }
+        return;
+    }
     match (target, incoming) {
         (serde_yaml::Value::Mapping(target), serde_yaml::Value::Mapping(incoming)) => {
             for (child_key, child_value) in incoming {
                 let child_name = child_key.as_str();
                 if let Some(existing) = target.get_mut(&child_key) {
                     merge_config_value(existing, child_value, child_name);
-                } else if !child_name.is_some_and(is_sensitive_config_key)
-                    || !child_value.as_str().is_some_and(is_masked_secret)
+                } else if let Some(child_value) =
+                    strip_masked_secrets(child_value, child_name, false)
                 {
                     target.insert(child_key, child_value);
                 }
             }
         }
-        (target, incoming) => *target = incoming,
+        (target, incoming) => {
+            if let Some(incoming) = strip_masked_secrets(incoming, key, false) {
+                *target = incoming;
+            }
+        }
     }
 }
 
@@ -173,7 +274,10 @@ pub(super) fn is_valid_ai_channel_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-pub(super) fn ensure_ai_default_channel(ai: &mut serde_yaml::Mapping, openai: Option<&serde_yaml::Value>) {
+pub(super) fn ensure_ai_default_channel(
+    ai: &mut serde_yaml::Mapping,
+    openai: Option<&serde_yaml::Value>,
+) {
     let default_id = normalize_ai_channel_id(
         ai.get("default_channel")
             .and_then(serde_yaml::Value::as_str)
@@ -258,6 +362,244 @@ pub(super) fn ai_channel_in_use(
             .as_deref()
             .is_some_and(|name| name.eq_ignore_ascii_case(trimmed))
     })
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    // RFC 9110 token characters.
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Validate and store the channel's custom headers. The submitted map
+/// replaces the stored one (so a header can be removed by omitting it),
+/// except that a masked "***" value resolves to the stored value for
+/// that header name — GET /api/config masks every header value, and
+/// saving that view back must round-trip without losing secrets.
+fn apply_ai_channel_headers(
+    channel: &mut serde_yaml::Mapping,
+    raw: &Value,
+    creating: bool,
+) -> Result<(), ApiError> {
+    if raw.is_null() {
+        channel.insert(
+            serde_yaml::Value::String("headers".into()),
+            serde_yaml::Value::Mapping(Default::default()),
+        );
+        return Ok(());
+    }
+    let Some(object) = raw.as_object() else {
+        return Err(ApiError::BadRequest(
+            "headers 必须是 JSON 对象（请求头名到字符串值）".into(),
+        ));
+    };
+    if object.len() > 64 {
+        return Err(ApiError::BadRequest("headers 最多 64 个请求头".into()));
+    }
+    let stored: Vec<(String, String)> = channel
+        .get("headers")
+        .and_then(serde_yaml::Value::as_mapping)
+        .map(|headers| {
+            headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    Some((name.as_str()?.to_owned(), value.as_str()?.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut headers = serde_yaml::Mapping::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (name, value) in object {
+        let name = name.trim();
+        if !is_valid_header_name(name) {
+            return Err(ApiError::BadRequest(format!(
+                "headers 包含无效的请求头名: {name}"
+            )));
+        }
+        if seen
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            return Err(ApiError::BadRequest(format!(
+                "headers 包含重复的请求头名: {name}"
+            )));
+        }
+        seen.push(name.to_owned());
+        let Some(value) = value.as_str() else {
+            return Err(ApiError::BadRequest(format!("headers.{name} 必须是字符串")));
+        };
+        let value = value.trim();
+        if value.len() > 8192
+            || value
+                .chars()
+                .any(|character| character.is_control() && character != '\t')
+        {
+            return Err(ApiError::BadRequest(format!(
+                "headers.{name} 包含控制字符或过长"
+            )));
+        }
+        if value.is_empty() {
+            // Documented: empty header values are ignored.
+            continue;
+        }
+        let resolved = if is_masked_secret(value) {
+            if creating {
+                return Err(ApiError::BadRequest(
+                    "新建通道不能使用掩码请求头值，请填写真实值".into(),
+                ));
+            }
+            let Some((_, stored_value)) = stored
+                .iter()
+                .find(|(stored_name, _)| stored_name.eq_ignore_ascii_case(name))
+            else {
+                return Err(ApiError::BadRequest(format!(
+                    "headers.{name} 是掩码占位符，但没有已保存的值可沿用，请填写真实值"
+                )));
+            };
+            stored_value.clone()
+        } else {
+            value.to_owned()
+        };
+        headers.insert(
+            serde_yaml::Value::String(name.to_owned()),
+            serde_yaml::Value::String(resolved),
+        );
+    }
+    channel.insert(
+        serde_yaml::Value::String("headers".into()),
+        serde_yaml::Value::Mapping(headers),
+    );
+    Ok(())
+}
+
+/// Validate and merge the channel's reasoning settings. Partial
+/// updates merge into the stored mapping; unknown keys are rejected
+/// instead of silently dropped. Enum values mirror
+/// `apply_reasoning_settings` in the runtime so a saved channel can
+/// never fail later at chat time for a value accepted here.
+fn apply_ai_channel_reasoning(
+    channel: &mut serde_yaml::Mapping,
+    raw: &Value,
+) -> Result<(), ApiError> {
+    if raw.is_null() {
+        channel.remove("reasoning");
+        return Ok(());
+    }
+    let Some(object) = raw.as_object() else {
+        return Err(ApiError::BadRequest("reasoning 必须是 JSON 对象".into()));
+    };
+    let mut reasoning = channel
+        .get("reasoning")
+        .and_then(serde_yaml::Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+    for (key, value) in object {
+        match key.as_str() {
+            "mode" | "effort" | "profile" => {
+                let Some(value) = value.as_str() else {
+                    return Err(ApiError::BadRequest(format!(
+                        "reasoning.{key} 必须是字符串"
+                    )));
+                };
+                let normalized = value.trim().to_ascii_lowercase();
+                let allowed: &[&str] = match key.as_str() {
+                    "mode" => &["", "auto", "on", "off"],
+                    "effort" => &[
+                        "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                    ],
+                    _ => &[
+                        "",
+                        "auto",
+                        "openai",
+                        "deepseek_compat",
+                        "openai_compat",
+                        "qwen_compat",
+                        "qwen_chat_template",
+                        "chat_template",
+                        "zai_compat",
+                        "openrouter",
+                        "together",
+                        "string_thinking",
+                        "output_config_effort",
+                    ],
+                };
+                if !allowed.contains(&normalized.as_str()) {
+                    return Err(ApiError::BadRequest(format!(
+                        "reasoning.{key} 不支持的值: {normalized}"
+                    )));
+                }
+                reasoning.insert(
+                    serde_yaml::Value::String(key.clone()),
+                    serde_yaml::Value::String(normalized),
+                );
+            }
+            "allow_client_reasoning" => {
+                let Some(value) = value.as_bool() else {
+                    return Err(ApiError::BadRequest(
+                        "reasoning.allow_client_reasoning 必须是布尔值".into(),
+                    ));
+                };
+                reasoning.insert(
+                    serde_yaml::Value::String(key.clone()),
+                    serde_yaml::Value::Bool(value),
+                );
+            }
+            "extra_request_fields" => {
+                if !value.is_object() {
+                    return Err(ApiError::BadRequest(
+                        "reasoning.extra_request_fields 必须是 JSON 对象".into(),
+                    ));
+                }
+                let converted = serde_yaml::to_value(value).map_err(|error| {
+                    ApiError::BadRequest(format!("reasoning.extra_request_fields 无效: {error}"))
+                })?;
+                // Merge so masked sensitive values from the GET view
+                // preserve the stored ones instead of overwriting them;
+                // an explicit empty object clears the fields.
+                let existing = if value.as_object().is_some_and(|object| object.is_empty()) {
+                    converted
+                } else {
+                    let mut existing = reasoning
+                        .get("extra_request_fields")
+                        .cloned()
+                        .unwrap_or_else(|| serde_yaml::Value::Mapping(Default::default()));
+                    merge_config_value(&mut existing, converted, Some("extra_request_fields"));
+                    existing
+                };
+                reasoning.insert(serde_yaml::Value::String(key.clone()), existing);
+            }
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "reasoning 不支持的字段: {other}"
+                )));
+            }
+        }
+    }
+    channel.insert(
+        serde_yaml::Value::String("reasoning".into()),
+        serde_yaml::Value::Mapping(reasoning),
+    );
+    Ok(())
 }
 
 pub(super) fn apply_ai_channel_fields(
@@ -365,6 +707,13 @@ pub(super) fn apply_ai_channel_fields(
             serde_yaml::Value::Number(serde_yaml::Number::from(value)),
         );
     }
+
+    if let Some(raw) = fields.get("headers") {
+        apply_ai_channel_headers(channel, raw, creating)?;
+    }
+    if let Some(raw) = fields.get("reasoning") {
+        apply_ai_channel_reasoning(channel, raw)?;
+    }
     Ok(())
 }
 
@@ -375,6 +724,38 @@ pub(super) fn apply_ai_channel_update(
     let object = payload
         .as_object()
         .ok_or_else(|| ApiError::BadRequest("ai_channel 必须是 JSON 对象".into()))?;
+    // Reject unknown fields explicitly: silently dropping a submitted
+    // field (as headers/reasoning once were) looks like a successful
+    // save while losing the user's configuration.
+    const AI_CHANNEL_FIELDS: &[&str] = &[
+        "channel_id",
+        "create",
+        "delete",
+        "make_default",
+        "name",
+        "provider",
+        "base_url",
+        "api_key",
+        "model",
+        "context_profile",
+        "image_input",
+        "context_window",
+        "max_total_tokens",
+        "max_completion_tokens",
+        "headers",
+        "reasoning",
+    ];
+    let unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !AI_CHANNEL_FIELDS.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "ai_channel 不支持的字段: {}",
+            unknown.join(", ")
+        )));
+    }
     let create = object
         .get("create")
         .and_then(Value::as_bool)
@@ -577,10 +958,31 @@ pub(super) fn apply_ai_channel_update(
     Ok(())
 }
 
+/// Trial-parse the document exactly as startup does
+/// (`AppConfig::load`). A document that fails here would be written
+/// successfully today and then crash the next restart with a parse
+/// error, so every save path rejects it before anything is persisted.
+/// Sections AppConfig does not model (multi_agent, proxy, ...) stay
+/// free-form, matching startup behaviour.
+pub(crate) fn validate_config_document(document: &serde_yaml::Value) -> Result<(), ApiError> {
+    if !document.is_mapping() {
+        return Err(ApiError::BadRequest(
+            "配置文件根节点不是映射，未保存".into(),
+        ));
+    }
+    serde_yaml::from_value::<AppConfig>(document.clone()).map_err(|error| {
+        ApiError::BadRequest(format!(
+            "配置类型校验失败，未保存（重启将无法解析）: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
 pub(crate) fn persist_config_document(
     state: &AppState,
     document: &serde_yaml::Value,
 ) -> Result<(), ApiError> {
+    validate_config_document(document)?;
     let serialized = serde_yaml::to_string(document).map_err(|error| {
         ApiError::Internal(format!("failed to serialize configuration: {error}"))
     })?;
@@ -863,14 +1265,10 @@ pub(super) async fn update_config(
         }
         if name == "tools" {
             let updates = serde_json::to_value(&value)
-                .map_err(|error| {
-                    ApiError::BadRequest(format!("invalid tools update: {error}"))
-                })?
+                .map_err(|error| ApiError::BadRequest(format!("invalid tools update: {error}")))?
                 .as_array()
                 .cloned()
-                .ok_or_else(|| {
-                    ApiError::BadRequest("tools must be an array".into())
-                })?;
+                .ok_or_else(|| ApiError::BadRequest("tools must be an array".into()))?;
             crate::tool_settings::apply_tool_updates(&mut updated, &updates)
                 .map_err(ApiError::BadRequest)?;
             continue;
@@ -883,7 +1281,7 @@ pub(super) async fn update_config(
             .ok_or_else(|| ApiError::Internal("configuration document is invalid".into()))?;
         if let Some(existing) = target.get_mut(&key) {
             merge_config_value(existing, value, Some(name));
-        } else {
+        } else if let Some(value) = strip_masked_secrets(value, Some(name), false) {
             target.insert(key, value);
         }
     }
@@ -910,17 +1308,21 @@ pub(super) async fn apply_config(
             "未配置配置文件路径，无法应用（仅内存配置）".into(),
         ));
     };
-    let content = std::fs::read_to_string(path).map_err(|error| {
-        ApiError::Internal(format!("failed to read configuration: {error}"))
-    })?;
-    let parsed: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|error| {
-        ApiError::BadRequest(format!("配置文件解析失败，未应用: {error}"))
-    })?;
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| ApiError::Internal(format!("failed to read configuration: {error}")))?;
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&content)
+        .map_err(|error| ApiError::BadRequest(format!("配置文件解析失败，未应用: {error}")))?;
     if !parsed.is_mapping() {
         return Err(ApiError::BadRequest(
             "配置文件根节点不是映射，未应用".into(),
         ));
     }
+    // Same trial parse as startup: a hand-edited file with a type
+    // error must not replace the live document (and crash restart).
+    validate_config_document(&parsed).map_err(|error| match error {
+        ApiError::BadRequest(message) => ApiError::BadRequest(message.replace("未保存", "未应用")),
+        other => other,
+    })?;
     let mut document = state
         .config_document
         .write()
@@ -939,8 +1341,7 @@ pub(super) async fn config_tools(
     authenticated: Authenticated,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
-    if !authenticated.0.has_permission("config:read")
-        && !authenticated.0.has_permission("mcp:read")
+    if !authenticated.0.has_permission("config:read") && !authenticated.0.has_permission("mcp:read")
     {
         return Err(ApiError::Forbidden(
             "missing permission: mcp:read or config:read".into(),
@@ -1112,8 +1513,7 @@ pub(super) async fn config_tool_schema(
     Path(name): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
-    if !authenticated.0.has_permission("config:read")
-        && !authenticated.0.has_permission("mcp:read")
+    if !authenticated.0.has_permission("config:read") && !authenticated.0.has_permission("mcp:read")
     {
         return Err(ApiError::Forbidden(
             "missing permission: mcp:read or config:read".into(),
@@ -1152,7 +1552,6 @@ pub(super) async fn config_tool_schema(
     })))
 }
 
-
 #[cfg(test)]
 mod be039_tests {
     use super::*;
@@ -1173,5 +1572,165 @@ mod be039_tests {
         assert_eq!(value["private_key"], "***");
         assert_eq!(value["model"], "m");
         assert_eq!(value["token_limit"], 100);
+    }
+
+    #[test]
+    fn masks_every_custom_header_value_whatever_its_name() {
+        let mut value = json!({
+            "ai": {"channels": {"primary": {
+                "api_key": "key",
+                "headers": {
+                    "X-Api-Key": "header-secret",
+                    "X-Plain-Name": "plain-value",
+                    "x-session": "%session_id%"
+                }
+            }}},
+            "openai": {"headers": {"X-Custom": "legacy-secret"}}
+        });
+        mask_config_value(&mut value);
+        let headers = &value["ai"]["channels"]["primary"]["headers"];
+        assert_eq!(headers["X-Api-Key"], "***");
+        assert_eq!(headers["X-Plain-Name"], "***");
+        assert_eq!(headers["x-session"], "***");
+        assert_eq!(value["openai"]["headers"]["X-Custom"], "***");
+        assert!(!value.to_string().contains("header-secret"));
+        assert!(!value.to_string().contains("plain-value"));
+    }
+
+    #[test]
+    fn masked_headers_round_trip_through_merge_without_losing_values() {
+        let mut document: serde_yaml::Value = serde_yaml::from_str(
+            "ai:\n  channels:\n    primary:\n      model: m\n      headers:\n        X-Api-Key: header-secret\n        X-Plain: plain\n",
+        )
+        .expect("yaml");
+        // Saving the masked GET view back (plus one real change).
+        let incoming: serde_yaml::Value = serde_yaml::from_str(
+            "channels:\n  primary:\n    model: m2\n    headers:\n      X-Api-Key: '***'\n      x-plain: '***'\n      X-New: new-value\n",
+        )
+        .expect("yaml");
+        let ai = document.get_mut("ai").expect("ai section");
+        merge_config_value(ai, incoming, Some("ai"));
+        let headers = &document["ai"]["channels"]["primary"]["headers"];
+        assert_eq!(headers["X-Api-Key"].as_str(), Some("header-secret"));
+        assert_eq!(headers["X-Plain"].as_str(), Some("plain"));
+        assert_eq!(headers["X-New"].as_str(), Some("new-value"));
+        assert_eq!(
+            document["ai"]["channels"]["primary"]["model"].as_str(),
+            Some("m2")
+        );
+
+        // A masked placeholder with nothing stored behind it is dropped,
+        // never persisted as the literal secret.
+        let mut fresh = serde_yaml::Value::Mapping(Default::default());
+        let incoming: serde_yaml::Value =
+            serde_yaml::from_str("headers:\n  X-Api-Key: '***'\napi_key: '***'\n").expect("yaml");
+        merge_config_value(&mut fresh, incoming, Some("openai"));
+        assert!(fresh["headers"]["X-Api-Key"].is_null());
+        assert!(fresh["api_key"].is_null());
+    }
+
+    #[test]
+    fn channel_update_persists_headers_and_reasoning() {
+        let mut document: serde_yaml::Value = serde_yaml::from_str(
+            "ai:\n  default_channel: primary\n  channels:\n    primary:\n      provider: echo\n      model: echo\n",
+        )
+        .expect("yaml");
+        apply_ai_channel_update(
+            &mut document,
+            &json!({
+                "create": true,
+                "channel_id": "backup",
+                "provider": "openai_compatible",
+                "base_url": "https://backup.example.test/v1",
+                "api_key": "fixture-key",
+                "model": "backup-model",
+                "headers": {"X-Api-Key": "header-secret", "x-session": "%session_id%"},
+                "reasoning": {"mode": "off", "effort": "high", "profile": "openai_compat",
+                              "allow_client_reasoning": false}
+            }),
+        )
+        .expect("create with headers/reasoning");
+        let channel = &document["ai"]["channels"]["backup"];
+        assert_eq!(
+            channel["headers"]["X-Api-Key"].as_str(),
+            Some("header-secret")
+        );
+        assert_eq!(
+            channel["headers"]["x-session"].as_str(),
+            Some("%session_id%")
+        );
+        assert_eq!(channel["reasoning"]["mode"].as_str(), Some("off"));
+        assert_eq!(channel["reasoning"]["effort"].as_str(), Some("high"));
+        assert_eq!(
+            channel["reasoning"]["allow_client_reasoning"].as_bool(),
+            Some(false)
+        );
+
+        // Editing with the masked view preserves the stored header and
+        // merges reasoning partially.
+        apply_ai_channel_update(
+            &mut document,
+            &json!({
+                "channel_id": "backup",
+                "headers": {"X-Api-Key": "***", "X-Extra": "extra"},
+                "reasoning": {"mode": "on"}
+            }),
+        )
+        .expect("masked edit");
+        let channel = &document["ai"]["channels"]["backup"];
+        assert_eq!(
+            channel["headers"]["X-Api-Key"].as_str(),
+            Some("header-secret")
+        );
+        assert_eq!(channel["headers"]["X-Extra"].as_str(), Some("extra"));
+        assert!(
+            channel["headers"]["x-session"].is_null(),
+            "omitted header removed"
+        );
+        assert_eq!(channel["reasoning"]["mode"].as_str(), Some("on"));
+        assert_eq!(channel["reasoning"]["effort"].as_str(), Some("high"));
+
+        // Invalid values are rejected, not silently dropped.
+        for payload in [
+            json!({"channel_id": "backup", "headers": {"Bad Name": "v"}}),
+            json!({"channel_id": "backup", "headers": {"X-A": 1}}),
+            json!({"channel_id": "backup", "headers": {"X-A": "a\r\nInjected: 1"}}),
+            json!({"channel_id": "backup", "headers": {"X-Unknown": "***"}}),
+            json!({"channel_id": "backup", "reasoning": {"mode": "sometimes"}}),
+            json!({"channel_id": "backup", "reasoning": {"effort": "turbo"}}),
+            json!({"channel_id": "backup", "reasoning": {"bogus": true}}),
+            json!({"channel_id": "backup", "surprise_field": true}),
+            json!({"create": true, "channel_id": "masked", "model": "m",
+                   "headers": {"X-Api-Key": "***"}}),
+        ] {
+            assert!(
+                apply_ai_channel_update(&mut document.clone(), &payload).is_err(),
+                "payload must be rejected: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_config_document_rejects_type_errors_that_would_crash_restart() {
+        let bad: serde_yaml::Value =
+            serde_yaml::from_str("agent:\n  max_iterations: not-a-number\n").expect("yaml");
+        assert!(validate_config_document(&bad).is_err());
+        let bad_channel: serde_yaml::Value =
+            serde_yaml::from_str("ai:\n  channels:\n    primary:\n      headers: [not, a, map]\n")
+                .expect("yaml");
+        assert!(validate_config_document(&bad_channel).is_err());
+        let good: serde_yaml::Value = serde_yaml::from_str(
+            "agent:\n  max_iterations: 12\nmulti_agent:\n  anything: [1, 2]\n",
+        )
+        .expect("yaml");
+        assert!(validate_config_document(&good).is_ok());
+    }
+
+    #[test]
+    fn example_config_passes_the_save_time_trial_parse() {
+        let document: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../../../config.example.yaml"))
+                .expect("example yaml");
+        validate_config_document(&document).expect("example config must validate");
     }
 }

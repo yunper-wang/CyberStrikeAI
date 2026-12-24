@@ -344,7 +344,10 @@ pub(super) fn sse_frame(value: &Value) -> Vec<u8> {
     format!("data: {payload}\n\n").into_bytes()
 }
 
-pub(super) fn run_event_to_stream_event(event: &agent_core::RunEvent, accumulated: &mut String) -> Value {
+pub(super) fn run_event_to_stream_event(
+    event: &agent_core::RunEvent,
+    accumulated: &mut String,
+) -> Value {
     match event {
         agent_core::RunEvent::RunStarted { run_id } => json!({
             "type": "progress",
@@ -585,14 +588,14 @@ pub(super) async fn runtime_stream(
         let mut accumulated = String::new();
         loop {
             revision_receiver.borrow_and_update();
-            let history = entry.history();
-            for event in history.iter().skip(sent) {
+            let (history, total) = entry.history_from(sent);
+            for event in &history {
                 let stream_event = run_event_to_stream_event(event, &mut accumulated);
                 if sender.send(Ok(sse_frame(&stream_event))).await.is_err() {
                     return;
                 }
             }
-            sent = history.len();
+            sent = total;
             if let Some(completion) = entry.completion() {
                 match completion {
                     RunCompletion::Completed(response) => {
@@ -734,9 +737,7 @@ pub(super) async fn start_runtime_run(
         })
         .transpose()?
         .filter(|key| !key.is_empty() && key.len() <= 200)
-        .ok_or_else(|| {
-            ApiError::BadRequest("Idempotency-Key must contain 1-200 bytes".into())
-        })?;
+        .ok_or_else(|| ApiError::BadRequest("Idempotency-Key must contain 1-200 bytes".into()))?;
     if let Some(conversation_id) = payload.conversation_id.as_deref()
         && !conversation_id.is_empty()
     {
@@ -823,8 +824,8 @@ pub(super) async fn runtime_run_events(
         let mut sent = 0usize;
         loop {
             revision_receiver.borrow_and_update();
-            let history = entry.history();
-            for event in history.iter().skip(sent) {
+            let (history, total) = entry.history_from(sent);
+            for event in &history {
                 let Ok(line) = serde_json::to_string(&json!({
                     "type": "event",
                     "run_id": run_id,
@@ -840,7 +841,7 @@ pub(super) async fn runtime_run_events(
                     return;
                 }
             }
-            sent = history.len();
+            sent = total;
             if let Some(completion) = entry.completion() {
                 let terminal = match completion {
                     RunCompletion::Completed(response) => json!({

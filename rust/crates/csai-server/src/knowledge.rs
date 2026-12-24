@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -137,6 +139,7 @@ pub async fn create_knowledge_item(
         let _ = std::fs::remove_file(&path);
         return Err(error.into());
     }
+    invalidate_embedding_cache(db);
     Ok(KnowledgeItem {
         id,
         category,
@@ -228,6 +231,7 @@ pub async fn update_knowledge_item(
             let _ = std::fs::remove_dir(old_parent);
         }
     }
+    invalidate_embedding_cache(db);
     Ok(KnowledgeItem {
         id: id.to_owned(),
         category,
@@ -263,6 +267,7 @@ pub async fn delete_knowledge_item(
     {
         let _ = std::fs::remove_dir(parent);
     }
+    invalidate_embedding_cache(db);
     Ok(true)
 }
 
@@ -452,6 +457,7 @@ pub async fn index_knowledge_item_with_config(
         .await?;
     }
     transaction.commit().await?;
+    invalidate_embedding_cache(db);
     Ok(chunks.len())
 }
 
@@ -495,6 +501,7 @@ pub async fn rebuild_knowledge_index_with_config(
     sqlx::query("DELETE FROM knowledge_embeddings")
         .execute(db.pool())
         .await?;
+    invalidate_embedding_cache(db);
     index_missing_knowledge_with_config(db, settings).await
 }
 
@@ -581,7 +588,194 @@ pub async fn scan_knowledge_files(db: &Database, base_path: &Path) -> Result<usi
         }
         changed += 1;
     }
+    if changed > 0 {
+        invalidate_embedding_cache(db);
+    }
     Ok(changed)
+}
+
+/// In-memory embedding index cache.
+///
+/// Semantic search used to `fetch_all` every embedding row (JSON text,
+/// ~4KB per 256-dim vector) plus chunk text on every query, re-parse all
+/// vectors, and build a JSON result object for every row above the
+/// threshold before sorting: O(corpus) allocation churn per search, with
+/// RSS ratcheting up and not returning. Now vectors are parsed once into
+/// a compact `Arc<[f32]>` index (with precomputed norms), reused across
+/// searches, and only the top-`prefetch` candidates materialize JSON.
+///
+/// Invalidation: every knowledge mutation in this module drops the cached
+/// index, and each search first checks a cheap SQL fingerprint
+/// (row count / max rowid / total stored bytes) so writes that bypass
+/// this module (another process, manual SQL) are also picked up.
+const MAX_CACHED_EMBEDDING_BYTES: usize = 128 * 1024 * 1024;
+const EMBEDDING_LOAD_BATCH: i64 = 512;
+
+struct CachedEmbedding {
+    item_id: String,
+    chunk_index: i64,
+    chunk_text: Arc<str>,
+    vector: Arc<[f32]>,
+    norm: f32,
+    sub_indexes: String,
+    embedding_model: String,
+    category: String,
+    title: String,
+    file_path: String,
+}
+
+struct CachedEmbeddingIndex {
+    fingerprint: (i64, i64, i64),
+    entries: Vec<CachedEmbedding>,
+    bytes: usize,
+}
+
+fn embedding_cache() -> &'static Mutex<HashMap<u64, Arc<CachedEmbeddingIndex>>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<CachedEmbeddingIndex>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_embedding_cache(db: &Database) {
+    if let Ok(mut cache) = embedding_cache().lock() {
+        cache.remove(&db.instance_id());
+    }
+}
+
+async fn embedding_fingerprint(db: &Database) -> Result<(i64, i64, i64), DatabaseError> {
+    let row: (i64, i64, i64) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*),
+               COALESCE(MAX(rowid), 0),
+               COALESCE(SUM(LENGTH(embedding) + LENGTH(chunk_text)), 0)
+        FROM knowledge_embeddings
+        "#,
+    )
+    .fetch_one(db.pool())
+    .await?;
+    Ok(row)
+}
+
+async fn cached_embedding_index(db: &Database) -> Result<Arc<CachedEmbeddingIndex>, DatabaseError> {
+    let fingerprint = embedding_fingerprint(db).await?;
+    if let Ok(cache) = embedding_cache().lock()
+        && let Some(index) = cache.get(&db.instance_id())
+        && index.fingerprint == fingerprint
+    {
+        return Ok(index.clone());
+    }
+    // Load in batches so transient memory stays bounded regardless of
+    // corpus size; unparseable embedding rows are skipped, as before.
+    let mut entries = Vec::new();
+    let mut bytes = 0usize;
+    let mut offset = 0i64;
+    loop {
+        let rows = sqlx::query(
+            r#"
+            SELECT e.item_id, e.chunk_index, e.chunk_text, e.embedding,
+                   e.sub_indexes, e.embedding_model,
+                   i.category, i.title, i.file_path
+            FROM knowledge_embeddings e
+            JOIN knowledge_base_items i ON i.id = e.item_id
+            ORDER BY e.rowid
+            LIMIT ? OFFSET ?
+            "#,
+        )
+        .bind(EMBEDDING_LOAD_BATCH)
+        .bind(offset)
+        .fetch_all(db.pool())
+        .await?;
+        let batch_len = rows.len() as i64;
+        for row in rows {
+            let raw: String = row.get("embedding");
+            let Ok(vector) = serde_json::from_str::<Vec<f32>>(&raw) else {
+                continue;
+            };
+            let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+            let chunk_text: String = row.get("chunk_text");
+            bytes = bytes
+                .saturating_add(vector.len() * std::mem::size_of::<f32>())
+                .saturating_add(chunk_text.len())
+                .saturating_add(192);
+            entries.push(CachedEmbedding {
+                item_id: row.get("item_id"),
+                chunk_index: row.get("chunk_index"),
+                chunk_text: Arc::from(chunk_text.as_str()),
+                vector: Arc::from(vector),
+                norm,
+                sub_indexes: row.get("sub_indexes"),
+                embedding_model: row.get("embedding_model"),
+                category: row.get("category"),
+                title: row.get("title"),
+                file_path: row.get("file_path"),
+            });
+        }
+        if batch_len < EMBEDDING_LOAD_BATCH {
+            break;
+        }
+        offset += batch_len;
+    }
+    let index = Arc::new(CachedEmbeddingIndex {
+        fingerprint,
+        entries,
+        bytes,
+    });
+    // Cache only if the corpus did not change under us and the index fits
+    // the byte budget; otherwise this search still uses it, uncached.
+    if index.bytes <= MAX_CACHED_EMBEDDING_BYTES
+        && embedding_fingerprint(db).await? == fingerprint
+        && let Ok(mut cache) = embedding_cache().lock()
+    {
+        cache.insert(db.instance_id(), index.clone());
+        // Keep the cross-database total bounded (tests open many DBs).
+        let mut total: usize = cache.values().map(|cached| cached.bytes).sum();
+        if total > MAX_CACHED_EMBEDDING_BYTES {
+            let keys: Vec<u64> = cache
+                .keys()
+                .copied()
+                .filter(|key| *key != db.instance_id())
+                .collect();
+            for key in keys {
+                if total <= MAX_CACHED_EMBEDDING_BYTES {
+                    break;
+                }
+                if let Some(evicted) = cache.remove(&key) {
+                    total = total.saturating_sub(evicted.bytes);
+                }
+            }
+        }
+    }
+    Ok(index)
+}
+
+/// One scored candidate in the bounded top-k heap. Ordering is by score,
+/// with earlier corpus position winning ties (matching the previous
+/// stable sort), so the heap minimum is the eviction candidate.
+struct ScoredCandidate {
+    score: f64,
+    seq: usize,
+    entry: usize,
+    similarity: f64,
+    lexical: f64,
+    matched_query: usize,
+}
+
+impl PartialEq for ScoredCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for ScoredCandidate {}
+impl PartialOrd for ScoredCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ScoredCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
 }
 
 pub async fn search_knowledge_semantic(
@@ -590,14 +784,8 @@ pub async fn search_knowledge_semantic(
     risk_type: &str,
     limit: i64,
 ) -> Result<Vec<Value>, DatabaseError> {
-    search_knowledge_semantic_with_config(
-        db,
-        query,
-        risk_type,
-        limit,
-        &KnowledgeConfig::default(),
-    )
-    .await
+    search_knowledge_semantic_with_config(db, query, risk_type, limit, &KnowledgeConfig::default())
+        .await
 }
 
 pub async fn search_knowledge_semantic_with_config(
@@ -621,20 +809,11 @@ pub async fn search_knowledge_semantic_with_config(
     let threshold = settings.retrieval.similarity_threshold.clamp(0.0, 1.0);
     let variants = query_variants(query, settings.retrieval.multi_query.max_queries);
     let query_vectors = embed_texts(settings, &variants).await?;
-    let rows = sqlx::query(
-        r#"
-        SELECT e.item_id, e.chunk_index, e.chunk_text, e.embedding,
-               e.sub_indexes, e.embedding_model,
-               i.category, i.title, i.file_path
-        FROM knowledge_embeddings e
-        JOIN knowledge_base_items i ON i.id = e.item_id
-        WHERE (? = '' OR i.category = ?)
-        "#,
-    )
-    .bind(risk_type)
-    .bind(risk_type)
-    .fetch_all(db.pool())
-    .await?;
+    let query_norms = query_vectors
+        .iter()
+        .map(|vector| vector.iter().map(|value| value * value).sum::<f32>().sqrt())
+        .collect::<Vec<_>>();
+    let index = cached_embedding_index(db).await?;
     let sub_index_filter = settings
         .retrieval
         .sub_index_filter
@@ -643,68 +822,89 @@ pub async fn search_knowledge_semantic_with_config(
         .filter(|value| !value.is_empty())
         .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>();
-    let mut scored = rows
-        .into_iter()
-        .filter_map(|row| {
-            let sub_indexes = row.get::<String, _>("sub_indexes");
-            if !sub_index_filter.is_empty() {
-                let available = sub_indexes
-                    .split(',')
-                    .map(str::trim)
-                    .map(str::to_ascii_lowercase)
-                    .collect::<Vec<_>>();
-                if !sub_index_filter
+    // Bounded top-k: at most `prefetch` candidates are retained, and JSON
+    // results are built only for those, instead of for every row above
+    // the threshold.
+    let keep = (prefetch as usize).max(1);
+    let mut heap: BinaryHeap<Reverse<ScoredCandidate>> = BinaryHeap::with_capacity(keep + 1);
+    for (seq, entry) in index.entries.iter().enumerate() {
+        if !risk_type.is_empty() && entry.category != risk_type {
+            continue;
+        }
+        if !sub_index_filter.is_empty() {
+            let matches = entry.sub_indexes.split(',').map(str::trim).any(|value| {
+                sub_index_filter
                     .iter()
-                    .any(|filter| available.iter().any(|value| value == filter))
-                {
-                    return None;
-                }
+                    .any(|filter| value.eq_ignore_ascii_case(filter))
+            });
+            if !matches {
+                continue;
             }
-            let raw: String = row.get("embedding");
-            let vector = serde_json::from_str::<Vec<f32>>(&raw).ok()?;
-            let (similarity, matched_query) = query_vectors
-                .iter()
-                .zip(variants.iter())
-                .map(|(query_vector, variant)| {
-                    (cosine_similarity(query_vector, &vector), variant.as_str())
-                })
-                .max_by(|left, right| {
-                    left.0
-                        .partial_cmp(&right.0)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })?;
-            if similarity < threshold {
-                return None;
+        }
+        // Best query variant by cosine similarity; on ties the later
+        // variant wins, matching the previous `max_by` behavior.
+        let mut similarity = f64::NEG_INFINITY;
+        let mut matched_query = 0usize;
+        for (variant_index, query_vector) in query_vectors.iter().enumerate() {
+            let candidate = cosine_with_norms(
+                query_vector,
+                query_norms[variant_index],
+                &entry.vector,
+                entry.norm,
+            );
+            if candidate >= similarity {
+                similarity = candidate;
+                matched_query = variant_index;
             }
-            let chunk_text = row.get::<String, _>("chunk_text");
-            let lexical = lexical_overlap(query, &chunk_text);
-            let score = similarity * 0.85 + lexical * 0.15;
-            Some((
-                score,
+        }
+        if similarity < threshold {
+            continue;
+        }
+        let lexical = lexical_overlap(query, &entry.chunk_text);
+        let score = similarity * 0.85 + lexical * 0.15;
+        let candidate = ScoredCandidate {
+            score,
+            seq,
+            entry: seq,
+            similarity,
+            lexical,
+            matched_query,
+        };
+        if heap.len() < keep {
+            heap.push(Reverse(candidate));
+        } else if heap.peek().is_some_and(|Reverse(worst)| candidate > *worst) {
+            heap.pop();
+            heap.push(Reverse(candidate));
+        }
+    }
+    let mut candidates = heap
+        .into_iter()
+        .map(|Reverse(candidate)| candidate)
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| right.cmp(left));
+    let mut scored = candidates
+        .into_iter()
+        .map(|candidate| {
+            let entry = &index.entries[candidate.entry];
+            (
+                candidate.score,
                 json!({
-                    "itemId": row.get::<String, _>("item_id"),
-                    "chunkIndex": row.get::<i64, _>("chunk_index"),
-                    "chunkText": truncate_context_text(&chunk_text, settings),
-                    "category": row.get::<String, _>("category"),
-                    "title": row.get::<String, _>("title"),
-                    "filePath": row.get::<String, _>("file_path"),
-                    "subIndexes": sub_indexes,
-                    "embeddingModel": row.get::<String, _>("embedding_model"),
-                    "similarity": similarity,
-                    "lexicalScore": lexical,
-                    "score": score,
-                    "matchedQuery": matched_query,
+                    "itemId": entry.item_id,
+                    "chunkIndex": entry.chunk_index,
+                    "chunkText": truncate_context_text(&entry.chunk_text, settings),
+                    "category": entry.category,
+                    "title": entry.title,
+                    "filePath": entry.file_path,
+                    "subIndexes": entry.sub_indexes,
+                    "embeddingModel": entry.embedding_model,
+                    "similarity": candidate.similarity,
+                    "lexicalScore": candidate.lexical,
+                    "score": candidate.score,
+                    "matchedQuery": variants[candidate.matched_query],
                 }),
-            ))
+            )
         })
         .collect::<Vec<_>>();
-    scored.sort_by(|left, right| {
-        right
-            .0
-            .partial_cmp(&left.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    scored.truncate(prefetch as usize);
     if !scored.is_empty() {
         rerank_results(query, settings, &mut scored).await;
     }
@@ -756,7 +956,10 @@ fn normalized_sub_indexes(settings: &KnowledgeConfig, category: &str) -> Vec<Str
     indexes
 }
 
-fn chunk_text_with_config(content: &str, indexing: &crate::config::KnowledgeIndexingConfig) -> Vec<String> {
+fn chunk_text_with_config(
+    content: &str,
+    indexing: &crate::config::KnowledgeIndexingConfig,
+) -> Vec<String> {
     let size = indexing.chunk_size.clamp(128, 4096) as usize;
     let overlap = indexing
         .chunk_overlap
@@ -837,11 +1040,7 @@ fn lexical_overlap(query: &str, text: &str) -> f64 {
 
 fn truncate_context_text(text: &str, settings: &KnowledgeConfig) -> String {
     let mut limit = settings.retrieval.post_retrieve.max_context_chars.max(0) as usize;
-    let token_limit = settings
-        .retrieval
-        .post_retrieve
-        .max_context_tokens
-        .max(0) as usize;
+    let token_limit = settings.retrieval.post_retrieve.max_context_tokens.max(0) as usize;
     if token_limit > 0 {
         let token_chars = token_limit.saturating_mul(4);
         limit = if limit == 0 {
@@ -972,11 +1171,7 @@ fn parse_embedding_response(body: &str) -> Result<Vec<Vec<f32>>, String> {
     Ok(vectors)
 }
 
-async fn rerank_results(
-    query: &str,
-    settings: &KnowledgeConfig,
-    results: &mut [(f64, Value)],
-) {
+async fn rerank_results(query: &str, settings: &KnowledgeConfig, results: &mut [(f64, Value)]) {
     let rerank = &settings.retrieval.rerank;
     if rerank.base_url.trim().is_empty() || rerank.model.trim().is_empty() {
         return;
@@ -1281,7 +1476,8 @@ pub(crate) async fn execute_tool_with_config(
                 .unwrap_or(5)
                 .clamp(1, 20) as i64;
             let mut results =
-                search_knowledge_semantic_with_config(db, query, risk_type, limit, settings).await?;
+                search_knowledge_semantic_with_config(db, query, risk_type, limit, settings)
+                    .await?;
             if results.is_empty() {
                 let keyword_rows = search_knowledge_keyword(db, query, risk_type).await?;
                 results = keyword_rows
@@ -1496,8 +1692,8 @@ fn chunk_text(content: &str, size: usize, overlap: usize) -> Vec<String> {
     chunks
 }
 
-fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
-    if left.len() != right.len() || left.is_empty() {
+fn cosine_with_norms(left: &[f32], left_norm: f32, right: &[f32], right_norm: f32) -> f64 {
+    if left.len() != right.len() || left.is_empty() || left_norm == 0.0 || right_norm == 0.0 {
         return 0.0;
     }
     let dot = left
@@ -1505,13 +1701,7 @@ fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
         .zip(right)
         .map(|(left, right)| left * right)
         .sum::<f32>();
-    let left_norm = left.iter().map(|value| value * value).sum::<f32>().sqrt();
-    let right_norm = right.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if left_norm == 0.0 || right_norm == 0.0 {
-        0.0
-    } else {
-        f64::from(dot / (left_norm * right_norm))
-    }
+    f64::from(dot / (left_norm * right_norm))
 }
 
 #[cfg(test)]
@@ -1526,8 +1716,8 @@ mod tests {
         .expect("openai vectors");
         assert_eq!(vectors, vec![vec![0.25, 0.5], vec![1.0, 0.0]]);
 
-        let vectors = parse_embedding_response(r#"{"embeddings":[[1,2,3]]}"#)
-            .expect("flat vectors");
+        let vectors =
+            parse_embedding_response(r#"{"embeddings":[[1,2,3]]}"#).expect("flat vectors");
         assert_eq!(vectors, vec![vec![1.0, 2.0, 3.0]]);
     }
 
@@ -1538,7 +1728,10 @@ mod tests {
         assert_eq!(variants[0], "sql injection bypass");
         assert!(variants.iter().all(|value| !value.trim().is_empty()));
         assert_eq!(
-            variants.iter().collect::<std::collections::HashSet<_>>().len(),
+            variants
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
             variants.len()
         );
     }
@@ -1553,11 +1746,106 @@ mod tests {
         assert_ne!(first, local_embed("kerberos delegation"));
     }
 
+    #[tokio::test]
+    async fn semantic_search_cache_is_correct_and_invalidates() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Database::connect(temp.path().join("kb.db"))
+            .await
+            .expect("db");
+        let base = temp.path().join("knowledge");
+        // Seed 60 items; one exact match for the query.
+        for index in 0..60 {
+            let content = if index == 42 {
+                "sql injection bypass union select waf evasion".to_owned()
+            } else {
+                format!("kerberos delegation ticket topic {index} unrelated content")
+            };
+            let item =
+                create_knowledge_item(&db, &base, "web", &format!("title-{index}"), &content)
+                    .await
+                    .expect("create");
+            index_knowledge_item(&db, &item.id).await.expect("index");
+        }
+        let settings = KnowledgeConfig::default();
+        let first =
+            search_knowledge_semantic_with_config(&db, "sql injection bypass", "", 5, &settings)
+                .await
+                .expect("search");
+        assert!(!first.is_empty());
+        assert_eq!(first[0]["title"], "title-42", "exact match ranks first");
+        let scores: Vec<f64> = first
+            .iter()
+            .map(|result| result["score"].as_f64().unwrap_or_default())
+            .collect();
+        assert!(
+            scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "results sorted by score desc: {scores:?}"
+        );
+        // Second search is a cache hit and must return identical results.
+        let second =
+            search_knowledge_semantic_with_config(&db, "sql injection bypass", "", 5, &settings)
+                .await
+                .expect("cached search");
+        assert_eq!(first, second);
+        // A write bypassing this module (direct SQL) must be picked up via
+        // the fingerprint check.
+        let chunk = "sql injection bypass union select waf evasion exact";
+        sqlx::query(
+            "INSERT INTO knowledge_base_items (id, category, title, file_path, content, created_at, updated_at) VALUES ('direct', 'web', 'direct-title', 'x.md', ?, '2026-01-01', '2026-01-01')",
+        )
+        .bind(chunk)
+        .execute(db.pool())
+        .await
+        .expect("direct item");
+        sqlx::query(
+            "INSERT INTO knowledge_embeddings (id, item_id, chunk_index, chunk_text, embedding, sub_indexes, embedding_model, embedding_dim, created_at) VALUES ('direct-emb', 'direct', 0, ?, ?, 'web', 'local-hash-v2', 256, '2026-01-01')",
+        )
+        .bind(chunk)
+        .bind(serde_json::to_string(&local_embed(chunk)).expect("vector json"))
+        .execute(db.pool())
+        .await
+        .expect("direct embedding");
+        let third =
+            search_knowledge_semantic_with_config(&db, "sql injection bypass", "", 5, &settings)
+                .await
+                .expect("search after direct write");
+        assert!(
+            third.iter().any(|result| result["title"] == "direct-title"),
+            "fingerprint invalidation must surface direct writes: {third:?}"
+        );
+        // Deleting through the module invalidates too.
+        let items = list_knowledge_items(&db, "web", 100, 0, false)
+            .await
+            .expect("list");
+        let exact = items
+            .iter()
+            .find(|item| item.title == "title-42")
+            .expect("exact item");
+        assert!(
+            delete_knowledge_item(&db, &base, &exact.id)
+                .await
+                .expect("delete")
+        );
+        let fourth =
+            search_knowledge_semantic_with_config(&db, "sql injection bypass", "", 5, &settings)
+                .await
+                .expect("search after delete");
+        assert!(
+            fourth.iter().all(|result| result["title"] != "title-42"),
+            "deleted item must not be served from cache"
+        );
+    }
+
     #[test]
     fn context_limits_apply_character_and_token_budgets() {
         let mut settings = KnowledgeConfig::default();
         settings.retrieval.post_retrieve.max_context_chars = 8;
         settings.retrieval.post_retrieve.max_context_tokens = 1;
-        assert_eq!(truncate_context_text("abcdefghijk", &settings).chars().count(), 4);
+        assert_eq!(
+            truncate_context_text("abcdefghijk", &settings)
+                .chars()
+                .count(),
+            4
+        );
     }
 }

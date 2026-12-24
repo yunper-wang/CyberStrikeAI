@@ -2346,6 +2346,137 @@ async fn asset_library_deduplicates_filters_updates_and_binds_projects() {
 }
 
 #[tokio::test]
+async fn vulnerability_batch_delete_requires_ids_or_confirmed_filter() {
+    // 回归：旧实现忽略 ids、无筛选删全部（25 条全删）。
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/vulnerabilities",
+            Some(&token),
+            Some(json!({
+                "title": format!("batch-delete-{index}"),
+                "severity": if index < 2 { "high" } else { "low" },
+                "target": "https://example.test/",
+                "type": "test"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        ids.push(created["id"].as_str().expect("id").to_owned());
+    }
+    let total = |body: &Value| body["total"].as_i64().expect("total");
+
+    // 无筛选无 ids 无 confirm：400，且一条不删。
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/vulnerabilities/batch",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // 未知 query 字段：400。
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/vulnerabilities/batch?bogus=1&confirm=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // 未知 body 字段：400。
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/vulnerabilities/batch",
+        Some(&token),
+        Some(json!({ "id_list": [ids[0]] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // 筛选但无 confirm：400。
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/vulnerabilities/batch?severity=high",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?limit=100",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(total(&listed), 5, "rejected deletes must not delete");
+
+    // ids 精确删除（query）：只删所列 1 条。
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/vulnerabilities/batch?ids={}", ids[0]),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 1);
+    // ids 精确删除（body）：只删所列 1 条，不存在的 id 不计数。
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/vulnerabilities/batch",
+        Some(&token),
+        Some(json!({ "ids": [ids[1], "no-such-id"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 1);
+    assert_eq!(body["requested"], 2);
+    let (_, listed) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?limit=100",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(total(&listed), 3);
+
+    // 筛选 + confirm=true：只删筛选命中的（low 共 3 条中的 q 命中 1 条）。
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/vulnerabilities/batch?q=batch-delete-2&confirm=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 1);
+    let (_, listed) = call(
+        &app,
+        Method::GET,
+        "/api/vulnerabilities?limit=100",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(total(&listed), 2);
+}
+
+#[tokio::test]
 async fn vulnerability_workflow_lists_filters_stats_updates_and_archives() {
     let app = test_app().await;
     let token = login(&app, "admin", "admin-password").await;
@@ -3222,6 +3353,280 @@ async fn config_ai_channel_hot_update_applies_to_chat_without_restart() {
     assert!(
         error.to_string().contains("requested model channel was not found: hot"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn config_channel_headers_reasoning_masked_round_trip_and_bad_config_rejected() {
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+
+    // Create a channel carrying custom headers + reasoning: both must
+    // persist (the whitelist used to drop them silently).
+    let (status, created) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai_channel": {
+                "create": true,
+                "channel_id": "hdr",
+                "provider": "openai_compatible",
+                "base_url": "https://hdr.example.test/v1",
+                "api_key": "fixture-hdr-key",
+                "model": "hdr-model",
+                "headers": {"X-Api-Key": "header-secret-xyz", "X-Plain": "plain-value"},
+                "reasoning": {"mode": "off", "effort": "high", "profile": "openai_compat"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    // GET masks every header value, whatever its name, while reasoning
+    // round-trips in the clear.
+    let (status, config) = call(&app, Method::GET, "/api/config", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    let channel = &config["ai"]["channels"]["hdr"];
+    assert_eq!(channel["headers"]["X-Api-Key"], "***");
+    assert_eq!(channel["headers"]["X-Plain"], "***");
+    assert_eq!(channel["reasoning"]["mode"], "off");
+    assert_eq!(channel["reasoning"]["effort"], "high");
+    assert!(
+        !config.to_string().contains("header-secret-xyz"),
+        "header secret leaked in GET /api/config"
+    );
+    let config_path = app.state.config_path.as_ref().expect("config path");
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("header-secret-xyz"), "stored: {stored}");
+
+    // Saving the masked view back preserves the real header values.
+    let (status, edited) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai_channel": {
+                "channel_id": "hdr",
+                "headers": {"X-Api-Key": "***", "X-Plain": "***", "X-Added": "added"},
+                "reasoning": {"mode": "on"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("header-secret-xyz"), "masked save lost header: {stored}");
+    assert!(stored.contains("plain-value"), "masked save lost header: {stored}");
+    assert!(stored.contains("added"), "stored: {stored}");
+
+    // The YAML-editor path (whole ai section with masked headers)
+    // preserves them too.
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "ai": {"channels": {"hdr": {"headers": {"X-Api-Key": "***"}}}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let stored = std::fs::read_to_string(config_path).expect("stored config");
+    assert!(stored.contains("header-secret-xyz"), "yaml save lost header: {stored}");
+
+    // A type error inside an allowlisted section is rejected with 400
+    // and the file on disk is byte-identical afterwards (it used to
+    // persist and crash the next restart).
+    let before = std::fs::read(config_path).expect("config bytes before");
+    let (status, rejected) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({"agent": {"max_iterations": "not-a-number"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(
+        std::fs::read(config_path).expect("config bytes after"),
+        before,
+        "rejected config must not be persisted"
+    );
+
+    // A well-typed update still saves.
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({"agent": {"max_iterations": 12}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["config"]["agent"]["max_iterations"], 12);
+}
+
+#[tokio::test]
+async fn chat_failover_switches_to_backup_channel_with_expanded_headers() {
+    // Primary mock always 500s; backup mock answers and records the
+    // headers/body it received.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failover mock listener");
+    let address = listener.local_addr().expect("failover mock address");
+    let primary_hits = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let backup_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(HeaderMap, Value)>::new()));
+    let mock_app = Router::new()
+        .route(
+            "/primary/v1/chat/completions",
+            axum::routing::post({
+                let primary_hits = primary_hits.clone();
+                move || {
+                    let primary_hits = primary_hits.clone();
+                    async move {
+                        *primary_hits.lock().expect("primary hits lock") += 1;
+                        (StatusCode::INTERNAL_SERVER_ERROR, "primary down")
+                    }
+                }
+            }),
+        )
+        .route(
+            "/backup/v1/chat/completions",
+            axum::routing::post({
+                let backup_seen = backup_seen.clone();
+                move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let backup_seen = backup_seen.clone();
+                    async move {
+                        backup_seen
+                            .lock()
+                            .expect("backup seen lock")
+                            .push((headers, body));
+                        axum::response::Response::builder()
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(axum::body::Body::from(concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"backup answer\"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )))
+                            .expect("backup response")
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app)
+            .await
+            .expect("serve failover mock");
+    });
+
+    let app = test_app().await;
+    let token = login(&app, "admin", "admin-password").await;
+    for (channel_id, base_url, model, extra) in [
+        (
+            "main500",
+            format!("http://{address}/primary/v1"),
+            "primary-model",
+            json!({}),
+        ),
+        (
+            "backupok",
+            format!("http://{address}/backup/v1"),
+            "backup-model",
+            json!({
+                "headers": {
+                    "x-session": "%session_id%",
+                    "x-env": "${PATH}",
+                    "x-default": "${CSAI_FAILOVER_UNSET_9F3K:-fallback-value}"
+                },
+                "reasoning": {"mode": "off"}
+            }),
+        ),
+    ] {
+        let mut channel = json!({
+            "create": true,
+            "channel_id": channel_id,
+            "provider": "openai_compatible",
+            "base_url": base_url,
+            "api_key": "fixture-key",
+            "model": model
+        });
+        channel
+            .as_object_mut()
+            .expect("channel object")
+            .extend(extra.as_object().expect("extra object").clone());
+        let (status, created) = call(
+            &app,
+            Method::PUT,
+            "/api/config",
+            Some(&token),
+            Some(json!({"ai_channel": channel})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+    }
+    // One retry on the primary (so 2 hits), then one failover switch.
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(&token),
+        Some(json!({
+            "multi_agent": {
+                "model_failover_channels": ["backupok"],
+                "model_failover_max_retries": 1,
+                "runtime": {
+                    "model_retry_max_retries": 1,
+                    "model_retry_max_backoff_sec": 1
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let (status, chat) = call(
+        &app,
+        Method::POST,
+        "/api/runtime/chat",
+        Some(&token),
+        Some(json!({"message": "failover please", "aiChannelId": "main500"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    assert_eq!(chat["assistantMessage"]["content"], "backup answer");
+    assert_eq!(
+        *primary_hits.lock().expect("primary hits lock"),
+        2,
+        "primary must be tried once plus the configured single retry"
+    );
+    let seen = backup_seen.lock().expect("backup seen lock");
+    assert_eq!(seen.len(), 1, "backup channel must be hit exactly once");
+    let (headers, body) = &seen[0];
+    assert_eq!(body["model"], "backup-model");
+    // Backup reasoning mode=off on a non-official gateway omits
+    // reasoning fields entirely (no reasoning_effort=none leak).
+    assert!(body.get("reasoning_effort").is_none(), "body: {body}");
+    let session = headers
+        .get("x-session")
+        .and_then(|value| value.to_str().ok())
+        .expect("x-session header");
+    assert_eq!(
+        session,
+        chat["conversationId"].as_str().expect("conversation id"),
+        "%session_id% must expand to the conversation id"
+    );
+    assert_eq!(
+        headers.get("x-env").and_then(|value| value.to_str().ok()),
+        std::env::var("PATH").ok().as_deref(),
+        "${{PATH}} must expand from the environment"
+    );
+    assert_eq!(
+        headers.get("x-default").and_then(|value| value.to_str().ok()),
+        Some("fallback-value")
     );
 }
 

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec, validate_tool_name};
-use agent_tools::{ToolError, ToolExecutor};
+use agent_tools::{
+    ProcessGroupGuard, ToolError, ToolExecutor, configure_process_group, terminate_process_group,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -310,17 +312,12 @@ impl ToolExecutor for RecipeExecutor {
 
         let arguments =
             build_command_args(&recipe, &call.arguments).map_err(ToolError::Execution)?;
-        // BE-038: setsid 独立进程组，超时/取消时整组终止，孙进程不残留
-        let setsid_available = !cfg!(windows)
-            && (std::path::Path::new("/usr/bin/setsid").exists()
-                || std::path::Path::new("/bin/setsid").exists());
-        let mut command = if setsid_available {
-            let mut wrapped = Command::new("setsid");
-            wrapped.arg(&recipe.command);
-            wrapped
-        } else {
-            Command::new(&recipe.command)
-        };
+        // 独立进程组（Unix process_group(0)，不依赖 setsid 二进制）：
+        // 取消/超时整组终止；runtime 取消时直接 drop 本 future，取消分支
+        // 不会运行，故另挂 ProcessGroupGuard 在 Drop 时整组 SIGKILL，
+        // 孙进程（如后台 `(sleep 3; touch marker) &`）不残留。
+        let mut command = Command::new(&recipe.command);
+        configure_process_group(&mut command);
         apply_child_env(&mut command);
         command
             .args(&arguments)
@@ -355,15 +352,18 @@ impl ToolExecutor for RecipeExecutor {
         tokio::pin!(timeout_future);
 
         let child_id = child.id();
+        let mut process_group_guard = ProcessGroupGuard::new(child_id);
         let waited = tokio::select! {
             _ = context.cancel.cancelled() => {
-                terminate_recipe_tree(&mut child, child_id, setsid_available).await;
+                terminate_process_group(&mut child, child_id).await;
                 let _ = child.wait().await;
+                process_group_guard.disarm();
                 return Ok(ToolResult::error("tool call cancelled"));
             }
             _ = &mut timeout_future => {
-                terminate_recipe_tree(&mut child, child_id, setsid_available).await;
+                terminate_process_group(&mut child, child_id).await;
                 let _ = child.wait().await;
+                process_group_guard.disarm();
                 let seconds = self.timeout.unwrap_or_default().as_secs();
                 return Ok(ToolResult::error(format!(
                     "tool {} timed out after {} seconds",
@@ -372,6 +372,9 @@ impl ToolExecutor for RecipeExecutor {
             }
             status = child.wait() => status,
         };
+        // 子进程已结束并回收：解除守卫，避免误杀被复用的 pgid。
+        // （future 被 drop 时走不到这里，守卫 Drop 整组 SIGKILL。）
+        process_group_guard.disarm();
         let (stdout_bytes, stdout_truncated) = match stdout {
             Some(handle) => handle.await.unwrap_or_else(|_| (Vec::new(), false)),
             None => (Vec::new(), false),
@@ -793,33 +796,6 @@ fn apply_child_env(command: &mut tokio::process::Command) {
     }
 }
 
-async fn terminate_recipe_tree(
-    child: &mut tokio::process::Child,
-    child_id: Option<u32>,
-    process_group: bool,
-) {
-    #[cfg(unix)]
-    if process_group && let Some(pid) = child_id {
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", "--", &format!("-{pid}")])
-            .status()
-            .await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .status()
-            .await;
-    }
-    #[cfg(windows)]
-    if let Some(pid) = child_id {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .status()
-            .await;
-    }
-    let _ = child.kill().await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1063,5 +1039,85 @@ mod tests {
         task.await.expect("task");
         assert!(result.is_error);
         assert!(result.content.contains("cancelled"));
+    }
+
+    /// 孙进程回归：`(sleep 1; touch marker) & sleep 30` 在取消、超时、
+    /// 以及 execute future 被直接 drop（runtime 取消批量工具的真实路径）
+    /// 三种情况下都必须整组被杀：孙进程不存在、marker 不落盘。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_timeout_and_drop_kill_grandchildren() {
+        for mode in ["cancel", "timeout", "drop"] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let marker = directory.path().join("marker");
+            let pid_file = directory.path().join("grandchild.pid");
+            let script = format!(
+                "(sleep 1; touch '{}') & echo $! > '{}'; sleep 30",
+                marker.display(),
+                pid_file.display()
+            );
+            let recipe = ToolRecipe {
+                name: "spawn-grandchild".into(),
+                command: "sh".into(),
+                args: vec!["-c".into(), script],
+                enabled: true,
+                ..Default::default()
+            };
+            let timeout = (mode == "timeout").then(|| Duration::from_millis(400));
+            let executor = RecipeExecutor::new(vec![recipe], "full", timeout);
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn({
+                let executor = executor.clone();
+                let cancel = cancel.clone();
+                async move {
+                    executor
+                        .execute(call("spawn-grandchild", json!({})), context(cancel))
+                        .await
+                }
+            });
+            // 等孙进程起来并写下 pid。
+            let mut grandchild_pid = None;
+            for _ in 0..50 {
+                if let Ok(text) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    grandchild_pid = Some(pid);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let grandchild_pid = grandchild_pid.expect("grandchild pid file");
+            assert!(
+                std::path::Path::new(&format!("/proc/{grandchild_pid}")).exists(),
+                "{mode}: grandchild should be running before {mode}"
+            );
+            match mode {
+                "cancel" => {
+                    cancel.cancel();
+                    let result = task.await.expect("task").expect("execute");
+                    assert!(result.is_error, "{mode}: {result:?}");
+                }
+                "timeout" => {
+                    let result = task.await.expect("task").expect("execute");
+                    assert!(result.is_error, "{mode}: {result:?}");
+                    assert!(result.content.contains("timed out"), "{mode}: {result:?}");
+                }
+                _ => {
+                    // runtime 取消时 drop 批量执行 future，不走取消分支。
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+            // 孙进程应在 1s 后 touch marker；等过该窗口再断言。
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            assert!(
+                !marker.exists(),
+                "{mode}: grandchild survived and created marker"
+            );
+            assert!(
+                !std::path::Path::new(&format!("/proc/{grandchild_pid}")).exists(),
+                "{mode}: grandchild process {grandchild_pid} still exists"
+            );
+        }
     }
 }

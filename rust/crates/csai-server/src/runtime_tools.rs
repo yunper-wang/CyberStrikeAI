@@ -81,6 +81,20 @@ impl RuntimeToolset {
         if !call.name.starts_with("mcp__") && !self.internal_tool_enabled(&call.name) {
             return ToolResult::error(format!("tool is disabled: {}", call.name));
         }
+        // filesystem_tools:false / skills.disable 时文件与 Shell 工具即使
+        // 被模型臆测调用（或运行中刚关配置）也拒绝执行；skill 工具不受影响。
+        if agent_builtin_tools::FILESYSTEM_TOOL_NAMES.contains(&call.name.as_str()) {
+            let document = self
+                .config_document
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !crate::runtime::filesystem_tools_enabled(&document) {
+                return ToolResult::error(format!(
+                    "tool is disabled by multi_agent.skills.filesystem_tools: {}",
+                    call.name
+                ));
+            }
+        }
         if let Err(error) = crate::project_context::evaluate_project_scope(
             &self.db,
             context.project_id.as_deref(),
@@ -354,7 +368,7 @@ mod tests {
             .await
             .expect("database");
         let builtin =
-            agent_builtin_tools::BuiltinToolset::new(root.join("workspace"), false, false)
+            agent_builtin_tools::BuiltinToolset::new(root.join("workspace"), false, false, true)
                 .expect("builtin tools");
         RuntimeToolset::new(
             builtin.registry,

@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{ToolCall, ToolContext, ToolResult, ToolSpec};
-use agent_tools::{ToolError, ToolExecutor, ToolRegistry};
+use agent_tools::{
+    ProcessGroupGuard, ToolError, ToolExecutor, ToolRegistry, configure_process_group,
+    terminate_process_group,
+};
 use async_trait::async_trait;
 use base64::Engine;
 use regex::RegexBuilder;
@@ -18,6 +21,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_READ_BYTES: usize = 200 * 1024;
 const MAX_SEARCH_FILES: usize = 5_000;
+
+/// 本机文件/Shell builtin 工具名（`multi_agent.skills.filesystem_tools`
+/// 关闭时整组不注册、不下发；http_fetch 由 network 开关独立控制，不在此列）。
+pub const FILESYSTEM_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_files",
+    "ls",
+    "glob",
+    "grep",
+    "shell",
+    "execute",
+];
 
 pub struct BuiltinToolset {
     pub registry: ToolRegistry,
@@ -29,39 +46,47 @@ impl BuiltinToolset {
         workspace_root: impl AsRef<Path>,
         shell_enabled: bool,
         network_enabled: bool,
+        filesystem_tools: bool,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(workspace_root.as_ref())?;
         let root = workspace_root.as_ref().canonicalize()?;
         let mut registry = ToolRegistry::new();
-        let read_file: Arc<dyn ToolExecutor> = Arc::new(ReadFileTool { root: root.clone() });
-        let write_file: Arc<dyn ToolExecutor> = Arc::new(WriteFileTool { root: root.clone() });
-        let edit_file: Arc<dyn ToolExecutor> = Arc::new(EditFileTool { root: root.clone() });
-        let list_files: Arc<dyn ToolExecutor> = Arc::new(ListFilesTool { root: root.clone() });
-        let ls: Arc<dyn ToolExecutor> = Arc::new(LsTool { root: root.clone() });
-        let glob: Arc<dyn ToolExecutor> = Arc::new(GlobTool { root: root.clone() });
-        let grep: Arc<dyn ToolExecutor> = Arc::new(GrepTool { root: root.clone() });
-        registry.register("read_file", read_file);
-        registry.register("write_file", write_file);
-        registry.register("edit_file", edit_file);
-        registry.register("list_files", list_files.clone());
-        registry.register("ls", ls);
-        registry.register("glob", glob);
-        registry.register("grep", grep);
-        let mut specs = vec![
-            read_file_spec(),
-            write_file_spec(),
-            edit_file_spec(),
-            list_files_spec(),
-            ls_spec(),
-            glob_spec(),
-            grep_spec(),
-        ];
-        if shell_enabled {
-            let shell: Arc<dyn ToolExecutor> = Arc::new(ShellTool { root: root.clone() });
-            registry.register("shell", shell.clone());
-            registry.register("execute", shell);
-            specs.push(execute_spec());
-            specs.push(shell_spec());
+        let mut specs = Vec::new();
+        if filesystem_tools {
+            let read_file: Arc<dyn ToolExecutor> =
+                Arc::new(ReadFileTool { root: root.clone() });
+            let write_file: Arc<dyn ToolExecutor> =
+                Arc::new(WriteFileTool { root: root.clone() });
+            let edit_file: Arc<dyn ToolExecutor> =
+                Arc::new(EditFileTool { root: root.clone() });
+            let list_files: Arc<dyn ToolExecutor> =
+                Arc::new(ListFilesTool { root: root.clone() });
+            let ls: Arc<dyn ToolExecutor> = Arc::new(LsTool { root: root.clone() });
+            let glob: Arc<dyn ToolExecutor> = Arc::new(GlobTool { root: root.clone() });
+            let grep: Arc<dyn ToolExecutor> = Arc::new(GrepTool { root: root.clone() });
+            registry.register("read_file", read_file);
+            registry.register("write_file", write_file);
+            registry.register("edit_file", edit_file);
+            registry.register("list_files", list_files.clone());
+            registry.register("ls", ls);
+            registry.register("glob", glob);
+            registry.register("grep", grep);
+            specs.extend([
+                read_file_spec(),
+                write_file_spec(),
+                edit_file_spec(),
+                list_files_spec(),
+                ls_spec(),
+                glob_spec(),
+                grep_spec(),
+            ]);
+            if shell_enabled {
+                let shell: Arc<dyn ToolExecutor> = Arc::new(ShellTool { root: root.clone() });
+                registry.register("shell", shell.clone());
+                registry.register("execute", shell);
+                specs.push(execute_spec());
+                specs.push(shell_spec());
+            }
         }
         if network_enabled {
             registry.register("http_fetch", Arc::new(HttpFetchTool));
@@ -71,19 +96,26 @@ impl BuiltinToolset {
     }
 }
 
-pub fn builtin_tool_specs(shell_enabled: bool, network_enabled: bool) -> Vec<ToolSpec> {
-    let mut specs = vec![
-        read_file_spec(),
-        write_file_spec(),
-        edit_file_spec(),
-        list_files_spec(),
-        ls_spec(),
-        glob_spec(),
-        grep_spec(),
-    ];
-    if shell_enabled {
-        specs.push(execute_spec());
-        specs.push(shell_spec());
+pub fn builtin_tool_specs(
+    shell_enabled: bool,
+    network_enabled: bool,
+    filesystem_tools: bool,
+) -> Vec<ToolSpec> {
+    let mut specs = Vec::new();
+    if filesystem_tools {
+        specs.extend([
+            read_file_spec(),
+            write_file_spec(),
+            edit_file_spec(),
+            list_files_spec(),
+            ls_spec(),
+            glob_spec(),
+            grep_spec(),
+        ]);
+        if shell_enabled {
+            specs.push(execute_spec());
+            specs.push(shell_spec());
+        }
     }
     if network_enabled {
         specs.push(http_fetch_spec());
@@ -711,24 +743,20 @@ impl ToolExecutor for ShellTool {
             },
             None => self.root.clone(),
         };
-        let (mut process, process_group) = if cfg!(windows) {
+        // 独立进程组（Unix process_group(0)，不依赖 setsid 二进制）：
+        // 取消/超时整组终止；runtime 取消时直接 drop 本 future，取消分支
+        // 不会运行，故另挂 ProcessGroupGuard 在 Drop 时整组 SIGKILL，
+        // 后台孙进程不残留。
+        let mut process = if cfg!(windows) {
             let mut process = tokio::process::Command::new("cmd");
             process.arg("/C").arg(command);
-            (process, false)
+            process
         } else {
-            let setsid_available =
-                Path::new("/usr/bin/setsid").exists() || Path::new("/bin/setsid").exists();
-            let process = if setsid_available {
-                let mut process = tokio::process::Command::new("setsid");
-                process.arg("/bin/sh").arg("-c").arg(command);
-                process
-            } else {
-                let mut process = tokio::process::Command::new("/bin/sh");
-                process.arg("-c").arg(command);
-                process
-            };
-            (process, setsid_available)
+            let mut process = tokio::process::Command::new("/bin/sh");
+            process.arg("-c").arg(command);
+            process
         };
+        configure_process_group(&mut process);
         apply_child_env(&mut process);
         process
             .current_dir(cwd)
@@ -740,6 +768,7 @@ impl ToolExecutor for ShellTool {
             .spawn()
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         let child_id = child.id();
+        let mut process_group_guard = ProcessGroupGuard::new(child_id);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stdout_task = tokio::spawn(read_limited(stdout, output_limit));
@@ -747,16 +776,20 @@ impl ToolExecutor for ShellTool {
         let status = tokio::select! {
             status = child.wait() => status.map_err(|error| ToolError::Execution(error.to_string()))?,
             _ = tokio::time::sleep(Duration::from_secs(timeout_seconds)) => {
-                terminate_process_tree(&mut child, child_id, process_group).await;
+                terminate_process_group(&mut child, child_id).await;
                 let _ = child.wait().await;
+                process_group_guard.disarm();
                 return Ok(ToolResult::error(format!("command timed out after {timeout_seconds} seconds")));
             }
             _ = context.cancel.cancelled() => {
-                terminate_process_tree(&mut child, child_id, process_group).await;
+                terminate_process_group(&mut child, child_id).await;
                 let _ = child.wait().await;
+                process_group_guard.disarm();
                 return Ok(ToolResult::error("tool call cancelled"));
             }
         };
+        // 子进程已结束并回收：解除守卫，避免误杀被复用的 pgid。
+        process_group_guard.disarm();
         let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
         let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
         let truncated = stdout_truncated || stderr_truncated;
@@ -799,33 +832,6 @@ fn apply_child_env(command: &mut tokio::process::Command) {
     }
 }
 
-async fn terminate_process_tree(
-    child: &mut tokio::process::Child,
-    child_id: Option<u32>,
-    process_group: bool,
-) {
-    #[cfg(unix)]
-    if process_group && let Some(pid) = child_id {
-        let pid = pid.to_string();
-        let _ = tokio::process::Command::new("/bin/kill")
-            .args(["-TERM", "--", &format!("-{pid}")])
-            .status()
-            .await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let _ = tokio::process::Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .status()
-            .await;
-    }
-    #[cfg(windows)]
-    if let Some(pid) = child_id {
-        let _ = tokio::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .status()
-            .await;
-    }
-    let _ = child.kill().await;
-}
 
 
 /// BE-002: SSRF 防护（与 csai-server evidence::validate_target 同口径）：
@@ -1380,7 +1386,7 @@ mod tests {
     #[tokio::test]
     async fn file_tools_round_trip_inside_workspace() {
         let temp = tempfile::tempdir().unwrap();
-        let tools = BuiltinToolset::new(temp.path(), false, false).unwrap();
+        let tools = BuiltinToolset::new(temp.path(), false, false, true).unwrap();
         let write = tools
             .registry
             .execute(
@@ -1430,7 +1436,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_parent_traversal() {
         let temp = tempfile::tempdir().unwrap();
-        let tools = BuiltinToolset::new(temp.path(), false, false).unwrap();
+        let tools = BuiltinToolset::new(temp.path(), false, false, true).unwrap();
         let result = tools
             .registry
             .execute(
@@ -1445,10 +1451,10 @@ mod tests {
     #[tokio::test]
     async fn shell_is_opt_in_and_cancellable() {
         let temp = tempfile::tempdir().unwrap();
-        let disabled = BuiltinToolset::new(temp.path(), false, false).unwrap();
+        let disabled = BuiltinToolset::new(temp.path(), false, false, true).unwrap();
         assert!(!disabled.registry.contains("shell"));
 
-        let enabled = BuiltinToolset::new(temp.path(), true, false).unwrap();
+        let enabled = BuiltinToolset::new(temp.path(), true, false, true).unwrap();
         let result = enabled
             .registry
             .execute(
@@ -1471,6 +1477,58 @@ mod tests {
         assert!(result.is_error);
         assert!(result.content.contains("cancelled"));
     }
+    #[tokio::test]
+    async fn filesystem_tools_false_registers_no_file_or_shell_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        // shell_enabled=true 也不能绕过 filesystem_tools:false。
+        let disabled = BuiltinToolset::new(temp.path(), true, true, false).unwrap();
+        for name in FILESYSTEM_TOOL_NAMES {
+            assert!(!disabled.registry.contains(name), "{name} must not register");
+            assert!(
+                !disabled.specs.iter().any(|spec| spec.name == *name),
+                "{name} must not be advertised"
+            );
+        }
+        // network 工具独立控制，不受 filesystem_tools 影响。
+        assert!(disabled.registry.contains("http_fetch"));
+        assert!(
+            builtin_tool_specs(true, true, false)
+                .iter()
+                .all(|spec| !FILESYSTEM_TOOL_NAMES.contains(&spec.name.as_str()))
+        );
+        // true 时与原行为一致。
+        let enabled = BuiltinToolset::new(temp.path(), true, false, true).unwrap();
+        for name in FILESYSTEM_TOOL_NAMES {
+            assert!(enabled.registry.contains(name), "{name} must register");
+            assert!(enabled.specs.iter().any(|spec| spec.name == *name));
+        }
+    }
+
+    /// Shell 孙进程回归：execute future 被 drop（runtime 取消路径）后
+    /// 后台孙进程整组被杀，marker 不落盘。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_drop_kills_grandchildren() {
+        let temp = tempfile::tempdir().unwrap();
+        let tools = BuiltinToolset::new(temp.path(), true, false, true).unwrap();
+        let marker = temp.path().join("marker");
+        let command = format!("(sleep 1; touch '{}') & sleep 30", marker.display());
+        let registry = tools.registry;
+        let task = tokio::spawn(async move {
+            registry
+                .execute(
+                    call("shell", json!({ "command": command, "timeout_seconds": 60 })),
+                    context(),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        assert!(!marker.exists(), "grandchild survived shell drop");
+    }
+
     #[tokio::test]
     async fn http_fetch_rejects_private_targets() {
         // BE-002 负向回归

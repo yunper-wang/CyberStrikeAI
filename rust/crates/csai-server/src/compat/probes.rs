@@ -29,7 +29,11 @@ pub(super) fn live_probe_config(state: &AppState) -> LiveProbeConfig {
         })
 }
 
-pub(super) fn nested_text<'a>(payload: &'a Value, containers: &[&str], key: &str) -> Option<&'a str> {
+pub(super) fn nested_text<'a>(
+    payload: &'a Value,
+    containers: &[&str],
+    key: &str,
+) -> Option<&'a str> {
     containers.iter().find_map(|container| {
         payload
             .get(*container)
@@ -48,7 +52,10 @@ pub(super) fn probe_value(payload: &Value, containers: &[&str], key: &str) -> St
         .to_owned()
 }
 
-pub(super) fn probe_headers(payload: &Value, containers: &[&str]) -> Option<BTreeMap<String, String>> {
+pub(super) fn probe_headers(
+    payload: &Value,
+    containers: &[&str],
+) -> Option<BTreeMap<String, String>> {
     let value = containers
         .iter()
         .find_map(|container| {
@@ -103,7 +110,9 @@ pub(super) struct ProbeDefaults {
     headers: BTreeMap<String, String>,
 }
 
-pub(super) fn probe_defaults_from_channel(channel: &crate::config::AiChannelConfig) -> ProbeDefaults {
+pub(super) fn probe_defaults_from_channel(
+    channel: &crate::config::AiChannelConfig,
+) -> ProbeDefaults {
     ProbeDefaults {
         provider: channel.provider.clone(),
         base_url: channel.base_url.clone(),
@@ -173,7 +182,7 @@ pub(super) fn resolve_probe_endpoint(
     if model.is_empty() {
         model = stored.model;
     }
-    let headers = probe_headers(payload, containers).unwrap_or(stored.headers);
+    let headers = resolve_probe_headers(probe_headers(payload, containers), &stored.headers)?;
     Ok(ProbeTarget {
         provider: provider.to_ascii_lowercase(),
         base_url: base_url.trim_end_matches('/').to_owned(),
@@ -181,6 +190,42 @@ pub(super) fn resolve_probe_endpoint(
         model,
         headers,
     })
+}
+
+/// Resolve the headers a probe will actually send: masked "***"
+/// values submitted from the settings form resolve to the stored
+/// channel value (never sent literally), and `${ENV}` placeholders
+/// expand exactly as they do for chat traffic. Probes have no
+/// conversation, so `%session_id%` expands to empty and a header left
+/// empty is skipped.
+pub(super) fn resolve_probe_headers(
+    submitted: Option<BTreeMap<String, String>>,
+    stored: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    let submitted = submitted.unwrap_or_else(|| stored.clone());
+    let mut resolved = BTreeMap::new();
+    for (name, value) in submitted {
+        let value = if is_masked_probe_secret(&value) {
+            stored
+                .iter()
+                .find(|(stored_name, _)| stored_name.eq_ignore_ascii_case(&name))
+                .map(|(_, stored_value)| stored_value.clone())
+                .ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "headers.{name} 是掩码占位符，但没有已保存的值可沿用，请填写真实值"
+                    ))
+                })?
+        } else {
+            value
+        };
+        let expanded = agent_provider::expand_custom_header_value(&value, None)
+            .map_err(ApiError::BadRequest)?;
+        if expanded.trim().is_empty() {
+            continue;
+        }
+        resolved.insert(name, expanded);
+    }
+    Ok(resolved)
 }
 
 pub(super) fn resolve_probe_target(
@@ -562,4 +607,3 @@ pub(super) async fn test_embedding(
     require(&authenticated, "config:write")?;
     probe_chat(&state, &payload, &["embedding", "openai"], true).await
 }
-

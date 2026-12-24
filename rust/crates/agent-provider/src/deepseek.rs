@@ -113,7 +113,7 @@ impl ModelProvider for DeepSeekProvider {
         );
         let idle_timeout = stream_idle_timeout(&request.model);
         let response = send_request(
-            crate::apply_custom_headers(builder, &request.model.headers),
+            crate::apply_custom_headers(builder, &request.model.headers)?,
             &cancel,
             response_timeout(&request.model),
             "DeepSeek",

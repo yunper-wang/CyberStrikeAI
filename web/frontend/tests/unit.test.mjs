@@ -989,3 +989,31 @@ describe('stream: 进度显示与断线续看', () => {
     assert.equal(terminalRunEvent({ status: 'timeout' }).type, 'timeout');
   });
 });
+
+/* ---------------- 模型故障切换配置读取 ---------------- */
+import { failoverConfig } from '../src/pages/settings/failover.js';
+
+describe('failoverConfig: 两个历史配置位置', () => {
+  test('设置页位置 multi_agent.*', () => {
+    assert.deepEqual(
+      failoverConfig({ multi_agent: { model_failover_channels: ['backup'], model_failover_max_retries: 1 } }),
+      { list: ['backup'], retries: '1' });
+  });
+
+  test('示例配置位置 multi_agent.runtime.*', () => {
+    assert.deepEqual(
+      failoverConfig({ multi_agent: { runtime: { model_failover_channels: ['nested'], model_failover_max_retries: 2 } } }),
+      { list: ['nested'], retries: '2' });
+  });
+
+  test('顶层空列表优先于嵌套（清空备用链生效）', () => {
+    assert.deepEqual(
+      failoverConfig({ multi_agent: { model_failover_channels: [], runtime: { model_failover_channels: ['nested'] } } }),
+      { list: [], retries: '0' });
+  });
+
+  test('无配置时为空链', () => {
+    assert.deepEqual(failoverConfig({}), { list: [], retries: '0' });
+    assert.deepEqual(failoverConfig(undefined), { list: [], retries: '0' });
+  });
+});

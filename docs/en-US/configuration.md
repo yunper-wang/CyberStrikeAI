@@ -40,6 +40,8 @@ Under **Model Channels and Connection Tests** in System Settings, click **New ch
 
 To remove a channel, select it, click **Delete channel**, and check the ID before confirming. To delete the default channel, first set another channel as the default. If the channel appears in `model_failover_channels`, remove it from that list first.
 
+Custom channel `headers` support `${ENV_VAR}`, `${ENV_VAR:-default}`, and `%session_id%` (the current conversation id) placeholders, expanded just before sending; a missing environment variable without a default is an explicit error. Header values are masked as `***` in the settings API, and saving `***` back keeps the stored value. Model failover is configured under **Models & Tools → Model failover**: retryable primary failures retry `model_retry_max_retries` times first (0 = the default 4, under `multi_agent.runtime`), then switch through the backup chain in order, capped by `model_failover_max_retries` switches (0 = the whole chain). Each backup keeps its own model and `reasoning` settings.
+
 ```yaml
 ai:
   default_channel: openai-main
