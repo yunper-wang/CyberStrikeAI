@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sse::{SseDecoder, SseItem};
 use crate::{
-    ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, ToolCallDelta,
-    response_timeout, send_request, stream_idle_timeout, validated_tool_specs,
+    ModelProvider, ModelRequest, ModelStream, ModelStreamEvent, ProviderError, StreamDiagnostics,
+    ToolCallDelta, response_timeout, send_request, stream_idle_timeout, stream_request_headers,
+    validated_tool_specs,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -95,12 +96,13 @@ impl ModelProvider for OpenAIProvider {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(&self.base_url);
-        let builder = self
-            .client
-            .post(chat_completions_url(base_url))
-            .bearer_auth(api_key)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&build_request_body(&request)?);
+        let builder = stream_request_headers(
+            self.client
+                .post(chat_completions_url(base_url))
+                .bearer_auth(api_key)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .json(&build_request_body(&request)?),
+        );
         let idle_timeout = stream_idle_timeout(&request.model);
         let response = send_request(
             crate::apply_custom_headers(builder, &request.model.headers),
@@ -120,10 +122,12 @@ impl ModelProvider for OpenAIProvider {
             ));
         }
 
+        let diagnostics = StreamDiagnostics::from_response("OpenAI", &response);
+        diagnostics.log_start();
         let (event_tx, event_rx) = mpsc::channel(64);
         let task_cancel = cancel.clone();
         tokio::spawn(async move {
-            run_stream(response, event_tx, task_cancel, idle_timeout).await;
+            run_stream(response, event_tx, task_cancel, idle_timeout, diagnostics).await;
         });
         Ok(Box::pin(ReceiverStream::new(event_rx)))
     }
@@ -134,6 +138,7 @@ async fn run_stream(
     event_tx: mpsc::Sender<Result<ModelStreamEvent, ProviderError>>,
     cancel: CancellationToken,
     idle_timeout: Duration,
+    mut diagnostics: StreamDiagnostics,
 ) {
     let mut bytes = response.bytes_stream();
     let mut decoder = SseDecoder::default();
@@ -151,8 +156,9 @@ async fn run_stream(
             _ = &mut idle => {
                 let _ = event_tx
                     .send(Err(ProviderError::Transport(format!(
-                        "OpenAI stream idle timeout after {} ms",
-                        idle_timeout.as_millis()
+                        "OpenAI stream idle timeout after {} ms ({})",
+                        idle_timeout.as_millis(),
+                        diagnostics.describe()
                     ))))
                     .await;
                 return;
@@ -162,8 +168,11 @@ async fn run_stream(
         let at_eof = next.is_none();
         let mut items = Vec::new();
         let result = match next {
-            Some(Ok(chunk)) => decoder.push(&chunk, &mut items),
-            Some(Err(error)) => Err(ProviderError::Transport(error.to_string())),
+            Some(Ok(chunk)) => {
+                diagnostics.record_chunk(chunk.len());
+                decoder.push(&chunk, &mut items)
+            }
+            Some(Err(error)) => Err(diagnostics.body_error(error)),
             None => decoder.finish(&mut items),
         };
         if let Err(error) = result {

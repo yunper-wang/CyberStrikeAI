@@ -1,6 +1,6 @@
 services:
   cyberstrike-ai:
-    image: ${CSAI_IMAGE:-ghcr.io/sycun/cyberstrikeai:latest}
+    image: ${CSAI_IMAGE:-ghcr.io/yunper-wang/cyberstrikeai:latest}
     build:
       context: .
       dockerfile: Dockerfile

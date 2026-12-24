@@ -208,11 +208,27 @@ impl ToolExecutor for SubagentTool {
             && (call.name == TASK_TOOL_NAME || selected_specialist.is_some())
             && let Some(budget) = context.task_call_budget.as_ref()
         {
-            let previous = budget
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                    remaining.checked_sub(1)
-                })
-                .unwrap_or(0);
+            // Manual CAS loop instead of the deprecated `fetch_update`
+            // (renamed to `try_update` in newer toolchains): identical
+            // semantics on every supported Rust version. Returns the
+            // budget before decrementing, or 0 when already exhausted.
+            let previous = {
+                let mut current = budget.load(Ordering::SeqCst);
+                loop {
+                    let Some(next) = current.checked_sub(1) else {
+                        break 0;
+                    };
+                    match budget.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(previous) => break previous,
+                        Err(actual) => current = actual,
+                    }
+                }
+            };
             if previous == 0 {
                 return Err(ToolError::Execution(
                     "Planning step budget reached. Stop delegating further task steps and summarize verified findings and remaining plan items via exit."

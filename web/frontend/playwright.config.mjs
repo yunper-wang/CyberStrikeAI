@@ -6,6 +6,8 @@ const frontend = fileURLToPath(new URL('.', import.meta.url));
 export default defineConfig({
   testDir: fileURLToPath(new URL('./tests', import.meta.url)),
   testMatch: '*.spec.mjs',
+  // macOS AppleDouble sidecars (._*.spec.mjs) are binary metadata, not tests.
+  testIgnore: '**/._*',
   outputDir: fileURLToPath(new URL('./test-results', import.meta.url)),
   fullyParallel: false,
   workers: 1,

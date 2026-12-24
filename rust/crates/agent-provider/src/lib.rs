@@ -226,12 +226,162 @@ pub(crate) async fn send_request(
         _ = cancel.cancelled() => Err(ProviderError::Cancelled),
         result = tokio::time::timeout(timeout, &mut request) => match result {
             Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => Err(ProviderError::Transport(error.to_string())),
+            Ok(Err(error)) => Err(transport_error(
+                &format!("{provider} request failed"),
+                error,
+            )),
             Err(_) => Err(ProviderError::Transport(format!(
                 "{provider} did not return response headers within {} ms",
                 timeout.as_millis()
             ))),
         }
+    }
+}
+
+/// Builds a transport error that keeps reqwest's full source chain.
+///
+/// `error.to_string()` alone collapses distinct failures (connection reset,
+/// incomplete chunked body, TLS record error, forced content-encoding the
+/// client cannot decode) into the same opaque "error decoding response
+/// body", which makes upstream/proxy problems impossible to tell apart.
+pub(crate) fn transport_error(context: &str, error: reqwest::Error) -> ProviderError {
+    use std::error::Error as _;
+
+    let mut kinds = Vec::new();
+    if error.is_timeout() {
+        kinds.push("timeout");
+    }
+    if error.is_connect() {
+        kinds.push("connect");
+    }
+    if error.is_request() {
+        kinds.push("request");
+    }
+    if error.is_body() {
+        kinds.push("body");
+    }
+    if error.is_decode() {
+        kinds.push("decode");
+    }
+    if error.is_redirect() {
+        kinds.push("redirect");
+    }
+    if error.is_status() {
+        kinds.push("status");
+    }
+
+    let mut detail = format!("{context}: {error}");
+    if !kinds.is_empty() {
+        detail.push_str(&format!(" [kind={}]", kinds.join("+")));
+    }
+    if let Some(status) = error.status() {
+        detail.push_str(&format!(" [status={status}]"));
+    }
+    if let Some(url) = error.url() {
+        // Scheme/host/port/path only: never log query strings, which may
+        // carry credentials on some gateways.
+        let mut safe = url.clone();
+        safe.set_query(None);
+        safe.set_fragment(None);
+        detail.push_str(&format!(" [url={safe}]"));
+    }
+    let mut source = error.source();
+    while let Some(cause) = source {
+        detail.push_str(&format!("; caused by: {cause}"));
+        source = cause.source();
+    }
+    eprintln!("[csai-provider] transport error: {detail}");
+    ProviderError::Transport(detail)
+}
+
+/// Headers for streaming model responses.
+///
+/// `Accept-Encoding: identity` matters: this workspace builds reqwest
+/// without gzip/brotli/deflate support, so a gateway or proxy that forces
+/// a compressed SSE body produces an undecodable stream. Asking for an
+/// uncompressed body keeps the stream readable everywhere. Custom channel
+/// headers are applied after these and may still override them.
+pub(crate) fn stream_request_headers(builder: RequestBuilder) -> RequestBuilder {
+    builder
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+}
+
+/// Per-stream diagnostics so a mid-stream failure says how far it got.
+pub(crate) struct StreamDiagnostics {
+    provider: &'static str,
+    status: u16,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    content_length: Option<u64>,
+    started: std::time::Instant,
+    bytes_received: u64,
+    chunks_received: u64,
+}
+
+impl StreamDiagnostics {
+    pub(crate) fn from_response(provider: &'static str, response: &reqwest::Response) -> Self {
+        let header = |name: reqwest::header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        Self {
+            provider,
+            status: response.status().as_u16(),
+            content_type: header(reqwest::header::CONTENT_TYPE),
+            content_encoding: header(reqwest::header::CONTENT_ENCODING),
+            content_length: response.content_length(),
+            started: std::time::Instant::now(),
+            bytes_received: 0,
+            chunks_received: 0,
+        }
+    }
+
+    pub(crate) fn log_start(&self) {
+        eprintln!(
+            "[csai-provider] {} stream started: {}",
+            self.provider,
+            self.describe()
+        );
+        if let Some(encoding) = &self.content_encoding
+            && !encoding.eq_ignore_ascii_case("identity")
+        {
+            eprintln!(
+                "[csai-provider] {} warning: upstream sent content-encoding={}                  despite Accept-Encoding: identity; this client cannot decode                  compressed SSE bodies",
+                self.provider, encoding
+            );
+        }
+    }
+
+    pub(crate) fn record_chunk(&mut self, len: usize) {
+        self.bytes_received += len as u64;
+        self.chunks_received += 1;
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "status={} content-type={} content-encoding={} content-length={}              received={} bytes in {} chunks over {} ms",
+            self.status,
+            self.content_type.as_deref().unwrap_or("-"),
+            self.content_encoding.as_deref().unwrap_or("-"),
+            self.content_length
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            self.bytes_received,
+            self.chunks_received,
+            self.started.elapsed().as_millis(),
+        )
+    }
+
+    pub(crate) fn body_error(&self, error: reqwest::Error) -> ProviderError {
+        transport_error(
+            &format!("{} stream body failed ({})", self.provider, self.describe()),
+            error,
+        )
     }
 }
 

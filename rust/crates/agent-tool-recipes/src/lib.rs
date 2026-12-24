@@ -98,12 +98,21 @@ fn load_recipes_with_policy(
             .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
             .map(|entry| entry.path())
             .filter(|path| {
-                path.extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        extension.eq_ignore_ascii_case("yaml")
-                            || extension.eq_ignore_ascii_case("yml")
-                    })
+                // Skip hidden files, including macOS AppleDouble sidecars
+                // (`._*.yaml`): they are binary metadata, not recipes, and
+                // reading them as UTF-8 YAML only produces load warnings.
+                let hidden = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.'));
+                !hidden
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| {
+                            extension.eq_ignore_ascii_case("yaml")
+                                || extension.eq_ignore_ascii_case("yml")
+                        })
             })
             .collect::<Vec<_>>();
         files.sort();
@@ -860,6 +869,32 @@ mod tests {
             .find(|recipe| recipe.name == "nmap")
             .expect("nmap recipe");
         assert_eq!(nmap.description, recipe_spec(nmap, "full").description);
+    }
+
+    #[test]
+    fn skips_hidden_and_appledouble_recipe_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "csai-recipe-hidden-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create temp recipe dir");
+        std::fs::write(
+            directory.join("demo.yaml"),
+            "name: demo\ncommand: echo\nenabled: true\n",
+        )
+        .expect("write recipe");
+        // AppleDouble sidecar: binary, not UTF-8 YAML.
+        std::fs::write(directory.join("._demo.yaml"), [0x00, 0x05, 0x16, 0x07])
+            .expect("write appledouble");
+        std::fs::write(directory.join(".hidden.yaml"), "not: [valid")
+            .expect("write hidden");
+
+        let loaded = load_recipes(Some(&directory), &[]).expect("load recipes");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert_eq!(loaded.recipes.len(), 1, "{:?}", loaded.warnings);
+        assert_eq!(loaded.recipes[0].name, "demo");
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     }
 
     #[test]

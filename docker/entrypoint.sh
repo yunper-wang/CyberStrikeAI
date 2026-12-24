@@ -69,7 +69,9 @@ if [ "$HAS_CONFIG_FLAG" -eq 0 ]; then
         ln -sfn "$PERSISTED_CONFIG" "$APP_ROOT/config.yaml"
         CONFIG_TARGET="$APP_ROOT/config.yaml"
     fi
-    set -- -config "$CONFIG_TARGET" "$@"
+    # csai-server only accepts the long form: --config (single-dash is rejected
+    # as an unknown argument and the container exits immediately).
+    set -- --config "$CONFIG_TARGET" "$@"
 fi
 
 exec /usr/local/bin/cyberstrike-ai "$@"

@@ -61,6 +61,8 @@ docs/
 images/
 plugins/
 .DS_Store
+._*
+**/._*
 Thumbs.db
 desktop.ini
 .idea/

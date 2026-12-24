@@ -1052,13 +1052,9 @@ pub(super) async fn config_tools(
         {
             return false;
         }
-        if !search.is_empty()
-            && !entry.name.to_ascii_lowercase().contains(&search)
-            && !entry.description.to_ascii_lowercase().contains(&search)
-        {
-            return false;
-        }
-        true
+        search.is_empty()
+            || entry.name.to_ascii_lowercase().contains(&search)
+            || entry.description.to_ascii_lowercase().contains(&search)
     });
     entries.sort_by(|left, right| {
         let left_key = match &left.external_mcp {
