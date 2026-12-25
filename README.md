@@ -1,3 +1,5 @@
+> 本项目已迁移至 PanghuSec：https://github.com/yunper-wang/PanghuSec，后续更新在新仓库。
+
 <div align="center">
   <img src="images/logo.png" alt="CyberStrikeAI" width="144">
   <h1>CyberStrikeAI</h1>
